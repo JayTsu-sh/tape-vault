@@ -526,18 +526,23 @@ pub(in crate::managed_catalog) fn range_key(
 
 async fn require_current(tr: &Transaction, binding: &CopyLayoutBinding) -> Result<bool> {
     require_namespace(tr, binding.namespace).await?;
-    let head = if let Some((_, receipt, _)) =
-        lookup::published_file_receipt_at(tr, binding.namespace, binding.file).await?
-    {
-        lookup::candidate_head(&receipt)?
-    } else {
-        let Some(raw) = tr
-            .get(&head_key(binding.namespace, binding.file), false)
-            .await?
-        else {
-            return Ok(false);
-        };
-        decode_head(&raw)?
+    let head = match lookup::published_file_at(tr, binding.namespace, binding.file).await? {
+        Some(lookup::PublishedFile::S4(_, receipt)) => lookup::candidate_head(&receipt)?,
+        Some(lookup::PublishedFile::Paged(member)) => {
+            if member.binding != *binding {
+                return Err(CatalogError::Corrupt("分页正文读取原绑定不同"));
+            }
+            return Ok(true);
+        }
+        None => {
+            let Some(raw) = tr
+                .get(&head_key(binding.namespace, binding.file), false)
+                .await?
+            else {
+                return Ok(false);
+            };
+            decode_head(&raw)?
+        }
     };
     let current = head.version == binding.version
         && head.copy_id == binding.copy
@@ -654,9 +659,30 @@ impl ManagedCatalog {
         head: &FileHead,
     ) -> Result<()> {
         let tr = self.db.create_trx()?;
-        let binding = binding_at(&tr, namespace, file, head.copy_id)
-            .await?
-            .ok_or(CatalogError::MediaUnavailable)?;
+        let binding = binding_at(&tr, namespace, file, head.copy_id).await?;
+        if binding.is_none() {
+            if let Some(reference) =
+                reservation::directory_overlay::typed::file_reference_at(&tr, namespace, file)
+                    .await?
+            {
+                // A cold recall only selects an eligible volume. The loaded
+                // drive must independently prove owner, copy and media again.
+                // Authenticate the staged layout, registered digests and
+                // complete original group at this one read version.
+                require_namespace(&tr, namespace).await?;
+                let member = reservation::directory_overlay::typed::read_member_at(&tr, reference)
+                    .await?
+                    .ok_or(CatalogError::MediaUnavailable)?;
+                if !matches!(&member.metadata, ResolvedPath::File { id, head: actual, .. }
+                    if *id == file && actual == head)
+                    || member.binding.content_digest == ContentDigest::Unknown
+                {
+                    return Err(CatalogError::MediaUnavailable);
+                }
+                return require_copy_not_quarantined_at(&tr, &member.binding).await;
+            }
+        }
+        let binding = binding.ok_or(CatalogError::MediaUnavailable)?;
         if binding.version != head.version
             || binding.length != head.size
             || binding.content_digest == ContentDigest::Unknown

@@ -62,6 +62,27 @@ fn observe_original_reservations(seen: &mut [bool], observed: Vec<bool>) -> Resu
 }
 
 impl Worker {
+    #[cfg(feature = "fdb")]
+    pub(super) async fn clear_paged_route(&self, active: &mut ActiveDrive) -> Result<()> {
+        if active.paged_route_advertised {
+            let (Some(epoch), Some(owner)) = (active.writer, active.owner.as_ref()) else {
+                return Err(unavailable("分页路由缺少原执行权"));
+            };
+            self.control
+                .catalog
+                .clear_qualified_paged_route(
+                    &self.control.serial,
+                    self.control.route,
+                    epoch,
+                    owner.volume,
+                )
+                .await
+                .map_err(catalog)?;
+            active.paged_route_advertised = false;
+        }
+        Ok(())
+    }
+
     pub(super) async fn recover_writer(
         &self,
         active: &mut ActiveDrive,
@@ -86,9 +107,15 @@ impl Worker {
                 .bind_volume_writer(&control.serial, control.route, owner)
                 .await
                 .map_err(catalog)?;
+            #[cfg(feature = "fdb")]
+            control
+                .catalog
+                .clear_qualified_paged_route(&control.serial, control.route, epoch, owner.volume)
+                .await
+                .map_err(catalog)?;
             let _activity = permission.begin_device_activity(active.claim.round)?;
             #[cfg(feature = "fdb")]
-            let (deferred, shared) =
+            let (deferred, shared, standalone_shared) =
                 match crate::daemon::media_write::discover_writer_body_recovery(
                     &control.catalog,
                     &control.serial,
@@ -99,17 +126,21 @@ impl Worker {
                 )
                 .await?
                 {
-                    crate::daemon::media_write::WriterBodyRecovery::Ordinary => (None, None),
+                    crate::daemon::media_write::WriterBodyRecovery::Ordinary => (None, None, None),
                     crate::daemon::media_write::WriterBodyRecovery::Deferred(intent) => {
-                        (Some(intent), None)
+                        (Some(intent), None, None)
                     }
                     crate::daemon::media_write::WriterBodyRecovery::Shared(index) => {
-                        (None, Some(index))
+                        (None, Some(index), None)
+                    }
+                    crate::daemon::media_write::WriterBodyRecovery::StandaloneShared(pending) => {
+                        (None, None, Some(pending))
                     }
                 };
             #[cfg(feature = "fdb")]
             let ip_maintenance = deferred.is_none()
                 && shared.is_none()
+                && standalone_shared.is_none()
                 && control
                     .catalog
                     .deferred_ip_maintenance_due(
@@ -125,7 +156,10 @@ impl Worker {
             #[cfg(feature = "fdb")]
             let clean_dp_only_restart = capture.is_some() && ip_maintenance;
             #[cfg(feature = "fdb")]
-            let strict = deferred.is_some() || ip_maintenance || shared.is_some();
+            let strict = deferred.is_some()
+                || ip_maintenance
+                || shared.is_some()
+                || standalone_shared.is_some();
             #[cfg(not(feature = "fdb"))]
             let strict = false;
             if strict {
@@ -158,6 +192,62 @@ impl Worker {
             #[cfg(feature = "fdb")]
             let mut range_resume = None;
             let result = async {
+                #[cfg(feature = "fdb")]
+                if let Some(pending) = standalone_shared {
+                    if pending.mixed {
+                        Box::pin(control.catalog.recover_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                        ))
+                        .await?;
+                        Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                            true,
+                            &mut || true,
+                        ))
+                        .await?
+                        .ok_or_else(|| unavailable("混合共享原检查点仍待结清"))?;
+                    } else {
+                        Box::pin(control.catalog.recover_original_standalone_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                        ))
+                        .await?;
+                        Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            active.claim.reservation(),
+                            &checked,
+                            true,
+                            || true,
+                        ))
+                        .await?
+                        .ok_or_else(|| unavailable("独立共享原检查点仍待结清"))?;
+                    }
+                    checked.verify_proof()?;
+                    let mut volume = LtfsVolume::mount(&checked)?;
+                    volume.set_reservation_guard(Some(active.claim.reservation()));
+                    return Ok(volume.into_session());
+                }
                 #[cfg(feature = "fdb")]
                 if let Some(intent) = deferred {
                     if let Some(predecessor) = active.range_predecessor {
@@ -926,14 +1016,24 @@ impl Worker {
             .writer
             .ok_or_else(|| unavailable("延迟索引缺少当前 writer"))?;
         let key = active.claim.reservation();
-        let Some(intent) = control
+        let (intent, shared) = match control
             .catalog
-            .pending_deferred_body(&control.serial, control.route, epoch, owner.volume, key)
+            .pending_writer_body(&control.serial, control.route, epoch, owner.volume, key)
             .await
             .map_err(catalog)?
-        else {
-            active.pending_deferred_volume = None;
-            return Ok(false);
+        {
+            crate::managed_catalog::PendingWriterBody::Ordinary => {
+                active.pending_deferred_volume = None;
+                return Ok(false);
+            }
+            crate::managed_catalog::PendingWriterBody::Deferred(intent) => (Some(intent), None),
+            crate::managed_catalog::PendingWriterBody::DeferredShared(pending)
+                if pending.phase
+                    != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
+            {
+                (None, Some(pending))
+            }
+            _ => return Err(unavailable("共享原预约等待专用恢复")),
         };
         let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, &owner)
             .await
@@ -947,6 +1047,7 @@ impl Worker {
             if !admit() {
                 return Ok(true);
             }
+            self.clear_paged_route(active).await?;
             let _activity = permit.begin_device_activity(active.claim.round)?;
             let tracked =
                 crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
@@ -967,11 +1068,69 @@ impl Worker {
             let session = active
                 .deferred_session
                 .take()
-                .filter(|session| session.matches_device(&checked, key));
+                .filter(|session| !session.is_paged() && session.matches_device(&checked, key));
             let continuous = session.is_some();
             active.session = None;
             active.read_session = None;
             let outcome = async {
+                if let Some(pending) = shared {
+                    if session.is_some() {
+                        return Err(unavailable("独立共享原组不能继续普通延迟会话"));
+                    }
+                    if pending.mixed {
+                        Box::pin(control.catalog.recover_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            key,
+                            &checked,
+                        ))
+                        .await?;
+                        let settled =
+                            Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
+                                pending.namespace,
+                                owner.volume,
+                                pending.group,
+                                control.route,
+                                epoch,
+                                key,
+                                &checked,
+                                false,
+                                &mut admit,
+                            ))
+                            .await?;
+                        checked.verify_proof()?;
+                        return Ok(settled);
+                    }
+                    Box::pin(control.catalog.recover_original_standalone_shared_group(
+                        pending.namespace,
+                        owner.volume,
+                        pending.group,
+                        control.route,
+                        epoch,
+                        key,
+                        &checked,
+                    ))
+                    .await?;
+                    let settled =
+                        Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            key,
+                            &checked,
+                            false,
+                            &mut admit,
+                        ))
+                        .await?;
+                    checked.verify_proof()?;
+                    return Ok(settled);
+                }
+                let intent = intent.ok_or_else(|| unavailable("延迟正文原预约不存在"))?;
                 let settled = if let Some(session) = session {
                     let usage = session.first_group_usage();
                     let mut volume = session.resume(&checked, key)?;
@@ -1105,8 +1264,20 @@ impl Worker {
         writes: &mut Vec<QueuedWrite>,
         rolling: Option<&mut RollingWriteQueue<'_>>,
     ) -> std::result::Result<Vec<std::result::Result<u64, ReadError>>, ReadError> {
+        #[cfg(feature = "fdb")]
+        let mut rolling = rolling;
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
+        #[cfg(feature = "fdb")]
+        if active.paged_route_advertised
+            && active.deferred_session.as_ref().is_none_or(|session| {
+                session
+                    .paged_route_witness(&active.device, active.claim.reservation())
+                    .is_none()
+            })
+        {
+            self.clear_paged_route(active).await.map_err(lost)?;
+        }
         // At the group boundary only. Blocking each later reservation would
         // abandon a partially appended batch when a drain arrives mid-group.
         control
@@ -1182,6 +1353,91 @@ impl Worker {
         #[cfg(not(feature = "fdb"))]
         let admitted_count = file_count;
         let slots = policy.file_limit.saturating_sub(admitted_count);
+        #[cfg(feature = "fdb")]
+        if active.paged_continuation_qualified
+            && active.deferred_session.is_none()
+            && active.pending_deferred_volume.is_none()
+            && let Some(queue) = rolling.as_deref_mut()
+        {
+            let eligible = |request: &ActiveFileRequest| {
+                request
+                    .barcode
+                    .as_deref()
+                    .is_none_or(|requested| requested == barcode)
+                    && deferred_request_selected(request)
+            };
+            if let Some(requests) = queue.preview_ready_paged(writes, slots, eligible) {
+                // Validate the complete candidate's original metadata budget
+                // before taking any of its ready followers.
+                let captured = control
+                    .catalog
+                    .capture_paged_upload_metadata(control.route, &requests)
+                    .await
+                    .map_err(catalog)
+                    .map_err(lost)?;
+                let max = usize::try_from(control.storage.index_bytes).unwrap_or(usize::MAX);
+                let bytes = captured.iter().try_fold(0usize, |sum, source| {
+                    let size = match &source.attributes {
+                        Some(attributes) => {
+                            serde_json::to_vec(&(&attributes.meta, &attributes.xattrs))
+                                .ok()?
+                                .len()
+                        }
+                        None => 0,
+                    };
+                    sum.checked_add(size)
+                });
+                if bytes.is_some_and(|size| size <= max) {
+                    queue.take_ready_paged(writes, slots, &requests, eligible);
+                }
+            }
+        }
+        #[cfg(feature = "fdb")]
+        let shared_grant = if active.shared_records_qualified {
+            let budget = match active.deferred_session.as_ref() {
+                None if active.pending_deferred_volume.is_none() => Some((slots, u64::MAX)),
+                Some(session)
+                    if active.pending_deferred_volume == Some(owner.volume)
+                        && active.paged_continuation_qualified
+                        && session.paged_next_ready()
+                        && session.matches_device(&active.device, active.claim.reservation()) =>
+                {
+                    Some((
+                        slots.min(crate::managed_catalog::MAX_DEFERRED_GROUP_FILES as u64),
+                        crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES,
+                    ))
+                }
+                Some(session)
+                    if active.pending_deferred_volume == Some(owner.volume)
+                        && session.mixed_tail_ready()
+                        && session.matches_device(&active.device, active.claim.reservation()) =>
+                {
+                    session.first_group_usage().map(|(files, bytes)| {
+                        (
+                            slots.min(
+                                crate::managed_catalog::MAX_DEFERRED_GROUP_FILES
+                                    .saturating_sub(files) as u64,
+                            ),
+                            crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES.saturating_sub(bytes),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            budget.and_then(|(files, bytes)| {
+                rolling.as_deref_mut().and_then(|queue| {
+                    queue.take_ready_shared(writes, files, bytes, |request| {
+                        request
+                            .barcode
+                            .as_deref()
+                            .is_none_or(|requested| requested == barcode)
+                            && deferred_request_selected(request)
+                    })
+                })
+            })
+        } else {
+            None
+        };
         let mut results =
             vec![Err(ReadError::Busy("写卷已达到池文件数上限".into())); writes.len()];
         let mut uploads = Vec::new();
@@ -1209,23 +1465,34 @@ impl Worker {
                     let can_continue = active.deferred_session.as_ref().is_some_and(|session| {
                         session.first_group_pending()
                             && session.matches_device(&active.device, active.claim.reservation())
-                            && session.first_group_usage().is_some_and(|prior| {
-                                let (files, bytes) = deferred_group_budget(
-                                    Some(prior),
-                                    request.expected_size,
-                                    crate::daemon::media_write::DEFERRED_GROUP_FILE_LIMIT,
-                                );
-                                files > uploads.len()
-                                    && prior.1 <= crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
-                                    && uploads
-                                        .iter()
-                                        .try_fold(
-                                            request.expected_size,
-                                            |total, upload: &ActiveMediaUpload| {
-                                                total.checked_add(upload.intent.expected_size)
-                                            },
-                                        )
-                                        .is_some_and(|total| total <= bytes)
+                            && (if session.is_paged() {
+                                active.paged_continuation_qualified
+                                    && session.paged_next_ready()
+                                    && request.expected_size > 0
+                                    && (shared_grant.is_some()
+                                        || (uploads.is_empty()
+                                            && crate::daemon::media_write::paged_fixed_request_selected(request)))
+                                    && write.body.media_source().is_direct()
+                            } else {
+                                session.first_group_usage().is_some_and(|prior| {
+                                    let (files, bytes) = deferred_group_budget(
+                                        Some(prior),
+                                        request.expected_size,
+                                        crate::daemon::media_write::DEFERRED_GROUP_FILE_LIMIT,
+                                    );
+                                    files > uploads.len()
+                                        && prior.1
+                                            <= crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
+                                        && uploads
+                                            .iter()
+                                            .try_fold(
+                                                request.expected_size,
+                                                |total, upload: &ActiveMediaUpload| {
+                                                    total.checked_add(upload.intent.expected_size)
+                                                },
+                                            )
+                                            .is_some_and(|total| total <= bytes)
+                                })
                             })
                             && deferred_write_selected(write)
                     });
@@ -1282,6 +1549,8 @@ impl Worker {
             writes,
             &mut positions,
             rolling,
+            #[cfg(feature = "fdb")]
+            shared_grant,
         ))
         .await?;
         results.resize(
@@ -1330,7 +1599,13 @@ impl Worker {
         writes: &mut Vec<QueuedWrite>,
         positions: &mut Vec<usize>,
         mut rolling: Option<&mut RollingWriteQueue<'_>>,
+        shared_grant: Option<super::super::executor::write_queue::SharedInputGrant>,
     ) -> std::result::Result<Vec<u64>, ReadError> {
+        // Invalidate the previous route witness before taking over its retained
+        // session. An unsuccessful new attempt never advertises the old head.
+        self.clear_paged_route(active)
+            .await
+            .map_err(|error| ReadError::Lost(error.to_string()))?;
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
         active.read_session = None;
@@ -1367,11 +1642,18 @@ impl Worker {
                 return Err(unavailable("原写带命令失败，等待故障隔离与核验"));
             }
             let begin = std::time::Instant::now();
-            let observed = futures_executor::block_on(control.catalog.check_active_write_group(
-                &control.serial,
-                control.route,
-                epoch,
-                &intents.borrow(),
+            // The synchronous WRITE guard runs inside the actor's Tokio
+            // poll. A cooperative yield in this FDB future cannot replenish
+            // its budget until that poll returns, which would deadlock the
+            // body and its bounded producer. Only this blocking boundary is
+            // unconstrained; the group's async admission still yields normally.
+            let observed = futures_executor::block_on(tokio::task::unconstrained(
+                control.catalog.check_active_write_group(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    &intents.borrow(),
+                ),
             ));
             fdb_checks.set(fdb_checks.get() + 1);
             fdb_time.set(fdb_time.get() + begin.elapsed());
@@ -1412,11 +1694,21 @@ impl Worker {
                 .await
                 .map_err(catalog_guard)?
                 .ok_or_else(|| ReadError::Lost("缺少原已发布延迟正文组".into()))?;
-            let proof = control
-                .catalog
-                .published_deferred_group(&original, control.route, epoch, key)
+            let proof = if session.is_paged() {
+                Box::pin(control.catalog.published_paged_deferred_group(
+                    &original,
+                    control.route,
+                    epoch,
+                    key,
+                ))
                 .await
-                .map_err(catalog_guard)?;
+            } else {
+                control
+                    .catalog
+                    .published_deferred_group(&original, control.route, epoch, key)
+                    .await
+            }
+            .map_err(catalog_guard)?;
             (Some(session), Some(proof))
         } else {
             (None, None)
@@ -1426,6 +1718,7 @@ impl Worker {
         #[cfg(feature = "fdb")]
         let continuation_usage = pending_session
             .as_ref()
+            .filter(|session| !session.is_paged())
             .and_then(|session| session.first_group_usage());
         #[cfg(not(feature = "fdb"))]
         let continuation = false;
@@ -1533,6 +1826,187 @@ impl Worker {
                 }
                 return Err(ReadError::Busy("目标卷剩余容量不足".into()));
             }
+            let mixed_prior = prior
+                .as_ref()
+                .filter(|prior| !prior.is_paged() && prior.group_count() == 1);
+            let paged_prior = prior
+                .as_ref()
+                .filter(|prior| prior.is_paged() && active.paged_continuation_qualified);
+            if let Some(grant) = shared_grant
+                && (!continuation || mixed_prior.is_some() || paged_prior.is_some())
+                && uploads.len() == writes.len()
+                && uploads.len() >= 2
+                && volume
+                    .require_deferred_shared_execution_capability()
+                    .is_ok()
+            {
+                use crate::managed_catalog::shared_records::{SharedRecordPlan, SharedTail};
+                // The selector saw a complete ready prefix. Recheck logical
+                // parent dependencies before consuming any single-use source.
+                let mut independent_parent = true;
+                for upload in uploads {
+                    let request = upload.intent.request();
+                    if control
+                        .catalog
+                        .has_s3_upload_parents(&request)
+                        .await
+                        .map_err(catalog_guard)?
+                    {
+                        // Implicit parent creation uses the ordinary path
+                        // before opening any single-use source.
+                        independent_parent = false;
+                    }
+                    control
+                        .catalog
+                        .check_active_upload_intent_gate(control.route, &upload.intent)
+                        .await
+                        .map_err(catalog_guard)?;
+                }
+                if independent_parent {
+                    let mut count = 0u64;
+                    volume.index().walk_files(|_, _| count += 1);
+                    if count != file_count {
+                        return Err(ReadError::Lost("共享正文原卷目录数量不同".into()));
+                    }
+                    let issue_guard;
+                    let (start, _first_lane) = if let Some(prior) = mixed_prior.or(paged_prior) {
+                        issue_guard = volume.deferred_shared_issue_guard().map_err(lost)?;
+                        (volume.next_deferred_body_start(prior).map_err(lost)?, None)
+                    } else {
+                        let (start, lane) = volume.first_deferred_body_start().map_err(lost)?;
+                        issue_guard = volume.deferred_shared_issue_guard().map_err(lost)?;
+                        (start, Some(lane))
+                    };
+                    let original = intents.borrow().clone();
+                    if let Ok(plan) = SharedRecordPlan::new(
+                        control.route,
+                        uuid::Uuid::new_v4(),
+                        &start,
+                        &original,
+                        SharedTail::Short,
+                    ) && let Some(metadata) = match if let Some(prior) = mixed_prior {
+                        Box::pin(control.catalog.prepare_mixed_shared_metadata(prior, &plan)).await
+                    } else {
+                        control.catalog.prepare_shared_metadata(&plan).await
+                    } {
+                        Ok(metadata) => Some(metadata),
+                        Err(CatalogError::Invalid(_)) => None,
+                        Err(CatalogError::PoolBusy) if mixed_prior.is_some() => None,
+                        Err(error) => return Err(catalog_guard(error)),
+                    } {
+                        if mixed_prior.is_some() {
+                            issue_guard.check().map_err(lost)?;
+                        }
+                        // Grant and plan are fixed before opening any input.
+                        // A failure after consumption is an unissued client
+                        // retry, never a fallback that reuses the same body.
+                        let mut packed = grant
+                            .pack(
+                                plan,
+                                positions.iter().map(|&position| &writes[position].body),
+                            )
+                            .map_err(|error| ReadError::Failed(error.to_string()))?;
+                        packed
+                            .packed
+                            .bind_metadata(metadata)
+                            .map_err(catalog_guard)?;
+                        if let Some(prior) = paged_prior {
+                            Box::pin(control.catalog.reserve_paged_shared_records_with_guard(
+                                &volume,
+                                prior,
+                                &packed.packed,
+                                &issue_guard,
+                            ))
+                            .await
+                            .map_err(lost)?;
+                        } else if let Some(prior) = mixed_prior {
+                            Box::pin(control.catalog.reserve_mixed_shared_records_with_guard(
+                                &volume,
+                                prior,
+                                &packed.packed,
+                                &issue_guard,
+                            ))
+                            .await
+                            .map_err(lost)?;
+                        } else {
+                            control
+                                .catalog
+                                .reserve_deferred_shared_records_with_guard(
+                                    &mut volume,
+                                    &packed.packed,
+                                    &issue_guard,
+                                )
+                                .await
+                                .map_err(lost)?;
+                        }
+                        seen.borrow_mut().fill(true);
+                        #[cfg(test)]
+                        let reads_before = tracked.fixture_read_count();
+                        let outcomes = if let Some(prior) = paged_prior {
+                            Box::pin(control.catalog.append_publish_paged_shared_group_on_lane(
+                                &mut volume,
+                                prior,
+                                &packed.packed,
+                                &issue_guard,
+                            ))
+                            .await
+                            .map_err(lost)?
+                        } else if let Some(prior) = mixed_prior {
+                            Box::pin(control.catalog.append_publish_mixed_shared_group_on_lane(
+                                &mut volume,
+                                prior,
+                                &packed.packed,
+                                &issue_guard,
+                            ))
+                            .await
+                            .map_err(lost)?
+                        } else {
+                            control
+                                .catalog
+                                .append_publish_deferred_shared_group_on_lane(
+                                    &mut volume,
+                                    &packed.packed,
+                                    &issue_guard,
+                                )
+                                .await
+                                .map_err(lost)?
+                        };
+                        #[cfg(test)]
+                        assert_eq!(
+                            tracked.fixture_read_count(),
+                            reads_before,
+                            "qualified shared lane reused the verified physical baseline"
+                        );
+                        let versions = outcomes
+                            .into_iter()
+                            .map(|outcome| match outcome {
+                                PublishOutcome::Applied(version)
+                                | PublishOutcome::AlreadyApplied(version) => Ok(version),
+                                _ => Err(ReadError::Lost(format!(
+                                    "共享正文原发布回执无效：{outcome:?}"
+                                ))),
+                            })
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        if versions.len() != uploads.len() {
+                            return Err(ReadError::Lost("共享正文原发布回执数量不同".into()));
+                        }
+                        // This sealed terminal group cannot be extended using
+                        // an ordinary Frontier continuation. Keep it pending.
+                        active.pending_deferred_volume = Some(head.volume_id);
+                        active.deferred_session = if paged_prior.is_some() {
+                            volume.into_deferred_session().map(|mut session| {
+                                session.mark_paged();
+                                Box::new(session)
+                            })
+                        } else {
+                            None
+                        };
+                        return Ok((head.index, versions));
+                    }
+                    // A plan that cannot encode the bounded original metadata
+                    // has not consumed any input: ordinary handling is safe.
+                }
+            }
             {
                 let max_attributes = usize::try_from(control.storage.index_bytes)
                     .map_err(|error| ReadError::Failed(error.to_string()))?;
@@ -1542,6 +2016,10 @@ impl Worker {
                     crate::daemon::media_write::DEFERRED_GROUP_FILE_LIMIT,
                 );
                 let can_roll = rolling.is_some()
+                    && !prior.as_ref().is_some_and(|proof| proof.is_paged())
+                    && uploads.len()
+                        != crate::managed_catalog::DeferredManifestFormat::PagedRegistration
+                            .group_file_limit()
                     && writes[0].request.parent_path.as_slice() == b"/"
                     && writes.iter().all(|write| write.queue.independent);
                 let mut next = |volume: &LtfsVolume<'_>,
@@ -1748,7 +2226,8 @@ impl Worker {
                     });
                     queue.body_completed(bytes, small_only, started, last_write);
                 }
-                active.deferred_session = session;
+                active.deferred_session = session
+                    .filter(|session| !session.is_paged() || active.paged_continuation_qualified);
                 active.pending_deferred_volume = Some(head.volume_id);
                 Ok((index, versions))
             }
@@ -1771,6 +2250,8 @@ impl Worker {
             fixed_body_task_fdb_checks.get(),
             fixed_body_task_fdb_time.get().as_micros(),
         );
+        let route_original = (result.is_ok() && active.paged_continuation_qualified)
+            .then(|| final_intents[0].clone());
         drop(final_intents);
         if let Some(owner) = &active.owner
             && let Some(error) = self.persist_write_fault(owner, epoch, &tracked).await
@@ -1791,8 +2272,2237 @@ impl Worker {
             )
             .await;
         }
+        if permit.allows(active.claim.round, Phase::Serving)
+            && let Some(original) = route_original
+            && let Some(witness) = active
+                .deferred_session
+                .as_ref()
+                .and_then(|session| session.paged_route_witness(&active.device, key))
+        {
+            // Even an uncertain routing-hint transaction is cleared before the
+            // next session mutation. Original PUT success is already durable.
+            active.paged_route_advertised = true;
+            if let Err(error) = control
+                .catalog
+                .qualify_paged_route(
+                    control.route,
+                    &original,
+                    key,
+                    &witness,
+                    active.shared_records_qualified,
+                )
+                .await
+            {
+                log::debug!("分页写驱路由未确认 {}: {error}", active.device.identity());
+            }
+        }
         result.map(|(_, versions)| versions)
     }
+}
+
+/// Exercise the real guarded worker entry with a predeclared bound cohort.
+/// The test does not enlarge the ordinary rolling queue or select a live drive.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_paged_worker_cohort(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    barcode: &str,
+    paged: bool,
+    continuing: bool,
+    common_fault: bool,
+    later_registration_fault: bool,
+    additional_groups: usize,
+    scheduled: bool,
+    shared_group: bool,
+    shared_recovery: bool,
+    range_group: bool,
+    route_qualified: bool,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    alternate: Option<(DriveReadOwner, u64)>,
+) {
+    use crate::daemon::executor::write_queue::{UploadWindow, WriteArrival};
+    use crate::managed_catalog::{ActiveUploadProgress, ContentDigest};
+    use sha2::{Digest, Sha256};
+    let catalog = control.catalog.clone();
+    let serial = control.serial.clone();
+    let route = control.route;
+    let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let trace = raw.fixture_command_log_handle();
+    let faults = raw.fixture_fault_handle();
+    if common_fault {
+        raw.start_timing(Instant::now());
+    }
+    let timing = raw.fixture_timing_handle();
+    let permit = Arc::new(Permission::default());
+    let deadline = Instant::now() + Duration::from_secs(300);
+    for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+        assert!(permit.renew(owner.claim.round, phase, deadline));
+    }
+    let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
+    reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+    let mut active = Worker::fenced_drive(owner.claim, None, device);
+    active.writer = Some(epoch);
+    active.paged_continuation_qualified = continuing;
+    active.shared_records_qualified = shared_group;
+    active.owner = Some(owner.clone());
+    active.onboarding_confirmed = true;
+    let (events, _received) = mpsc::channel();
+    let worker = Worker {
+        control,
+        drive: owner.drive.clone(),
+        node: owner.claim.node,
+        files,
+        events,
+        writable: true,
+        shared_ie: None,
+    };
+    let base = catalog
+        .observed_active_volume_index(&serial, owner.volume)
+        .await
+        .unwrap();
+    let mut writes = Vec::new();
+    let mut originals = Vec::new();
+    let mut producers = Vec::new();
+    let member_count = if paged { 17u8 } else { 16u8 };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let header = STANDARD.encode(
+        serde_json::to_vec(&serde_json::json!({"x-amz-meta-format": "typed-ready-original"}))
+            .unwrap(),
+    );
+    for index in 0..member_count {
+        let size = if index == 0 { 32 << 20 } else { 8 << 20 };
+        let data = bytes::Bytes::from(vec![index; size]);
+        let digest: [u8; 32] = Sha256::digest(&data).into();
+        let spec = ActiveUploadSpec {
+            pool_id: pool,
+            path: format!("/paged-worker-{index:02}").into_bytes(),
+            operation_id: uuid::Uuid::new_v4(),
+            expected_version: None,
+            size: size as u64,
+            digest: ContentDigest::Sha256(digest),
+        };
+        let intent = catalog
+            .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+            .await
+            .unwrap();
+        let request = intent.request();
+        if scheduled {
+            let metadata = crate::ltfs::volume::FileMetadata::replacement(if index == 0 {
+                vec![crate::ltfs::index::Xattr {
+                    key: "tapers.s3.headers".into(),
+                    value: header.clone(),
+                    base64: true,
+                }]
+            } else {
+                vec![]
+            });
+            catalog
+                .remember_s3_upload_operation(route, epoch, &request, &metadata, digest)
+                .await
+                .unwrap();
+        }
+        let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
+        producers.push(std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let mut data = data;
+                    let frames = std::iter::from_fn(move || {
+                        (!data.is_empty())
+                            .then(|| Ok::<_, std::io::Error>(data.split_to(65539.min(data.len()))))
+                    });
+                    crate::daemon::http::receive_stream(
+                        axum::body::Body::from_stream(futures_util::stream::iter(frames)),
+                        sender,
+                        size as u64,
+                        digest,
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap();
+                });
+        }));
+        // Ready cohort selection is the caller's job. No bodies wait behind
+        // the leader for missing input while the tape is moving.
+        body.prime_direct().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.ready_for(size as u64) {
+            assert!(Instant::now() < deadline, "direct prefix not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writes.push(QueuedWrite {
+            request: request.clone(),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: scheduled,
+                at: Instant::now(),
+            },
+            body,
+            reply: mpsc::channel().0,
+        });
+        originals.push((request, size, index));
+    }
+    // A new arrival on the same volume cannot be consumed or reserved while
+    // the bounded original remains unsettled. No input has been supplied.
+    let later_size = if range_group {
+        32 << 20
+    } else if continuing {
+        8 << 20
+    } else {
+        512 << 10
+    };
+    let later_byte = if continuing { 0x55u8 } else { 0u8 };
+    let later_data = if range_group {
+        fixture_range_original_data(later_size, later_byte)
+    } else {
+        vec![later_byte; later_size]
+    };
+    let later_digest: [u8; 32] = Sha256::digest(&later_data).into();
+    let later_intent = catalog
+        .prepare_active_upload(
+            &serial,
+            route,
+            epoch,
+            barcode,
+            &ActiveUploadSpec {
+                pool_id: pool,
+                path: b"/paged-worker-later".to_vec(),
+                operation_id: uuid::Uuid::new_v4(),
+                expected_version: None,
+                size: later_size as u64,
+                digest: ContentDigest::Sha256(later_digest),
+            },
+        )
+        .await
+        .unwrap();
+    let later = later_intent.request();
+    let remember_header = || {
+        crate::ltfs::volume::FileMetadata::replacement(vec![crate::ltfs::index::Xattr {
+            key: "tapers.s3.headers".into(),
+            value: header.clone(),
+            base64: true,
+        }])
+    };
+    if scheduled {
+        catalog
+            .remember_s3_upload_operation(route, epoch, &later, &remember_header(), later_digest)
+            .await
+            .unwrap();
+    }
+    if paged {
+        assert!(
+            catalog
+                .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let before = trace.lock().unwrap().len();
+    let results = if scheduled {
+        let (send, receive) = mpsc::channel();
+        for write in writes.split_off(1) {
+            send.send(ExecRequest::WriteLoadedDrive {
+                round: owner.claim.round,
+                epoch,
+                intent: Box::new(write.request),
+                body: write.body,
+                queue: write.queue,
+                reply: write.reply,
+            })
+            .unwrap();
+        }
+        let mut state = crate::daemon::executor::write_queue::AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(
+            &receive,
+            &mut state,
+            Default::default(),
+            (owner.claim.round, epoch),
+        );
+        assert_eq!(writes.len(), 1);
+        let result =
+            Box::pin(worker.write_group(&mut active, &permit, &mut writes, Some(&mut rolling)))
+                .await
+                .unwrap();
+        assert!(state.is_empty());
+        assert!(receive.try_recv().is_err());
+        result
+    } else {
+        Box::pin(worker.write_group(&mut active, &permit, &mut writes, None))
+            .await
+            .unwrap()
+    };
+    assert_eq!(results.len(), usize::from(member_count));
+    assert!(results.into_iter().all(|result| result.unwrap() == 1));
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    assert_eq!(active.pending_deferred_volume, Some(owner.volume));
+    assert_eq!(
+        active.deferred_session.is_none(),
+        paged && !continuing,
+        "only qualified paged group retains a continuation"
+    );
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap(),
+        base
+    );
+    let commands = trace.lock().unwrap()[before..].to_vec();
+    use crate::scsi::cdb::opcode;
+    assert_eq!(
+        commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+        usize::from(member_count) * 4
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+            .count(),
+        1
+    );
+    assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+    let first = commands
+        .iter()
+        .position(|&op| op == opcode::WRITE_6)
+        .unwrap();
+    let last = commands
+        .iter()
+        .rposition(|&op| op == opcode::WRITE_6)
+        .unwrap();
+    assert!(commands[first..=last].iter().all(|op| !matches!(
+        *op,
+        opcode::PERSISTENT_RESERVE_IN | opcode::READ_POSITION | opcode::MODE_SELECT_10
+    )));
+    for (request, _, _) in &originals {
+        assert_eq!(
+            catalog.active_upload_result(request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+    if paged {
+        let before = trace.lock().unwrap().len();
+        let predecessor = catalog
+            .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
+            .await
+            .unwrap()
+            .expect("published original must establish bounded predecessor eligibility");
+        assert_eq!(predecessor.files, 17);
+        assert_eq!(predecessor.bytes, 160 << 20);
+        assert_eq!(predecessor.base, base);
+        assert!(predecessor.end_block > 320 && predecessor.after_uid >= 17);
+        assert_ne!(predecessor.source_proof, [0; 32]);
+        assert_ne!(predecessor.after_view, [0; 32]);
+        assert_ne!(predecessor.prefix, [0; 32]);
+        catalog
+            .fixture_paged_predecessor_bad_point(
+                &later_intent,
+                route,
+                epoch,
+                owner.claim.reservation(),
+            )
+            .await;
+        assert_eq!(trace.lock().unwrap().len(), before);
+        if !continuing {
+            fixture_terminal_upload_routing(
+                catalog.clone(),
+                route,
+                &serial,
+                &owner,
+                pool,
+                barcode,
+                worker.files.clone(),
+                permit.clone(),
+                library.clone(),
+                alternate.expect("a second healthy drive"),
+            )
+            .await;
+        }
+    }
+    if route_qualified {
+        let policy = catalog
+            .active_pool_for_route(&serial, route, pool)
+            .await
+            .unwrap()
+            .unwrap();
+        let selected = catalog
+            .loaded_write_candidate(&serial, route, &owner.drive, &policy)
+            .await
+            .unwrap();
+        assert!(
+            selected.is_some(),
+            "published exact qualified paged session must be routable before any new input"
+        );
+        let selected = selected.unwrap();
+        assert_eq!(selected.owner, owner);
+        assert_eq!(selected.writer_epoch, Some(epoch));
+        assert!(selected.pending);
+        assert_eq!(selected.paged_continuation, Some(false));
+        catalog
+            .fixture_qualified_route_stale_witness(&serial, route, &owner, &policy)
+            .await;
+        catalog
+            .fixture_qualified_route_issued_checkpoint(&later_intent, &owner, route, &policy)
+            .await;
+        Box::pin(fixture_qualified_route_http(
+            worker,
+            active,
+            permit.clone(),
+            library.clone(),
+            owner.clone(),
+            epoch,
+            pool,
+            barcode,
+            base,
+            trace.clone(),
+        ))
+        .await;
+        return;
+    }
+    let combined_policy = if shared_group && range_group {
+        Some(
+            catalog
+                .active_pool_for_route(&serial, route, pool)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let require_shared_route = || async {
+        if let Some(policy) = &combined_policy {
+            let candidate = catalog
+                .loaded_write_candidate(&serial, route, &owner.drive, policy)
+                .await
+                .unwrap()
+                .expect("current heterogeneous head must remain a qualified loaded destination");
+            assert_eq!(candidate.owner, owner);
+            assert_eq!(candidate.writer_epoch, Some(epoch));
+            assert_eq!(candidate.paged_continuation, Some(true));
+        }
+    };
+    Box::pin(require_shared_route()).await;
+    if shared_group {
+        assert!(
+            paged
+                && continuing
+                && (common_fault || range_group || later_registration_fault || shared_recovery)
+        );
+        let mut small = Vec::new();
+        for (ordinal, (size, byte)) in [(412 << 10, 0x31u8), (150 << 10, 0x32), (99, 0x33)]
+            .into_iter()
+            .enumerate()
+        {
+            let data = vec![byte; size];
+            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let request = catalog
+                .prepare_active_upload(
+                    &serial,
+                    route,
+                    epoch,
+                    barcode,
+                    &ActiveUploadSpec {
+                        pool_id: pool,
+                        path: format!("/paged-worker-shared-{ordinal}").into_bytes(),
+                        operation_id: uuid::Uuid::new_v4(),
+                        expected_version: None,
+                        size: size as u64,
+                        digest: ContentDigest::Sha256(digest),
+                    },
+                )
+                .await
+                .unwrap()
+                .request();
+            catalog
+                .remember_s3_upload_operation(route, epoch, &request, &remember_header(), digest)
+                .await
+                .unwrap();
+            let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
+            crate::daemon::http::receive_stream(
+                axum::body::Body::from(data),
+                sender,
+                size as u64,
+                digest,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            small.push(QueuedWrite {
+                request: request.clone(),
+                queue: WriteArrival {
+                    independent: true,
+                    parent_plan_free: true,
+                    at: Instant::now(),
+                },
+                body,
+                reply: mpsc::channel().0,
+            });
+            originals.push((request, size, byte));
+        }
+        let (send, receive) = mpsc::channel();
+        for write in small.split_off(1) {
+            send.send(ExecRequest::WriteLoadedDrive {
+                round: owner.claim.round,
+                epoch,
+                intent: Box::new(write.request),
+                body: write.body,
+                queue: write.queue,
+                reply: write.reply,
+            })
+            .unwrap();
+        }
+        let mut state = crate::daemon::executor::write_queue::AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(
+            &receive,
+            &mut state,
+            Default::default(),
+            (owner.claim.round, epoch),
+        );
+        let before = trace.lock().unwrap().len();
+        if shared_recovery {
+            use crate::managed_catalog::shared_records::{SharedRecordPlan, SharedTail};
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+            // The actual one-shot producer is interrupted before the outer
+            // worker records a terminal fault. This models a crashed owner.
+            let grant = rolling
+                .take_ready_shared(&mut small, 3, u64::MAX, |_| true)
+                .unwrap();
+            let mut intents = Vec::new();
+            for write in &small {
+                intents.push(
+                    worker
+                        .prepare_intent(epoch, &write.request, barcode, pool)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let key = owner.claim.reservation();
+            let first = catalog
+                .pending_deferred_body(&serial, route, epoch, owner.volume, key)
+                .await
+                .unwrap()
+                .unwrap();
+            let prior = catalog
+                .published_paged_deferred_group(&first, route, epoch, key)
+                .await
+                .unwrap();
+            let tracked = crate::daemon::executor::monitor::Tracked::new(
+                &active.device,
+                "shared-paged-unknown",
+            );
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                futures_executor::block_on(tokio::task::unconstrained(
+                    catalog.require_volume_writer(&serial, route, epoch, owner.volume),
+                ))
+                .map_err(super::catalog)?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+            let mut volume = active
+                .deferred_session
+                .take()
+                .unwrap()
+                .resume(&checked, key)
+                .unwrap();
+            let guard = volume.deferred_shared_issue_guard().unwrap();
+            let start = volume.next_deferred_body_start(&prior).unwrap();
+            let plan = SharedRecordPlan::new(
+                route,
+                uuid::Uuid::new_v4(),
+                &start,
+                &intents,
+                SharedTail::Short,
+            )
+            .unwrap();
+            let metadata = catalog.prepare_shared_metadata(&plan).await.unwrap();
+            let mut packed = grant
+                .pack(plan, small.iter().map(|write| &write.body))
+                .unwrap();
+            packed.packed.bind_metadata(metadata).unwrap();
+            catalog
+                .reserve_paged_shared_records_with_guard(&volume, &prior, &packed.packed, &guard)
+                .await
+                .unwrap();
+            faults.lock().unwrap().push(Fault {
+                opcode: opcode::WRITE_FILEMARKS_6,
+                action: FaultAction::HostError(0x03),
+                after: 0,
+                remaining: 1,
+            });
+            assert!(
+                catalog
+                    .append_publish_paged_shared_group_on_lane(
+                        &mut volume,
+                        &prior,
+                        &packed.packed,
+                        &guard
+                    )
+                    .await
+                    .is_err(),
+                "the lost shared barrier cannot publish"
+            );
+            drop(guard);
+            drop(volume);
+            drop(checked);
+            drop(tracked);
+            assert!(library.with_cartridge_mut(barcode, |tape| {
+                let dp = &mut tape.partitions[1];
+                dp.flushed = dp.objects.len();
+            }));
+            let original_tape = library.cartridge(barcode).unwrap();
+            library.reset_drive(0);
+            let successor = catalog
+                .fixture_later_paged_drive_owner(&serial, route, &owner)
+                .await
+                .unwrap();
+            let key = successor.claim.reservation();
+            let raw = library.drive_as(0, u32::from(successor.claim.node));
+            raw.fixture_set_execution_guard(Some((successor.claim.round, 43)));
+            reservation::fence(&raw, key).unwrap();
+            let writer = catalog
+                .bind_volume_writer(&serial, route, &successor)
+                .await
+                .unwrap();
+            let pending = catalog
+                .pending_deferred_body(&serial, route, writer, owner.volume, key)
+                .await
+                .unwrap()
+                .unwrap();
+            for (request, _, _) in &originals[..17] {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+            for (request, _, _) in &originals[17..] {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    None
+                );
+            }
+            // Alter an already successful predecessor or truncate the pending
+            // shared tail. Neither can authorize a body barrier/checkpoint.
+            let old_block = base.location.start_block as usize + 2;
+            for partial in [true, false] {
+                use crate::scsi::onboarding_test_fixture::LogicalObject;
+                assert!(library.with_cartridge_mut(barcode, |tape| {
+                    let dp = &mut tape.partitions[1];
+                    if partial {
+                        dp.objects.pop().unwrap();
+                        dp.flushed = dp.objects.len();
+                    } else {
+                        let LogicalObject::Record(bytes) = &mut dp.objects[old_block] else {
+                            panic!("original predecessor record")
+                        };
+                        bytes[0] ^= 1;
+                    }
+                }));
+                let before = raw.command_log().len();
+                assert!(
+                    catalog
+                        .checkpoint_published_deferred_body_with_admission(
+                            &pending,
+                            route,
+                            writer,
+                            key,
+                            &raw,
+                            true,
+                            || true
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(!raw.command_log()[before..].iter().any(|op| matches!(
+                    *op,
+                    opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                )));
+                assert_eq!(
+                    catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap(),
+                    base
+                );
+                assert_eq!(
+                    catalog
+                        .active_upload_result(&originals[0].0, route)
+                        .await
+                        .unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+                assert_eq!(
+                    catalog
+                        .active_upload_result(&originals[17].0, route)
+                        .await
+                        .unwrap(),
+                    None
+                );
+                assert!(library.with_cartridge_mut(barcode, |tape| {
+                    tape.partitions[1] = original_tape.partitions[1].clone();
+                }));
+            }
+            let before = raw.command_log().len();
+            catalog
+                .fixture_paged_shared_metadata_refuses_recovery(&pending, route, writer, key, &raw)
+                .await;
+            assert!(!raw.command_log()[before..].iter().any(|op| matches!(
+                *op,
+                opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+            )));
+            let before = raw.command_log().len();
+            assert!(
+                catalog
+                    .fixture_recover_paged_shared_original(&pending, route, writer, key, &raw, true)
+                    .await
+                    .is_err()
+            );
+            let commands = raw.command_log();
+            assert_eq!(
+                commands[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                    .count(),
+                1
+            );
+            assert!(
+                !commands[before..]
+                    .iter()
+                    .any(|op| matches!(*op, opcode::WRITE_6 | opcode::WRITE_ATTRIBUTE))
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_result(&originals[17].0, route)
+                    .await
+                    .unwrap(),
+                None
+            );
+            library.reset_drive(0);
+            let successor = catalog
+                .fixture_later_paged_drive_owner(&serial, route, &successor)
+                .await
+                .unwrap();
+            let key = successor.claim.reservation();
+            let raw = library.drive_as(0, u32::from(successor.claim.node));
+            raw.fixture_set_execution_guard(Some((successor.claim.round, 44)));
+            reservation::fence(&raw, key).unwrap();
+            let writer = catalog
+                .bind_volume_writer(&serial, route, &successor)
+                .await
+                .unwrap();
+            let before = raw.command_log().len();
+            catalog
+                .fixture_recover_paged_shared_original(&pending, route, writer, key, &raw, false)
+                .await
+                .unwrap();
+            assert!(!raw.command_log()[before..].iter().any(|op| matches!(
+                *op,
+                opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+            )));
+            for (request, _, _) in &originals {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+            let settled = catalog
+                .checkpoint_published_deferred_body_with_admission(
+                    &pending,
+                    route,
+                    writer,
+                    key,
+                    &raw,
+                    true,
+                    || true,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(settled.generation, base.generation + 1);
+            catalog
+                .checkpoint_deferred_ip_maintenance(&serial, route, writer, owner.volume, key, &raw)
+                .await
+                .unwrap();
+            let mounted = LtfsVolume::mount(&raw).unwrap();
+            for (request, size, byte) in &originals {
+                let mut data = Vec::new();
+                mounted
+                    .read_file_to_writer(&request.ltfs_path().unwrap(), &mut data)
+                    .unwrap();
+                assert_eq!(data, vec![*byte; *size]);
+                if matches!(*byte, 0x31..=0x33) {
+                    assert_eq!(
+                        mounted
+                            .index()
+                            .find_file(&request.ltfs_path().unwrap())
+                            .unwrap()
+                            .xattr("tapers.s3.headers"),
+                        Some(header.as_str())
+                    );
+                }
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+            return;
+        }
+        let result =
+            Box::pin(worker.write_group(&mut active, &permit, &mut small, Some(&mut rolling)))
+                .await
+                .unwrap();
+        assert_eq!(result.len(), 3);
+        assert!(result.into_iter().all(|value| value.unwrap() == 1));
+        assert!(state.is_empty() && receive.try_recv().is_err());
+        let commands = trace.lock().unwrap()[before..].to_vec();
+        assert_eq!(
+            commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+            2
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                .count(),
+            1
+        );
+        assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+        for (request, _, _) in &originals {
+            assert_eq!(
+                catalog.active_upload_result(request, route).await.unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+        }
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        Box::pin(require_shared_route()).await;
+    }
+    if range_group {
+        // A negotiated short Range original can be valid on the ordinary
+        // path but cannot enter the v9 fixed-body continuation. Refuse it
+        // before priming or opening its single-use input.
+        let short_size = crate::tape::commands::BATCH_RECORD_BYTES;
+        let short_digest: [u8; 32] = Sha256::digest(vec![0x31u8; short_size]).into();
+        let short = catalog
+            .prepare_active_upload(
+                &serial,
+                route,
+                epoch,
+                barcode,
+                &ActiveUploadSpec {
+                    pool_id: pool,
+                    path: b"/paged-worker-ineligible-range".to_vec(),
+                    operation_id: uuid::Uuid::new_v4(),
+                    expected_version: None,
+                    size: short_size as u64,
+                    digest: ContentDigest::Sha256(short_digest),
+                },
+            )
+            .await
+            .unwrap()
+            .request();
+        catalog
+            .remember_range_plan(
+                route,
+                &short,
+                &[crate::managed_catalog::OriginalRangePart {
+                    start: 0,
+                    end: short_size as u64,
+                    digest: short_digest,
+                }],
+            )
+            .await
+            .unwrap();
+        let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(1).unwrap());
+        // Closing without a body makes an erroneous prime fail instead of
+        // parking this test. A correct candidate recheck never reads it.
+        drop(sender);
+        let mut waiting = vec![QueuedWrite {
+            request: short.clone(),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: false,
+                at: Instant::now(),
+            },
+            body,
+            reply: mpsc::channel().0,
+        }];
+        let before = trace.lock().unwrap().len();
+        let result = Box::pin(worker.write_group(&mut active, &permit, &mut waiting, None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&result[0], Err(ReadError::Busy(_))),
+            "ineligible Range body must remain unissued: {:?}",
+            result[0]
+        );
+        assert_eq!(
+            catalog.active_upload_progress(&short, route).await.unwrap(),
+            ActiveUploadProgress::Ready
+        );
+        assert_eq!(trace.lock().unwrap().len(), before);
+    }
+    if continuing {
+        // Exact second original uses the retained paged lane, before any GET
+        // repositions it. Body and response follow the real worker path.
+        let lane_count = if range_group {
+            crate::managed_catalog::MAX_RANGE_PARTS
+        } else {
+            0
+        };
+        if range_group {
+            let parts = later_data
+                .chunks_exact(later_size / lane_count)
+                .enumerate()
+                .map(|(ordinal, part)| {
+                    let start = ordinal * part.len();
+                    crate::managed_catalog::OriginalRangePart {
+                        start: start as u64,
+                        end: (start + part.len()) as u64,
+                        digest: Sha256::digest(part).into(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            catalog
+                .remember_range_plan(route, &later, &parts)
+                .await
+                .unwrap();
+        }
+        let window = UploadWindow::acquire(lane_count).unwrap();
+        let (body, sender) = WriteBody::stream_with_window(window.clone());
+        let producer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let data = bytes::Bytes::from(later_data);
+                    let input = if range_group {
+                        crate::daemon::http::catalog::fixture_range_body_with_window(
+                            data, window, lane_count,
+                        )
+                    } else {
+                        axum::body::Body::from(data)
+                    };
+                    crate::daemon::http::receive_stream(
+                        input,
+                        sender,
+                        later_size as u64,
+                        later_digest,
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .unwrap();
+                });
+        });
+        body.prime_direct().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.ready_for(later_size as u64) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut next = vec![QueuedWrite {
+            request: later.clone(),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: false,
+                at: Instant::now(),
+            },
+            body,
+            reply: mpsc::channel().0,
+        }];
+        if later_registration_fault && additional_groups == 0 {
+            Box::pin(fixture_later_paged_fault(
+                &worker,
+                pool,
+                &catalog,
+                &serial,
+                route,
+                &owner,
+                epoch,
+                &mut active,
+                &later_intent,
+                &next[0].body,
+                producer,
+                &originals,
+                base,
+                barcode,
+                &library,
+                &faults,
+                common_fault,
+            ))
+            .await;
+            return;
+        }
+        let start = trace.lock().unwrap().len();
+        let result = Box::pin(worker.write_group(&mut active, &permit, &mut next, None))
+            .await
+            .unwrap();
+        assert_eq!(result[0].as_ref().unwrap(), &1);
+        producer.join().unwrap();
+        let commands = trace.lock().unwrap()[start..].to_vec();
+        assert_eq!(
+            commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+            4
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                .count(),
+            1
+        );
+        assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        assert_eq!(
+            catalog.active_upload_result(&later, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+        originals.push((later.clone(), later_size, later_byte));
+        assert!(active.deferred_session.as_ref().unwrap().is_paged());
+        Box::pin(require_shared_route()).await;
+        // Select several independent originals on the exact retained lane;
+        // each original must publish before the next begins. No index or
+        // MAM may be written between their body barriers.
+        for ordinal in 0..additional_groups {
+            let data_byte = 0x61u8 + ordinal as u8;
+            let data = bytes::Bytes::from(vec![data_byte; later_size]);
+            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let intent = catalog
+                .prepare_active_upload(
+                    &serial,
+                    route,
+                    epoch,
+                    barcode,
+                    &ActiveUploadSpec {
+                        pool_id: pool,
+                        path: format!("/paged-worker-continued-{ordinal}").into_bytes(),
+                        operation_id: uuid::Uuid::new_v4(),
+                        expected_version: None,
+                        size: later_size as u64,
+                        digest: ContentDigest::Sha256(digest),
+                    },
+                )
+                .await
+                .unwrap();
+            let predecessor = catalog
+                .paged_append_predecessor(&intent, route, epoch, owner.claim.reservation())
+                .await
+                .unwrap()
+                .expect("exact growing published prefix");
+            assert_eq!(predecessor.files, originals.len() as u64);
+            assert_eq!(
+                predecessor.bytes,
+                originals
+                    .iter()
+                    .map(|(_, size, _)| *size as u64)
+                    .sum::<u64>()
+            );
+            assert_eq!(predecessor.base, base);
+            let request = intent.request();
+            if scheduled {
+                catalog
+                    .remember_s3_upload_operation(
+                        route,
+                        epoch,
+                        &request,
+                        &remember_header(),
+                        digest,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
+            let producer = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        crate::daemon::http::receive_stream(
+                            axum::body::Body::from(data),
+                            sender,
+                            later_size as u64,
+                            digest,
+                            Duration::from_secs(60),
+                        )
+                        .await
+                        .unwrap();
+                    });
+            });
+            body.prime_direct().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !body.ready_for(later_size as u64) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut next = vec![QueuedWrite {
+                request: request.clone(),
+                queue: WriteArrival {
+                    independent: true,
+                    parent_plan_free: false,
+                    at: Instant::now(),
+                },
+                body,
+                reply: mpsc::channel().0,
+            }];
+            if later_registration_fault && ordinal + 1 == additional_groups {
+                Box::pin(fixture_later_paged_fault(
+                    &worker,
+                    pool,
+                    &catalog,
+                    &serial,
+                    route,
+                    &owner,
+                    epoch,
+                    &mut active,
+                    &intent,
+                    &next[0].body,
+                    producer,
+                    &originals,
+                    base,
+                    barcode,
+                    &library,
+                    &faults,
+                    common_fault,
+                ))
+                .await;
+                return;
+            }
+            let start = trace.lock().unwrap().len();
+            let result = Box::pin(worker.write_group(&mut active, &permit, &mut next, None))
+                .await
+                .unwrap();
+            assert_eq!(result[0].as_ref().unwrap(), &1);
+            producer.join().unwrap();
+            let commands = trace.lock().unwrap()[start..].to_vec();
+            assert_eq!(
+                commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+                4
+            );
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                    .count(),
+                1
+            );
+            assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                base
+            );
+            originals.push((request, later_size, data_byte));
+            Box::pin(require_shared_route()).await;
+            for (request, _, _) in &originals {
+                assert_eq!(
+                    catalog.active_upload_result(request, route).await.unwrap(),
+                    Some(PublishOutcome::AlreadyApplied(1))
+                );
+            }
+        }
+        if additional_groups >= 2 {
+            let leader = catalog
+                .pending_deferred_body(
+                    &serial,
+                    route,
+                    epoch,
+                    owner.volume,
+                    owner.claim.reservation(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            catalog
+                .fixture_paged_old_membership_damage(&leader, route)
+                .await;
+        }
+    } else {
+        // The predeclared later request cannot be consumed or reserved while
+        // the original remains unsettled. No input has been supplied.
+        let (body, _sender) = WriteBody::stream();
+        let mut waiting = vec![QueuedWrite {
+            request: later.clone(),
+            queue: WriteArrival {
+                independent: true,
+                parent_plan_free: false,
+                at: Instant::now(),
+            },
+            body,
+            reply: mpsc::channel().0,
+        }];
+        let before = trace.lock().unwrap().len();
+        let mut result = Box::pin(worker.write_group(&mut active, &permit, &mut waiting, None))
+            .await
+            .unwrap();
+        assert!(matches!(result.pop().unwrap(), Err(ReadError::Busy(_))));
+        assert_eq!(
+            catalog.active_upload_progress(&later, route).await.unwrap(),
+            ActiveUploadProgress::Ready
+        );
+        assert_eq!(trace.lock().unwrap().len(), before);
+    }
+    let before = trace.lock().unwrap().len();
+    assert!(
+        worker
+            .checkpoint_pending_deferred_body(&mut active, &permit, || false)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        trace.lock().unwrap().len(),
+        before,
+        "queued PUT must not force checkpoint"
+    );
+    if let Some(policy) = &combined_policy {
+        Box::pin(require_shared_route()).await;
+        worker
+            .read_drive(Some(&mut active), owner.claim.round, owner.volume, None)
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .loaded_write_candidate(&serial, route, &owner.drive, policy)
+                .await
+                .unwrap()
+                .is_none(),
+            "real read admission invalidates the heterogeneous route"
+        );
+    }
+    if paged {
+        // Exercise the read path used by ReadLoadedDrive / HTTP before any
+        // physical index is written. Both ends of the marker's complete
+        // membership must resolve their exact version-one body layout.
+        use std::io::Read;
+        let before_read = trace.lock().unwrap().len();
+        let mut read_members = vec![0, originals.len() - 1];
+        if shared_group {
+            read_members.push(17);
+            if range_group {
+                read_members.extend([18, 19]);
+            }
+        }
+        if range_group {
+            read_members.push(
+                originals
+                    .iter()
+                    .position(|(request, _, _)| request.file_id == later.file_id)
+                    .unwrap(),
+            );
+        }
+        for member in read_members {
+            let (request, size, byte) = &originals[member];
+            let path = crate::managed_catalog::pool_catalog_path(
+                pool,
+                request.ltfs_path().unwrap().as_bytes(),
+            )
+            .unwrap();
+            let _activity = permit.begin_device_activity(active.claim.round).unwrap();
+            let read_start = active.device.session_epoch();
+            let mut saved = active.read_session.take();
+            let label = active.recalled_label.take();
+            let mut file = {
+                let tracked =
+                    crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+                let reader = worker.reader_on(&tracked, active.claim, &permit);
+                let file = reader
+                    .read_loaded_with_session(
+                        &owner,
+                        &path,
+                        pool,
+                        worker.files.spool_dir(),
+                        (&mut saved, label),
+                        Some((request.file_id, 1)),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("published paged body must be readable");
+                worker
+                    .note_catalog_read(&owner, &permit, &active.device, &tracked, true)
+                    .await;
+                file
+            };
+            active.finish_catalog_read(saved, read_start, route, true);
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            if range_group && request.file_id == later.file_id {
+                assert_eq!(data, fixture_range_original_data(*size, *byte));
+            } else {
+                assert_eq!(data, vec![*byte; *size]);
+            }
+        }
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        assert_eq!(active.pending_deferred_volume, Some(owner.volume));
+        assert!(
+            !trace.lock().unwrap()[before_read..]
+                .iter()
+                .any(|op| matches!(
+                    *op,
+                    opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                ))
+        );
+    }
+    if range_group {
+        // Both public GET routers and a Range crossing a lane boundary must
+        // resolve the published body without a physical index checkpoint.
+        active.deferred_session = None;
+        active.session = None;
+        active.read_session = None;
+        active.recalled_label = None;
+        let boundary = later_size / crate::managed_catalog::MAX_RANGE_PARTS;
+        Box::pin(crate::daemon::drive::fixture_http_paged_read(
+            worker.control.clone(),
+            owner.clone(),
+            epoch,
+            pool,
+            worker.files.clone(),
+            library.clone(),
+            u32::from(owner.claim.node),
+            &later.ltfs_path().unwrap(),
+            &fixture_range_original_data(later_size, later_byte),
+            Some((boundary - 17, boundary + 19)),
+            None,
+        ))
+        .await;
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+    }
+    if common_fault {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        let key = owner.claim.reservation();
+        let leader = catalog
+            .pending_deferred_body(&serial, route, epoch, owner.volume, key)
+            .await
+            .unwrap()
+            .unwrap();
+        active.deferred_session = None;
+        active.session = None;
+        active.read_session = None;
+        let before_fault = trace.lock().unwrap().len();
+        faults.lock().unwrap().push(Fault {
+            opcode: opcode::WRITE_ATTRIBUTE,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let activity = permit.begin_device_activity(owner.claim.round).unwrap();
+        let checked =
+            Guard::new_bracketed_read(&active.device, || {
+                futures_executor::block_on(tokio::task::unconstrained(
+                    catalog.require_volume_writer(&serial, route, epoch, owner.volume),
+                ))
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+        let fault = catalog
+            .fixture_checkpoint_common_typed_dp(&leader, route, epoch, key, &checked, false)
+            .await
+            .unwrap_err();
+        drop(checked);
+        assert_eq!(
+            trace.lock().unwrap()[before_fault..]
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_6)
+                .count(),
+            1,
+            "only the original common DP index was written: {fault}"
+        );
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        assert_eq!(
+            catalog
+                .pending_deferred_body(&serial, route, epoch, owner.volume, key)
+                .await
+                .unwrap(),
+            Some(leader.clone())
+        );
+        for (request, _, _) in &originals {
+            assert_eq!(
+                catalog.active_upload_result(request, route).await.unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+        }
+        if additional_groups > 0 || shared_group {
+            // Stop after the first bounded retirement transaction. Canonical
+            // rows and the other live typed overlays coexist under the
+            // authenticated common DP plan.
+            for _ in 0..if shared_group { 2 } else { 1 } {
+                let before = trace.lock().unwrap().len();
+                let checked = Guard::new_bracketed_read(&active.device, || {
+                    futures_executor::block_on(tokio::task::unconstrained(
+                        catalog.require_volume_writer(&serial, route, epoch, owner.volume),
+                    ))
+                    .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                    reservation::verify_holder_without_ua_retry(&active.device, key)
+                });
+                let lost = catalog
+                    .fixture_checkpoint_common_typed_retire_once(
+                        &leader, route, epoch, key, &checked,
+                    )
+                    .await
+                    .unwrap_err();
+                let expected =
+                    CatalogError::Client(foundationdb::FdbError::from_code(1021)).to_string();
+                assert!(
+                    matches!(lost, TapeError::Catalog(ref reason) if reason == &expected),
+                    "{lost}"
+                );
+                drop(checked);
+                assert!(!trace.lock().unwrap()[before..].contains(&opcode::WRITE_6));
+                assert_eq!(
+                    catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap(),
+                    base
+                );
+                assert_eq!(
+                    catalog
+                        .pending_deferred_body(&serial, route, epoch, owner.volume, key,)
+                        .await
+                        .unwrap(),
+                    Some(leader.clone())
+                );
+                for (request, _, _) in &originals {
+                    assert_eq!(
+                        catalog.active_upload_result(request, route).await.unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                }
+            }
+            // Include shared original after the second cursor interruption.
+            // Exercise the real loaded-reader for a canonical and a live file.
+            use std::io::Read;
+            let before = trace.lock().unwrap().len();
+            let mut read_members = vec![0, originals.len() - 1];
+            if shared_group {
+                read_members.push(17);
+            }
+            for member in read_members {
+                let (request, size, byte) = &originals[member];
+                let path = crate::managed_catalog::pool_catalog_path(
+                    pool,
+                    request.ltfs_path().unwrap().as_bytes(),
+                )
+                .unwrap();
+                let mut saved = None;
+                let tracked =
+                    crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+                let reader = worker.reader_on(&tracked, active.claim, &permit);
+                let mut file = reader
+                    .read_loaded_with_session(
+                        &owner,
+                        &path,
+                        pool,
+                        worker.files.spool_dir(),
+                        (&mut saved, None),
+                        Some((request.file_id, 1)),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("partially retired original must be readable");
+                let mut data = Vec::new();
+                file.read_to_end(&mut data).unwrap();
+                assert_eq!(data, vec![*byte; *size]);
+                worker
+                    .note_catalog_read(&owner, &permit, &active.device, &tracked, true)
+                    .await;
+            }
+            assert!(!trace.lock().unwrap()[before..].iter().any(|op| matches!(
+                *op,
+                opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+            )));
+        }
+        let before = trace.lock().unwrap().len();
+        let before_timing = timing.lock().unwrap().as_ref().unwrap().1.len();
+        let checked =
+            Guard::new_bracketed_read(&active.device, || {
+                futures_executor::block_on(tokio::task::unconstrained(
+                    catalog.require_volume_writer(&serial, route, epoch, owner.volume),
+                ))
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+        let lost = catalog
+            .fixture_checkpoint_common_typed_dp(&leader, route, epoch, key, &checked, true)
+            .await
+            .unwrap_err();
+        let expected = CatalogError::Client(foundationdb::FdbError::from_code(1021)).to_string();
+        assert!(
+            matches!(lost, TapeError::Catalog(ref reason) if reason == &expected),
+            "{lost}"
+        );
+        assert!(
+            !trace.lock().unwrap()[before..]
+                .iter()
+                .any(|op| *op == opcode::WRITE_6),
+            "exact original common DP must not be rewritten"
+        );
+        {
+            let timing = timing.lock().unwrap();
+            for command in &timing.as_ref().unwrap().1[before_timing..] {
+                if command.cdb[0] == opcode::WRITE_FILEMARKS_6 {
+                    assert_eq!(command.cdb, crate::scsi::cdb::write_filemarks(0));
+                }
+            }
+        }
+        let settled = catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap();
+        assert_eq!(settled.generation, base.generation + 1);
+        assert_eq!(
+            catalog
+                .pending_deferred_body(&serial, route, epoch, owner.volume, key)
+                .await
+                .unwrap(),
+            None
+        );
+        for (request, _, _) in &originals {
+            assert_eq!(
+                catalog.active_upload_result(request, route).await.unwrap(),
+                Some(PublishOutcome::AlreadyApplied(1))
+            );
+        }
+        let before = trace.lock().unwrap().len();
+        assert_eq!(
+            catalog
+                .fixture_checkpoint_common_typed_dp(&leader, route, epoch, key, &checked, false)
+                .await
+                .unwrap(),
+            Some(settled)
+        );
+        assert_eq!(
+            trace.lock().unwrap().len(),
+            before,
+            "retired original replay must not touch the tape"
+        );
+        drop(checked);
+        catalog
+            .fixture_common_settlement_corruption_refuses_ip(&leader, route, epoch, key)
+            .await;
+        drop(activity);
+        assert!(
+            !worker
+                .checkpoint_pending_deferred_body(&mut active, &permit, || true)
+                .await
+                .unwrap()
+        );
+    } else {
+        assert!(
+            worker
+                .checkpoint_pending_deferred_body(&mut active, &permit, || true)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(active.pending_deferred_volume, None);
+    if paged {
+        assert!(
+            catalog
+                .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    worker
+        .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
+        .await
+        .unwrap();
+    let mounted = LtfsVolume::mount(&active.device).unwrap();
+    if shared_group && range_group {
+        // One common physical generation covers all four body cohorts.
+        assert_eq!(originals.len(), 22);
+        for partition in [&mounted.recovery().dp, &mounted.recovery().ip] {
+            let index = &partition.last_index.as_ref().unwrap().index;
+            assert_eq!(index.generation, base.generation + 1);
+            assert!(!index.incremental);
+        }
+    }
+    for (request, size, byte) in originals {
+        if scheduled
+            && (byte == 0
+                || (range_group && byte == later_byte)
+                || (shared_group && matches!(byte, 0x31..=0x33 | 0x55))
+                || (shared_group && range_group && byte == 0x61))
+        {
+            assert_eq!(
+                mounted
+                    .index()
+                    .find_file(&request.ltfs_path().unwrap())
+                    .unwrap()
+                    .xattr("tapers.s3.headers"),
+                Some(header.as_str())
+            );
+        }
+        let mut data = Vec::new();
+        mounted
+            .read_file_to_writer(&request.ltfs_path().unwrap(), &mut data)
+            .unwrap();
+        if range_group && byte == later_byte {
+            assert_eq!(data, fixture_range_original_data(size, byte));
+        } else {
+            assert_eq!(data, vec![byte; size]);
+        }
+        assert_eq!(
+            catalog.active_upload_result(&request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+fn fixture_range_original_data(size: usize, first: u8) -> Vec<u8> {
+    let part = size / crate::managed_catalog::MAX_RANGE_PARTS;
+    (0..crate::managed_catalog::MAX_RANGE_PARTS)
+        .flat_map(|ordinal| std::iter::repeat_n(first + ordinal as u8, part))
+        .collect()
+}
+
+#[cfg(all(test, feature = "fdb"))]
+async fn fixture_qualified_route_http(
+    worker: Worker,
+    active: ActiveDrive,
+    permit: Arc<Permission>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    owner: DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    barcode: &str,
+    base: ActiveIndexIdentity,
+    trace: Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    use sha2::{Digest, Sha256};
+    let catalog = worker.control.catalog.clone();
+    let serial = worker.control.serial.clone();
+    let route = worker.control.route;
+    let (send, requests) = mpsc::channel();
+    let (node, _events) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    worker.files.set_permission(permit.clone());
+    let local = u64::from(owner.claim.node);
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: local,
+            executor: Some(super::super::state::Executor {
+                node: local,
+                term: 1,
+                round: owner.claim.round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: worker.files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(node),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let drive = DriveHandle {
+        library: serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+        read_control: Some(worker.control.clone()),
+    };
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes.clone(),
+        context,
+        Default::default(),
+        vec![drive.clone()],
+        Default::default(),
+    ));
+    let native = TowerToHyperService::new(
+        super::super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes,
+            Default::default(),
+            Default::default(),
+            vec![drive],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let bucket = super::super::http::s3::bucket_name(&serial, &pool.to_string());
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = polls.clone();
+    let short = bytes::Bytes::from(vec![0x71; 512 << 10]);
+    let short_sha = format!("{:x}", Sha256::digest(&short));
+    let short_len = short.len();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        s3.call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/qualified-ineligible"))
+                .header("content-length", short_len)
+                .header("x-amz-content-sha256", short_sha)
+                .body(Body::from_stream(futures_util::stream::once(async move {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(short)
+                })))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(requests.try_recv().is_err());
+    let data = bytes::Bytes::from(vec![0x7a; 8 << 20]);
+    let sha = format!("{:x}", Sha256::digest(&data));
+    let query = format!(
+        "pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode("/qualified-native")
+    );
+    let response = native.call(axum::http::Request::builder().method("POST")
+        .uri(format!("/v1/fdb/uploads/{serial}/prepare?{query}"))
+        .body(Body::from(serde_json::json!({"operation": uuid::Uuid::new_v4(), "size": data.len(), "previous": null, "barcode": barcode, "sha256": sha}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let start = trace.lock().unwrap().len();
+    let initiator = u32::from(owner.claim.node);
+    let actor = std::thread::Builder::new()
+        .name("qualified-paged-http".into())
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive_as(0, initiator)))
+            });
+            worker.run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .body(Body::from(data.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 201, "{detail:?}");
+    let policy = catalog
+        .active_pool_for_route(&serial, route, pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let selected = catalog
+        .loaded_write_candidate(&serial, route, &owner.drive, &policy)
+        .await
+        .unwrap()
+        .expect("next exact qualified head");
+    assert_eq!(selected.writer_epoch, Some(epoch));
+    let uri = format!("/{bucket}/qualified-s3");
+    let response = s3
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .body(Body::from(data.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{detail:?}");
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap(),
+        base
+    );
+    let commands = trace.lock().unwrap()[start..].to_vec();
+    use crate::scsi::cdb::opcode;
+    assert_eq!(
+        commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+        8
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+            .count(),
+        2
+    );
+    assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+    let response = s3
+        .call(
+            axum::http::Request::builder()
+                .uri(&uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), data.len())
+            .await
+            .unwrap(),
+        data
+    );
+    assert!(
+        catalog
+            .loaded_write_candidate(&serial, route, &owner.drive, &policy)
+            .await
+            .unwrap()
+            .is_none(),
+        "read admission must invalidate retained paged route before moving tape"
+    );
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    actor.join().unwrap();
+}
+
+#[cfg(all(test, feature = "fdb"))]
+async fn fixture_terminal_upload_routing(
+    catalog: Arc<crate::managed_catalog::ManagedCatalog>,
+    route: crate::managed_catalog::ActiveLibraryRoute,
+    serial: &str,
+    owner: &DriveReadOwner,
+    pool: uuid::Uuid,
+    barcode: &str,
+    files: Arc<FileService>,
+    permit: Arc<Permission>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    alternate: (DriveReadOwner, u64),
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (send, executions) = mpsc::channel();
+    let (node, _events) = mpsc::channel();
+    let serial = serial.to_owned();
+    let local = u64::from(owner.claim.node);
+    files.set_permission(permit);
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: local,
+            executor: Some(super::super::state::Executor {
+                node: local,
+                term: 1,
+                round: owner.claim.round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files,
+        exec: Mutex::new(send),
+        node: Mutex::new(node),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(2),
+    });
+    let single_drive = DriveHandle {
+        library: serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+        read_control: Some(DeviceCatalog {
+            catalog: catalog.clone(),
+            serial: serial.clone(),
+            route,
+            storage: Default::default(),
+        }),
+    };
+    let drives = vec![single_drive.clone()];
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes.clone(),
+        context.clone(),
+        Default::default(),
+        drives.clone(),
+        Default::default(),
+    ));
+    let native = TowerToHyperService::new(
+        super::super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            Default::default(),
+            drives,
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let polls = Arc::new(AtomicUsize::new(0));
+    let data = bytes::Bytes::from(vec![0; 512 << 10]);
+    let sha = format!("{:x}", Sha256::digest(&data));
+    let body = || {
+        let data = data.clone();
+        let polls = polls.clone();
+        Body::from_stream(futures_util::stream::once(async move {
+            polls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(data)
+        }))
+    };
+    let bucket = super::super::http::s3::bucket_name(&serial, &pool.to_string());
+    let response = s3
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/terminal-s3"))
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .header("expect", "100-continue")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&detail).contains("SlowDown"),
+        "{detail:?}"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "S3 terminal upload consumed body"
+    );
+    assert!(executions.try_recv().is_err(), "terminal S3 selected actor");
+
+    let query = format!(
+        "pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode("/terminal-native")
+    );
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/fdb/uploads/{serial}/prepare?{query}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "operation": uuid::Uuid::new_v4(), "size": data.len(), "previous": null,
+                        "barcode": barcode, "sha256": sha,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .header("expect", "100-continue")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "native terminal upload consumed body"
+    );
+    assert!(
+        executions.try_recv().is_err(),
+        "terminal native selected actor"
+    );
+
+    // Now include the second actual loaded drive. The blocked target stays
+    // blocked even for a fixed-barcode PUT when a healthy alternative exists.
+    let (other, other_epoch) = alternate;
+    let other_files =
+        FileService::new(single_drive.context.files.spool_dir().join("routing-alt")).unwrap();
+    let (send, requests) = mpsc::channel();
+    let (events, _events) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let other_context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(other.claim.node),
+            executor: Some(super::super::state::Executor {
+                node: u64::from(other.claim.node),
+                term: 1,
+                round: other.claim.round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: other_files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(30),
+    });
+    let alternate_handle = DriveHandle {
+        library: serial.clone(),
+        drive: other.drive.clone(),
+        context: other_context.clone(),
+        read_control: Some(DeviceCatalog {
+            catalog: catalog.clone(),
+            serial: serial.clone(),
+            route,
+            storage: Default::default(),
+        }),
+    };
+    let control = DeviceCatalog {
+        catalog: catalog.clone(),
+        serial: serial.clone(),
+        route,
+        storage: Default::default(),
+    };
+    let alternate_media = library.clone();
+    let raw = alternate_media.drive_as(1, u32::from(other.claim.node));
+    let alternate_trace = raw.fixture_command_log_handle();
+    let alternate_worker = std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let permission = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(180);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permission.renew(other.claim.round, phase, deadline));
+            }
+            other_files.set_permission(permission.clone());
+            let guarded =
+                GuardedTransport::new(Box::new(raw), permission.clone(), other.claim.round);
+            reservation::verify_holder(&guarded, other.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(other.claim, None, guarded);
+            active.owner = Some(other.clone());
+            active.writer = Some(other_epoch);
+            active.onboarding_confirmed = true;
+            let node = other.claim.node;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(alternate_media.drive_as(1, u32::from(node))))
+            });
+            Worker {
+                control,
+                drive: other.drive,
+                node,
+                files: other_files,
+                events,
+                writable: true,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permission, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let drives = vec![single_drive, alternate_handle];
+    let s3 = TowerToHyperService::new(super::super::http::s3::drive_write_router(
+        catalog.clone(),
+        routes.clone(),
+        other_context,
+        Default::default(),
+        drives.clone(),
+        Default::default(),
+    ));
+    let native = TowerToHyperService::new(
+        super::super::http::catalog::drive_ha_writer_router(
+            catalog.clone(),
+            routes,
+            Default::default(),
+            Default::default(),
+            drives,
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let terminal_native = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .header("expect", "100-continue")
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal_native.status(), 503);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "explicit terminal target was rerouted"
+    );
+    assert!(executions.try_recv().is_err());
+    let status = native
+        .call(
+            axum::http::Request::builder()
+                .uri(format!("/v1/fdb/uploads/{serial}?{query}"))
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 202);
+    let disposition: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(status.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disposition["phase"], "ready");
+    assert_eq!(disposition["retry_allowed"], true);
+    let commands = alternate_trace.lock().unwrap().len();
+    let response = s3
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{bucket}/healthy-alternate"))
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{detail:?}");
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "alternative did not receive body"
+    );
+    assert!(
+        executions.try_recv().is_err(),
+        "terminal actor unexpectedly selected"
+    );
+    assert!(
+        alternate_trace.lock().unwrap()[commands..].contains(&crate::scsi::cdb::opcode::WRITE_6)
+    );
+    let query = format!(
+        "pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode("/healthy-native")
+    );
+    let response = native.call(axum::http::Request::builder()
+        .method("POST").uri(format!("/v1/fdb/uploads/{serial}/prepare?{query}"))
+        .body(Body::from(serde_json::json!({"operation": uuid::Uuid::new_v4(), "size": data.len(), "previous": null, "barcode": null, "sha256": sha}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let response = native
+        .call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/fdb/files/{serial}?{query}"))
+                .header("content-length", data.len())
+                .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let detail = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(status, 201, "{detail:?}");
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert!(executions.try_recv().is_err());
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    alternate_worker.join().unwrap();
 }
 
 #[cfg(test)]
@@ -1838,4 +4548,401 @@ mod write_authority_tests {
         assert_eq!(seen, [true, true]);
         assert!(observe_original_reservations(&mut seen, vec![false, true]).is_err());
     }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+async fn fixture_later_paged_fault(
+    worker: &Worker,
+    pool: uuid::Uuid,
+    catalog: &crate::managed_catalog::ManagedCatalog,
+    serial: &str,
+    route: crate::managed_catalog::ActiveLibraryRoute,
+    owner: &DriveReadOwner,
+    epoch: u64,
+    active: &mut ActiveDrive,
+    later_intent: &ActiveFileIntent,
+    body: &WriteBody,
+    producer: std::thread::JoinHandle<()>,
+    originals: &[(ActiveFileRequest, usize, u8)],
+    base: ActiveIndexIdentity,
+    barcode: &str,
+    library: &crate::scsi::onboarding_test_fixture::SimLibrary,
+    faults: &Arc<std::sync::Mutex<Vec<crate::scsi::onboarding_test_fixture::Fault>>>,
+    common_fault: bool,
+) {
+    use crate::scsi::cdb::opcode;
+    use sha2::Digest;
+    let later = later_intent.request();
+    let expected_metadata = catalog
+        .capture_paged_upload_metadata(route, std::slice::from_ref(&later))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .attributes;
+    let session = active.deferred_session.take().unwrap();
+    let key = owner.claim.reservation();
+    let original = catalog
+        .pending_deferred_body(&serial, route, epoch, owner.volume, key)
+        .await
+        .unwrap()
+        .unwrap();
+    let prior = catalog
+        .published_paged_deferred_group(&original, route, epoch, key)
+        .await
+        .unwrap();
+    let tracked =
+        crate::daemon::executor::monitor::Tracked::new(&active.device, "later-paged-unknown");
+    let seen = std::cell::RefCell::new([false]);
+    let intents = [later_intent.clone()];
+    let task_authority = || {
+        let observed = futures_executor::block_on(tokio::task::unconstrained(
+            catalog.check_active_write_group(&serial, route, epoch, &intents),
+        ))
+        .map_err(|e| TapeError::Catalog(e.to_string()))?;
+        observe_original_reservations(&mut *seen.borrow_mut(), observed)
+    };
+    let checked = Guard::new_bracketed_read(&tracked, || {
+        task_authority()?;
+        reservation::verify_holder_without_ua_retry(&active.device, key)
+    })
+    .with_fixed_body_authority(&task_authority);
+    let volume = session.resume(&checked, key).unwrap();
+    let uploads = [crate::daemon::media_write::ActiveMediaUpload {
+        intent: later_intent.clone(),
+        source: body.media_source(),
+    }];
+    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+    faults.lock().unwrap().push(Fault {
+        opcode: opcode::WRITE_FILEMARKS_6,
+        action: FaultAction::HostError(0x03),
+        after: 0,
+        remaining: 1,
+    });
+    let error = Box::pin(crate::daemon::media_write::append_deferred_active_group(
+        catalog,
+        volume,
+        route,
+        &uploads,
+        2 << 20,
+        None,
+        Some(&prior),
+        || {},
+    ))
+    .await
+    .err()
+    .expect("injected WFM must not publish");
+    producer.join().unwrap();
+    assert!(
+        matches!(&error, TapeError::CommitFailed { stage, .. } if stage == "body_barrier"),
+        "{error:?}"
+    );
+    for (request, _, _) in originals {
+        assert_eq!(
+            catalog.active_upload_result(request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+    assert!(
+        catalog
+            .active_upload_result(&later, route)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Model the uncertain WFM reply with all original body records
+    // physically surviving the reset. Recovery must still prove them.
+    assert!(library.with_cartridge_mut(barcode, |tape| {
+        let dp = &mut tape.partitions[1];
+        dp.flushed = dp.objects.len();
+    }));
+    let original_tape = library.cartridge(barcode).unwrap();
+    library.reset_drive(0);
+    let successor_owner = catalog
+        .fixture_later_paged_drive_owner(&serial, route, &owner)
+        .await
+        .unwrap();
+    let successor_key = successor_owner.claim.reservation();
+    let raw = library.drive_as(0, u32::from(successor_owner.claim.node));
+    raw.fixture_set_execution_guard(Some((successor_owner.claim.round, 43)));
+    reservation::fence(&raw, successor_key).unwrap();
+    let writer = catalog
+        .bind_volume_writer(&serial, route, &successor_owner)
+        .await
+        .unwrap();
+    let before = raw.command_log().len();
+    let pending = catalog
+        .pending_deferred_body(&serial, route, writer, owner.volume, successor_key)
+        .await
+        .unwrap()
+        .expect("first leader still protects later attempt");
+    assert_eq!(pending, original);
+    // A shorter physical tail or changed already-published body can
+    // never authorize WFM, publication, or an earlier checkpoint.
+    let old_block = prior.body_end() as usize - 1;
+    let shared = originals
+        .iter()
+        .find(|(_, size, _)| *size < crate::tape::commands::BATCH_RECORD_BYTES);
+    let last_record = original_tape.partitions[1].objects.last().unwrap().clone();
+    for partial in [true, false] {
+        use crate::scsi::onboarding_test_fixture::LogicalObject;
+        assert!(library.with_cartridge_mut(barcode, |tape| {
+            let dp = &mut tape.partitions[1];
+            if partial {
+                assert_eq!(dp.objects.pop(), Some(last_record.clone()));
+                dp.flushed = dp.objects.len();
+            } else {
+                let LogicalObject::Record(bytes) = &mut dp.objects[old_block] else {
+                    panic!("expected an earlier original body record");
+                };
+                if shared.is_some() {
+                    // The packed physical record includes its last bytes even when
+                    // they are beyond an earlier logical member's extent.
+                    *bytes.last_mut().unwrap() ^= 1;
+                } else {
+                    bytes[0] ^= 1;
+                }
+            }
+        }));
+        let rejected_at = raw.command_log().len();
+        assert!(
+            catalog
+                .checkpoint_published_deferred_body_with_admission(
+                    &pending,
+                    route,
+                    writer,
+                    successor_key,
+                    &raw,
+                    true,
+                    || true,
+                )
+                .await
+                .is_err()
+        );
+        let rejected = raw.command_log();
+        assert!(!rejected[rejected_at..].iter().any(|op| matches!(
+            *op,
+            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+        )));
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        assert_eq!(
+            catalog
+                .active_upload_result(&originals[0].0, route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+        assert!(
+            catalog
+                .active_upload_result(&later, route)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(library.with_cartridge_mut(barcode, |tape| {
+            let dp = &mut tape.partitions[1];
+            if partial {
+                dp.objects.push(last_record.clone());
+                dp.flushed = dp.objects.len();
+            } else {
+                dp.objects[old_block] = original_tape.partitions[1].objects[old_block].clone();
+            }
+        }));
+    }
+    // The second fault fixture stops at successful original registration
+    // before the typed marker. A second successor must publish that
+    // known registered original without issuing another WFM.
+    let (raw, writer, successor_key, before, current_owner) = if common_fault {
+        catalog
+            .fixture_later_registration_before_marker(&pending, route, writer, successor_key, &raw)
+            .await
+            .unwrap();
+        let commands = raw.command_log();
+        assert_eq!(
+            commands[before..]
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                .count(),
+            1
+        );
+        assert!(!commands[before..].contains(&opcode::WRITE_6));
+        assert!(!commands[before..].contains(&opcode::WRITE_ATTRIBUTE));
+        assert!(
+            catalog
+                .active_upload_result(&later, route)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            catalog
+                .active_upload_result(&originals[0].0, route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        library.reset_drive(0);
+        let successor = catalog
+            .fixture_later_paged_drive_owner(&serial, route, &successor_owner)
+            .await
+            .unwrap();
+        let key = successor.claim.reservation();
+        let device = library.drive_as(0, u32::from(successor.claim.node));
+        device.fixture_set_execution_guard(Some((successor.claim.round, 44)));
+        reservation::fence(&device, key).unwrap();
+        let writer = catalog
+            .bind_volume_writer(&serial, route, &successor)
+            .await
+            .unwrap();
+        let before = device.command_log().len();
+        assert_eq!(
+            catalog
+                .pending_deferred_body(&serial, route, writer, owner.volume, key)
+                .await
+                .unwrap(),
+            Some(pending.clone())
+        );
+        (device, writer, key, before, successor)
+    } else {
+        (raw, writer, successor_key, before, successor_owner)
+    };
+    // Recover the original later group without admitting an index checkpoint.
+    assert_eq!(
+        catalog
+            .checkpoint_published_deferred_body_with_admission(
+                &pending,
+                route,
+                writer,
+                successor_key,
+                &raw,
+                true,
+                || false,
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap(),
+        base
+    );
+    assert_eq!(
+        catalog.active_upload_result(&later, route).await.unwrap(),
+        Some(PublishOutcome::AlreadyApplied(1))
+    );
+    let commands = raw.command_log();
+    assert!(!commands[before..].contains(&opcode::WRITE_6));
+    assert_eq!(
+        commands[before..]
+            .iter()
+            .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+            .count(),
+        usize::from(!common_fault)
+    );
+    assert!(!commands[before..].contains(&opcode::WRITE_ATTRIBUTE));
+    assert_eq!(
+        library.cartridge(barcode).unwrap().partitions[1].objects,
+        original_tape.partitions[1].objects
+    );
+    for (request, _, _) in originals {
+        assert_eq!(
+            catalog.active_upload_result(request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
+    if let Some((shared_request, size, byte)) = shared {
+        // Prove live shared reads from the successor after publication but before
+        // a common physical index exists. Use the same normal GET helper.
+        Box::pin(crate::daemon::drive::fixture_http_paged_read(
+            worker.control.clone(),
+            current_owner.clone(),
+            writer,
+            pool,
+            worker.files.clone(),
+            library.clone(),
+            u32::from(current_owner.claim.node),
+            &shared_request.ltfs_path().unwrap(),
+            &vec![*byte; *size],
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+    }
+    // All original groups now form one complete physical prefix.
+    let settled = Box::pin(catalog.checkpoint_published_deferred_body_with_admission(
+        &pending,
+        route,
+        writer,
+        successor_key,
+        &raw,
+        true,
+        || true,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(settled.generation, base.generation + 1);
+    assert_eq!(
+        catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap(),
+        settled
+    );
+    let mounted = LtfsVolume::mount(&raw).unwrap();
+    let latest_file = mounted
+        .index()
+        .find_file(&later_intent.ltfs_path().unwrap())
+        .unwrap();
+    if let Some(metadata) = expected_metadata {
+        for attr in &metadata.xattrs {
+            assert_eq!(latest_file.xattr(&attr.key), Some(attr.value.as_str()));
+        }
+    }
+    let mut recovered = Vec::new();
+    mounted
+        .read_file_to_writer(&later_intent.ltfs_path().unwrap(), &mut recovered)
+        .unwrap();
+    let digest: [u8; 32] = sha2::Sha256::digest(&recovered).into();
+    assert_eq!(
+        later.expected_digest,
+        crate::managed_catalog::ContentDigest::Sha256(digest)
+    );
+    assert!(mounted.index().find_file("/paged-worker-00").is_some());
+    if shared.is_some() {
+        for (request, size, byte) in originals {
+            let mut contents = Vec::new();
+            mounted
+                .read_file_to_writer(&request.ltfs_path().unwrap(), &mut contents)
+                .unwrap();
+            assert_eq!(contents, vec![*byte; *size]);
+        }
+    }
+    assert_eq!(
+        catalog.active_upload_result(&later, route).await.unwrap(),
+        Some(PublishOutcome::AlreadyApplied(1))
+    );
 }

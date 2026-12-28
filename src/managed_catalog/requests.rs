@@ -868,6 +868,13 @@ pub(super) async fn purge_expired_page(
         ..RangeOption::default()
     };
     let rows = tr.get_range(&range, 1, false).await?;
+    // A future-format reference is not an ordinary terminal receipt. Validate
+    // the whole selected batch before staging any clears, even if expired.
+    for row in rows.iter() {
+        let raw = row.value();
+        target_reference::require_legacy_result(row.key(), raw)?;
+        terminal_result(raw, raw.get(1..33).unwrap_or_default())?;
+    }
     #[cfg(feature = "fdb")]
     let range_keys = reservation::expired_range_record_keys_at(
         tr,
@@ -888,6 +895,27 @@ pub(super) async fn purge_expired_page(
     }
     #[cfg(not(feature = "fdb"))]
     Ok(rows.len())
+}
+
+/// Exercise the real retention transaction in isolated drive-route fixtures,
+/// whose legacy whole-library maintenance API deliberately refuses the route.
+#[cfg(test)]
+pub(super) async fn fixture_expire_request_window_at(
+    tr: &Transaction,
+    namespace: Uuid,
+) -> Result<usize> {
+    let initial = window(tr, namespace).await?;
+    let WindowOutcome::Advanced(rotated) =
+        maintenance::rotate(tr, namespace, initial.accepting).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    let WindowOutcome::Advanced(_) =
+        advance_floor_at(tr, namespace, initial.first_retained, rotated.accepting).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    purge_expired_page(tr, namespace, MAX_PAGE).await
 }
 
 #[cfg(test)]

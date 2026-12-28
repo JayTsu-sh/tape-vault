@@ -55,6 +55,8 @@ pub(in crate::daemon) struct Tracked<'a> {
     error: Mutex<Option<TapeMonitorError>>,
     write_fault: Mutex<Option<WriteFaultObservation>>,
     body: Cell<Option<BodyReadTiming>>,
+    #[cfg(all(test, feature = "fdb"))]
+    fixture_reads: Cell<u64>,
     #[cfg(feature = "fdb")]
     last_write: Cell<Option<Instant>>,
 }
@@ -66,6 +68,8 @@ impl<'a> Tracked<'a> {
             error: Mutex::new(None),
             write_fault: Mutex::new(None),
             body: Cell::new(None),
+            #[cfg(all(test, feature = "fdb"))]
+            fixture_reads: Cell::new(0),
             #[cfg(feature = "fdb")]
             last_write: Cell::new(None),
         }
@@ -294,6 +298,10 @@ impl<'a> Tracked<'a> {
     pub fn last_write(&self) -> Option<Instant> {
         self.last_write.get()
     }
+    #[cfg(all(test, feature = "fdb"))]
+    pub(in crate::daemon) fn fixture_read_count(&self) -> u64 {
+        self.fixture_reads.get()
+    }
     pub fn body_read_timing(&self) -> BodyReadTiming {
         self.body.get().unwrap_or_default()
     }
@@ -336,6 +344,10 @@ impl ScsiTransport for Tracked<'_> {
         out: &mut [u8],
         timeout: u32,
     ) -> Result<crate::scsi::device::ScsiResult> {
+        #[cfg(all(test, feature = "fdb"))]
+        if cdb.first() == Some(&opcode::READ_6) {
+            self.fixture_reads.set(self.fixture_reads.get() + 1);
+        }
         let measured = self
             .body
             .get()

@@ -78,6 +78,64 @@ fn operation_key(namespace: Uuid, operation: Uuid) -> Vec<u8> {
     key
 }
 
+/// Exact bounded source rows for a shared original member.
+pub(in crate::managed_catalog) async fn shared_metadata_page_at(
+    tr: &Transaction,
+    request: &ActiveFileRequest,
+) -> Result<Vec<u8>> {
+    let attributes = tr.get(&key(request), false).await?;
+    let operation = tr
+        .get(
+            &operation_key(request.namespace, request.operation_id),
+            false,
+        )
+        .await?;
+    let a = attributes.as_deref().unwrap_or_default();
+    let o = operation.as_deref().unwrap_or_default();
+    if attributes.as_ref().is_some_and(|row| row.is_empty())
+        || operation.as_ref().is_some_and(|row| row.is_empty())
+        || a.len() > LIMIT
+        || o.len() > LIMIT
+    {
+        return Err(CatalogError::Corrupt("共享原 S3 属性记录无效"));
+    }
+    let mut page = Vec::with_capacity(8 + a.len() + o.len());
+    page.extend_from_slice(&(a.len() as u32).to_be_bytes());
+    page.extend_from_slice(&(o.len() as u32).to_be_bytes());
+    page.extend_from_slice(a);
+    page.extend_from_slice(o);
+    decode_shared_metadata_page(&page, request)?;
+    Ok(page)
+}
+
+pub(in crate::managed_catalog) fn decode_shared_metadata_page(
+    page: &[u8],
+    request: &ActiveFileRequest,
+) -> Result<Option<FileMetadata>> {
+    let corrupt = || CatalogError::Corrupt("共享原 S3 属性或原操作不同");
+    if page.len() < 8 {
+        return Err(corrupt());
+    }
+    let a = u32::from_be_bytes(page[..4].try_into().unwrap()) as usize;
+    let o = u32::from_be_bytes(page[4..8].try_into().unwrap()) as usize;
+    if a > LIMIT || o > LIMIT || page.len() != 8 + a + o || (a == 0 && o != 0) {
+        return Err(corrupt());
+    }
+    if o != 0 {
+        let original = decode_operation(&page[8 + a..], request.namespace, request.operation_id)?;
+        if original.request != *request {
+            return Err(corrupt());
+        }
+    }
+    if a == 0 {
+        Ok(None)
+    } else {
+        decode(&page[8..8 + a], request)
+            .map(Some)
+            .map_err(|_| corrupt())
+    }
+}
+
 fn encode_operation(original: &OriginalOperation) -> Result<Vec<u8>> {
     let payload =
         serde_json::to_vec(original).map_err(|_| CatalogError::Invalid("S3 原操作身份编码失败"))?;
@@ -112,6 +170,13 @@ fn decode_operation(raw: &[u8], namespace: Uuid, operation: Uuid) -> Result<Orig
         return Err(corrupt());
     }
     Ok(original)
+}
+
+/// Canonical upload attributes captured at one read version before a selected
+/// paged group opens its direct data sources.
+pub(crate) struct PagedUploadMetadata {
+    pub attributes: Option<FileMetadata>,
+    pub digest: [u8; 32],
 }
 
 impl ManagedCatalog {
@@ -235,6 +300,34 @@ impl ManagedCatalog {
             })
             .await?
     }
+    pub(crate) async fn capture_paged_upload_metadata(
+        &self,
+        route: ActiveLibraryRoute,
+        requests: &[ActiveFileRequest],
+    ) -> Result<Vec<PagedUploadMetadata>> {
+        let first = requests.first().ok_or(CatalogError::Incomplete)?;
+        let tr = self.db.create_trx()?;
+        if routing::require_expected_active_namespace(&tr, &first.library_serial, Some(route))
+            .await?
+            != first.namespace
+            || requests.iter().any(|request| {
+                request.namespace != first.namespace
+                    || request.library_serial != first.library_serial
+                    || request.expected_version.is_some()
+            })
+        {
+            return Err(CatalogError::Invalid("分页原上传属性请求范围不同"));
+        }
+        futures_util::future::try_join_all(requests.iter().map(|request| async {
+            let page = shared_metadata_page_at(&tr, request).await?;
+            Ok(PagedUploadMetadata {
+                attributes: decode_shared_metadata_page(&page, request)?,
+                digest: Sha256::digest(&page).into(),
+            })
+        }))
+        .await
+    }
+
     pub(crate) async fn s3_upload_metadata(
         &self,
         route: ActiveLibraryRoute,

@@ -17,6 +17,9 @@ struct VolumeWriteBinding {
     recovering: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     space: Option<WriteSpace>,
+    #[cfg(feature = "fdb")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qualified_paged: Option<reservation::QualifiedPagedRoute>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -458,6 +461,35 @@ pub(super) async fn plan_space_debit_bytes(
         writer,
         capacity: (intent.volume_id, remaining),
     }))
+}
+
+/// Only the isolated deferred-shared fixture's exact never-issued group
+/// cancellation may restore its single original physical debit.
+pub(super) async fn refund_unissued_shared_space_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    bytes: u64,
+) -> Result<()> {
+    let mut writer = writer_at(tr, intent.namespace, intent.volume_id)
+        .await?
+        .filter(|writer| writer.epoch == intent.owner_epoch && !writer.recovering)
+        .ok_or(CatalogError::OwnerFenced)?;
+    let space = writer
+        .space
+        .as_mut()
+        .filter(|space| space.generation == intent.volume_generation)
+        .ok_or(CatalogError::Incomplete)?;
+    if known_remaining_at(tr, intent.volume_id).await? != Some(space.remaining) {
+        return Err(CatalogError::PoolBusy);
+    }
+    space.remaining = space
+        .remaining
+        .checked_add(bytes)
+        .ok_or(CatalogError::Invalid("共享取消容量溢出"))?;
+    let remaining = space.remaining;
+    store_writer(tr, intent.namespace, intent.volume_id, &writer)?;
+    tr.set(&capacity_key(intent.volume_id), &remaining.to_be_bytes());
+    Ok(())
 }
 
 pub(super) fn is_drive_epoch(epoch: u64) -> bool {
@@ -929,9 +961,26 @@ pub(crate) struct LoadedWriteCandidate {
     pub(crate) writer_epoch: Option<u64>,
     pub(crate) densities: u16,
     pub(crate) remaining: Option<u64>,
+    pub(crate) paged_continuation: Option<bool>,
 }
 
 async fn appendable_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+    pool: &PoolRecord,
+) -> Result<Option<String>> {
+    let Some(barcode) = appendable_media_at(tr, ns, serial, volume, pool).await? else {
+        return Ok(None);
+    };
+    if !file_slot_available_at(tr, ns, serial, volume, pool).await? {
+        return Ok(None);
+    }
+    Ok(Some(barcode))
+}
+
+async fn appendable_media_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
@@ -966,12 +1015,21 @@ async fn appendable_at(
             _ => Err(error),
         };
     }
-    match reservation::occupied_file_count_at(tr, ns, serial, volume).await {
-        Ok(count) if count < pool.file_limit => {}
-        Ok(_) | Err(CatalogError::Incomplete | CatalogError::PoolBusy) => return Ok(None),
-        Err(error) => return Err(error),
-    }
     Ok(Some(placement.barcode))
+}
+
+async fn file_slot_available_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+    pool: &PoolRecord,
+) -> Result<bool> {
+    match reservation::occupied_file_count_at(tr, ns, serial, volume).await {
+        Ok(count) => Ok(count < pool.file_limit),
+        Err(CatalogError::Incomplete | CatalogError::PoolBusy) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn excluded_write_volumes(
@@ -1266,7 +1324,7 @@ impl ManagedCatalog {
                 _ => Err(error),
             };
         }
-        let Some(barcode) = appendable_at(&tr, ns, serial, volume, pool).await? else {
+        let Some(barcode) = appendable_media_at(&tr, ns, serial, volume, pool).await? else {
             return Ok(None);
         };
         let (_, current) = active_volume::observed_at(&tr, serial, volume).await?;
@@ -1274,13 +1332,112 @@ impl ManagedCatalog {
             .generation
             .checked_add(1)
             .ok_or(CatalogError::Corrupt("卷代次溢出"))?;
-        let pending = !reservation::volume_reservations_empty(&tr, volume, next).await?
-            || !reservation::volume_reservations_empty(&tr, volume, current.generation).await?;
+        let pending_next = !reservation::volume_reservations_empty(&tr, volume, next).await?;
+        let pending_current =
+            !reservation::volume_reservations_empty(&tr, volume, current.generation).await?;
+        let pending = pending_next || pending_current;
         let writer = writer_at(&tr, ns, volume).await?;
         if writer.as_ref().is_some_and(|writer| {
             writer.drive != drive || writer.claim != claim || writer.recovering
         }) {
             return Ok(None);
+        }
+        // A reservation at the already-observed generation is not a current
+        // append attempt. It must be settled by its original recovery path.
+        if pending_current {
+            return Ok(None);
+        }
+        let mut paged_continuation = None;
+        let group_remaining = if pending_next {
+            let Some(writer) = writer.as_ref() else {
+                return Ok(None);
+            };
+            if writer
+                .space
+                .as_ref()
+                .is_none_or(|space| space.generation != next)
+            {
+                return Ok(None);
+            }
+            if let Some(qualified) = writer.qualified_paged.as_ref() {
+                match reservation::qualified_route_at(
+                    &tr,
+                    serial,
+                    route,
+                    writer.epoch,
+                    current,
+                    claim.reservation(),
+                    qualified,
+                )
+                .await
+                {
+                    Ok(true) => paged_continuation = Some(qualified.shared),
+                    Ok(false) => return Ok(None),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete
+                                | CatalogError::PoolBusy
+                                | CatalogError::OwnerFenced
+                                | CatalogError::Corrupt(_)
+                                | CatalogError::Invalid(_)
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                None
+            } else {
+                match reservation::pending_frontier_queueable_at(
+                    &tr,
+                    serial,
+                    route,
+                    writer.epoch,
+                    current,
+                    claim.reservation(),
+                )
+                .await
+                {
+                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(None) => return Ok(None),
+                    Err(error)
+                        if matches!(
+                            error.domain(),
+                            CatalogError::Incomplete
+                                | CatalogError::PoolBusy
+                                | CatalogError::OwnerFenced
+                                | CatalogError::Corrupt(_)
+                                | CatalogError::Invalid(_)
+                        ) =>
+                    {
+                        log::debug!("写驱原正文暂不可继续 {}: {error}", volume);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        } else {
+            None
+        };
+        match file_slot_available_at(&tr, ns, serial, volume, pool).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error)
+                if pending
+                    && matches!(
+                        error.domain(),
+                        CatalogError::Incomplete
+                            | CatalogError::PoolBusy
+                            | CatalogError::OwnerFenced
+                            | CatalogError::Corrupt(_)
+                            | CatalogError::Invalid(_)
+                    ) =>
+            {
+                log::debug!("写驱原正文占用暂不可继续 {}: {error}", volume);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         }
         let remaining = match writer.as_ref().and_then(|writer| writer.space.as_ref()) {
             Some(space) => Some(space.remaining),
@@ -1289,6 +1446,13 @@ impl ManagedCatalog {
         if !capacity_fits(remaining, 0) {
             return Ok(None);
         }
+        // Expose the smaller routing allowance without changing the durable
+        // tape capacity used by recall/rotation. A group ceiling never makes
+        // a tape physically full or forces a checkpoint.
+        let remaining = match group_remaining {
+            Some(group) => Some(remaining.map_or(group, |media| group.min(media))),
+            None => remaining,
+        };
         Ok(Some(LoadedWriteCandidate {
             owner,
             barcode,
@@ -1297,6 +1461,7 @@ impl ManagedCatalog {
             writer_epoch: writer.map(|writer| writer.epoch),
             densities: write_densities,
             remaining,
+            paged_continuation,
         }))
     }
 
@@ -1445,6 +1610,8 @@ impl ManagedCatalog {
                             epoch,
                             recovering: previous.is_some(),
                             space: None,
+                            #[cfg(feature = "fdb")]
+                            qualified_paged: None,
                         })?;
                         // Domain errors returned by retry_result commit queued
                         // mutations. Finish all fallible preparation first.
@@ -1455,6 +1622,128 @@ impl ManagedCatalog {
                             tr.set(&fault_authority_key(ns, owner.volume), &history);
                         }
                         Ok(epoch)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    /// Publish only the actor's exact retained paged session as a routing
+    /// hint; the actual body reservation still proves the full write lane.
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn qualify_paged_route(
+        &self,
+        route: ActiveLibraryRoute,
+        original: &ActiveFileIntent,
+        reservation: crate::scsi::reservation::ReservationKey,
+        witness: &crate::ltfs::volume::PagedRouteWitness,
+        shared: bool,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = require_for_route(
+                            &tr,
+                            &original.library_serial,
+                            route,
+                            original.owner_epoch,
+                            original.volume_id,
+                        )
+                        .await?;
+                        let mut writer = writer_at(&tr, ns, original.volume_id)
+                            .await?
+                            .filter(|writer| {
+                                writer.epoch == original.owner_epoch
+                                    && !writer.recovering
+                                    && writer.claim.reservation() == reservation
+                            })
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        let qualification = super::reservation::qualify_route_at(
+                            &tr,
+                            original,
+                            route,
+                            original.owner_epoch,
+                            reservation,
+                            witness,
+                            shared,
+                        )
+                        .await?;
+                        writer.qualified_paged = Some(qualification);
+                        store_writer(&tr, ns, original.volume_id, &writer)
+                    }
+                    .await,
+                )
+            })
+            .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_qualified_route_stale_witness(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: &DriveReadOwner,
+        pool: &PoolRecord,
+    ) {
+        let key = key(route.route.namespace, owner.volume);
+        let tr = self.db.create_trx().unwrap();
+        let raw = tr.get(&key, false).await.unwrap().unwrap().to_vec();
+        for scenario in 0..3 {
+            let mut forged: VolumeWriteBinding = serde_json::from_slice(&raw).unwrap();
+            match scenario {
+                0 => forged.qualified_paged = None,
+                1 => forged.claim.round += 1,
+                2 => forged
+                    .qualified_paged
+                    .as_mut()
+                    .unwrap()
+                    .fixture_stale_root(),
+                _ => unreachable!(),
+            }
+            let tr = self.db.create_trx().unwrap();
+            tr.set(&key, &encode_writer(&forged).unwrap());
+            tr.commit().await.unwrap();
+            assert!(
+                self.loaded_write_candidate(serial, route, &owner.drive, pool)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let tr = self.db.create_trx().unwrap();
+        tr.set(&key, &raw);
+        tr.commit().await.unwrap();
+        assert!(
+            self.loaded_write_candidate(serial, route, &owner.drive, pool)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn clear_qualified_paged_route(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+    ) -> Result<()> {
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
+                        let mut writer = writer_at(&tr, ns, volume)
+                            .await?
+                            .filter(|writer| writer.epoch == epoch)
+                            .ok_or(CatalogError::OwnerFenced)?;
+                        if writer.qualified_paged.take().is_some() {
+                            store_writer(&tr, ns, volume, &writer)?;
+                        }
+                        Ok(())
                     }
                     .await,
                 )

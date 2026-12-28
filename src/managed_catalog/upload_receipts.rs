@@ -109,6 +109,15 @@ pub(super) struct Preparation {
 }
 
 impl Preparation {
+    pub(super) fn captured_rows(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut rows = Vec::new();
+        if let Some(inline) = self.inline {
+            rows.push((inline_key(&self.key), inline));
+        }
+        rows.push((self.key, self.value));
+        rows
+    }
+
     pub(super) fn apply(self, tr: &Transaction) {
         if let Some(inline) = self.inline {
             tr.set(&inline_key(&self.key), &inline);
@@ -215,6 +224,10 @@ pub(super) async fn retained_at(
     intent: &ActiveFileRequest,
     terminal: &[u8],
     version: u64,
+    #[cfg(test)] projection: Option<(
+        ActiveLibraryRoute,
+        &reservation::directory_overlay::VerifiedReadGroup<'_>,
+    )>,
 ) -> Result<(Record, CommitReceipt)> {
     let namespace = intent.namespace;
     let raw = tr
@@ -230,6 +243,14 @@ pub(super) async fn retained_at(
         || receipt.expected_version.unwrap_or(0).checked_add(1) != Some(version)
     {
         return Err(CatalogError::Corrupt("原上传回执与终态不一致"));
+    }
+    #[cfg(test)]
+    if let Some((route, group)) = projection {
+        if terminal.first() != Some(&2) {
+            return Err(CatalogError::Corrupt("实验分页目录原终态类型不同"));
+        }
+        group.require_member(tr, route, intent, &receipt)?;
+        return Ok((record, receipt));
     }
     #[cfg(feature = "fdb")]
     if terminal.first() == Some(&2) {
@@ -271,22 +292,41 @@ impl ManagedCatalog {
                 PublishOutcome::RequestEpochClosed,
             ));
         }
-        let Some(terminal) = tr
-            .get(
-                &op_key(namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?
-        else {
+        let terminal_key = op_key(namespace, intent.request_epoch, intent.operation_id);
+        let Some(terminal) = tr.get(&terminal_key, false).await? else {
             return Ok(UploadReceiptOutcome::Unconfirmed);
         };
+        if let Some(reference) = target_reference::paged_result(&terminal_key, &terminal)? {
+            let Some(member) =
+                reservation::directory_overlay::typed::read_member_at(&tr, reference).await?
+            else {
+                return Ok(UploadReceiptOutcome::Unconfirmed);
+            };
+            if !member.matches_request(intent) {
+                return Ok(UploadReceiptOutcome::Rejected(
+                    PublishOutcome::OperationConflict,
+                ));
+            }
+            return Ok(UploadReceiptOutcome::Committed(Box::new(
+                member.upload_receipt(max_attributes_bytes)?,
+            )));
+        }
+        target_reference::require_legacy_result(&terminal_key, &terminal)?;
         let version = match requests::reservation_terminal_result(&terminal, &intent.fingerprint())?
         {
             PublishOutcome::AlreadyApplied(version) => version,
             result => return Ok(UploadReceiptOutcome::Rejected(result)),
         };
         let key = record_key(namespace, intent.request_epoch, intent.operation_id);
-        let (record, receipt) = retained_at(&tr, intent, &terminal, version).await?;
+        let (record, receipt) = retained_at(
+            &tr,
+            intent,
+            &terminal,
+            version,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
         if record.attributes_len as usize > max_attributes_bytes {
             return Err(CatalogError::Invalid("原上传属性超过读取预算"));
         }

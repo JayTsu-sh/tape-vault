@@ -1892,6 +1892,10 @@ impl ScsiTransport for ScopedSgTransport {
         self.inner.identity()
     }
 
+    fn has_sg_session_epoch(&self) -> bool {
+        self.inner.has_sg_session_epoch()
+    }
+
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()
     }

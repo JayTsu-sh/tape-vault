@@ -14,6 +14,130 @@ fn member(template: &ActiveFileIntent, name: &str, bytes: &[u8]) -> ActiveFileIn
 }
 
 #[test]
+fn deferred_shared_record_codec_requires_its_own_immutable_version() {
+    let (template, route, start) = super::super::tests::original();
+    let bodies = [&[0x11][..], &[0x22][..]];
+    let intents = [
+        member(&template, "first", bodies[0]),
+        member(&template, "second", bodies[1]),
+    ];
+    let plan = SharedRecordPlan::new(
+        route,
+        Uuid::new_v4(),
+        &start,
+        &intents,
+        SharedTail::ZeroPadded,
+    )
+    .unwrap();
+    let budget = plan.storage_bytes();
+    let packed = PackedSharedRecords::fill(plan, bodies, budget).unwrap();
+    let reservation = DeferredSharedReservation::new(&packed).unwrap();
+    let encoded = reservation.encode();
+    assert_eq!(
+        DeferredSharedReservation::decode(&encoded)
+            .unwrap()
+            .encode(),
+        encoded
+    );
+    assert!(PendingSharedRecords::decode(&encoded).is_err());
+    assert!(DeferredSharedReservation::decode(&reservation.0.encode()).is_err());
+    let mut damaged = encoded.clone();
+    damaged[12] ^= 1;
+    assert!(DeferredSharedReservation::decode(&damaged).is_err());
+    let mut old_marker = encoded;
+    old_marker[..4].copy_from_slice(b"SRR1");
+    assert!(PendingSharedRecords::decode(&old_marker).is_err());
+}
+
+#[test]
+fn shared_record_plan_rejects_incompatible_record_geometry() {
+    let (template, route, mut start) = super::super::tests::original();
+    let intent = member(&template, "small", &[0x11]);
+    for block_size in [256 << 10, 1 << 20] {
+        start.block_size = block_size;
+        assert!(
+            SharedRecordPlan::new(
+                route,
+                Uuid::new_v4(),
+                &start,
+                std::slice::from_ref(&intent),
+                SharedTail::Short,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn shared_record_reader_fills_the_final_nonoverlapping_slices() {
+    use std::cell::RefCell;
+
+    struct Fragments<'a> {
+        remaining: &'a [u8],
+        writes: &'a RefCell<Vec<(usize, usize)>>,
+    }
+    impl Read for Fragments<'_> {
+        fn read(&mut self, dest: &mut [u8]) -> std::io::Result<usize> {
+            let size = dest.len().min(self.remaining.len()).min(4096);
+            if size > 0 {
+                self.writes
+                    .borrow_mut()
+                    .push((dest.as_ptr() as usize, size));
+                dest[..size].copy_from_slice(&self.remaining[..size]);
+                self.remaining = &self.remaining[size..];
+            }
+            Ok(size)
+        }
+    }
+
+    let (template, route, start) = super::super::tests::original();
+    let first = vec![0x11; BATCH_RECORD_BYTES - (100 << 10)];
+    let second = vec![0x22; 150 << 10];
+    let third = vec![0x33; 1];
+    let bodies = [&first[..], &second[..], &third[..]];
+    let intents = [
+        member(&template, "first", &first),
+        member(&template, "second", &second),
+        member(&template, "third", &third),
+    ];
+    let plan = SharedRecordPlan::new(
+        route,
+        Uuid::new_v4(),
+        &start,
+        &intents,
+        SharedTail::ZeroPadded,
+    )
+    .unwrap();
+    let budget = plan.storage_bytes();
+    let writes = RefCell::new(Vec::new());
+    let packed = PackedSharedRecords::fill(
+        plan,
+        bodies.map(|remaining| Fragments {
+            remaining,
+            writes: &writes,
+        }),
+        budget,
+    )
+    .unwrap();
+    let start_address = packed.records().next().unwrap().as_ptr() as usize;
+    let mut supplied = 0;
+    for (address, size) in writes.into_inner() {
+        assert_eq!(address, start_address + supplied);
+        supplied += size;
+    }
+    assert_eq!(supplied, first.len() + second.len() + third.len());
+    assert_eq!(
+        packed.records().map(<[u8]>::len).sum::<usize>(),
+        2 * BATCH_RECORD_BYTES
+    );
+    assert!(
+        packed.records().last().unwrap()[(50 << 10) + 1..]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+}
+
+#[test]
 fn shared_record_crosses_exact_hundred_and_fifty_kib_slices() {
     let (template, route, start) = super::super::tests::original();
     let left = vec![0x11; BATCH_RECORD_BYTES - (100 << 10)];
@@ -427,6 +551,41 @@ async fn shared_records_simulated_tape_readback_and_range_clip_exclude_neighbors
         removed.root.files.retain(|file| file.name != "left");
         assert_eq!(removed.find_file("crossing"), parsed.find_file("crossing"));
         assert_eq!(removed.find_file("right"), parsed.find_file("right"));
+        // A missing physical record blocks every file referencing it. This
+        // simulated corruption leaves the second record intact, so the file
+        // whose range starts there still has an independently valid body.
+        use crate::scsi::onboarding_test_fixture::LogicalObject;
+        assert!(library.with_cartridge_mut("SHARE1L8", |cartridge| {
+            cartridge.partitions[1].objects[plan.start_block() as usize] = LogicalObject::Filemark;
+        }));
+        for name in ["left", "crossing"] {
+            let node = parsed.find_file(name).unwrap();
+            let mut output = Vec::new();
+            assert!(
+                read_extent_plan_to_writer(
+                    &device,
+                    &label,
+                    name,
+                    node.length,
+                    node.extents.iter().cloned().map(Ok),
+                    &mut output,
+                )
+                .is_err()
+            );
+            assert!(output.is_empty());
+        }
+        let node = parsed.find_file("right").unwrap();
+        let mut output = Vec::new();
+        read_extent_plan_to_writer(
+            &device,
+            &label,
+            "right",
+            node.length,
+            node.extents.iter().cloned().map(Ok),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, right);
     }
 }
 

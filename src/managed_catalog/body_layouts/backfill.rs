@@ -358,6 +358,7 @@ impl VerifiedExistingCopyLayout {
         )?;
         let metadata = &snapshot.metadata;
         let mut binding = CopyLayoutBinding {
+            shared_deferred: false,
             namespace: metadata.placement.namespace,
             file: metadata.id,
             copy: metadata.head.copy_id,
@@ -486,7 +487,7 @@ impl ManagedCatalog {
             Some(original) => original.clone(),
             None => binding.encode()?,
         };
-        let key = proof.location.key(binding);
+        let key = proof.location.key(binding)?;
         #[cfg(test)]
         attach_test_fault::fire(
             binding.namespace,

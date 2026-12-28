@@ -43,6 +43,8 @@ mod unassign;
 mod validate;
 
 mod writing;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use writing::fixture_paged_worker_cohort;
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {
@@ -255,6 +257,14 @@ struct ActiveDrive {
     deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
     #[cfg(feature = "fdb")]
     pending_deferred_volume: Option<uuid::Uuid>,
+    // Shared physical records require qualification of terminal maintenance
+    // and SG recovery in addition to the normal deferred execution guard.
+    #[cfg(feature = "fdb")]
+    shared_records_qualified: bool,
+    #[cfg(feature = "fdb")]
+    paged_continuation_qualified: bool,
+    #[cfg(feature = "fdb")]
+    paged_route_advertised: bool,
     #[cfg(feature = "fdb")]
     range_predecessor: Option<reservation::ReservationKey>,
     #[cfg(feature = "fdb")]
@@ -425,6 +435,21 @@ impl Worker {
     }
 
     async fn clear_onboard_proof(&self, drive: &ActiveDrive) {
+        #[cfg(feature = "fdb")]
+        if drive.paged_route_advertised
+            && let (Some(epoch), Some(owner)) = (drive.writer, drive.owner.as_ref())
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.control.catalog.clear_qualified_paged_route(
+                    &self.control.serial,
+                    self.control.route,
+                    epoch,
+                    owner.volume,
+                ),
+            )
+            .await;
+        }
         if !drive.onboarding_confirmed {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
@@ -490,6 +515,9 @@ impl Worker {
         // invalidate its position-dependent continuous write session.
         #[cfg(feature = "fdb")]
         {
+            self.clear_paged_route(drive)
+                .await
+                .map_err(|error| ReadError::Lost(error.to_string()))?;
             drive.deferred_session = None;
         }
         Ok(drive)
@@ -606,6 +634,12 @@ impl Worker {
             deferred_session: None,
             #[cfg(feature = "fdb")]
             pending_deferred_volume: None,
+            #[cfg(feature = "fdb")]
+            shared_records_qualified: false,
+            #[cfg(feature = "fdb")]
+            paged_continuation_qualified: false,
+            #[cfg(feature = "fdb")]
+            paged_route_advertised: false,
             #[cfg(feature = "fdb")]
             range_predecessor: None,
             #[cfg(feature = "fdb")]
@@ -2985,6 +3019,681 @@ pub(crate) async fn fixture_http_cold_range_resume(
     }
 }
 
+/// Execute a cold S3 GET through the real changer and drive workers against a
+/// settled canonical copy, observing its exact physical positioning commands.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_http_typed_cold_recall(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    changer: DeviceClaim,
+    pool: uuid::Uuid,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    path: &str,
+    expected: &[u8],
+    first_block: u64,
+) {
+    use axum::body::Body;
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let node = owner.claim.node;
+    let round = owner.claim.round;
+    let raw = library.drive(0);
+    raw.start_timing(Instant::now());
+    let timing = raw.fixture_timing_handle();
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(node),
+            executor: Some(super::state::Executor {
+                node: u64::from(node),
+                term: 1,
+                round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let serial = control.serial.clone();
+    let route = control.route;
+    let catalog = control.catalog.clone();
+    let drive = DriveHandle {
+        library: serial.clone(),
+        drive: owner.drive.clone(),
+        context: context.clone(),
+        read_control: Some(control.clone()),
+    };
+    let changer_control = control.clone();
+    let changer_drive = owner.drive.clone();
+    let robot = library.changer();
+    let before_moves = library.move_commands();
+    let worker_library = library.clone();
+    let worker_files = files.clone();
+    let worker = std::thread::Builder::new()
+        .name("typed-cold-read-fixture".into())
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(240);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(round, phase, deadline));
+            }
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), round);
+            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(owner.claim, None, device);
+            active.onboarding_confirmed = true;
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(worker_library.drive(0)))
+            });
+            Worker {
+                control,
+                drive: owner.drive,
+                node,
+                files: worker_files,
+                events,
+                writable: false,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let recalls = std::collections::BTreeSet::from([serial.clone()]);
+    let s3 = TowerToHyperService::new(super::http::s3::drive_recall_router(
+        catalog.clone(),
+        routes,
+        context,
+        Default::default(),
+        vec![drive],
+        recalls,
+    ));
+    let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    let request = axum::http::Request::builder()
+        .uri(format!("/{bucket}/{}", path.trim_start_matches('/')))
+        .body(Body::empty())
+        .unwrap();
+    let (response, _) = tokio::try_join!(
+        async {
+            let response = s3.call(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "cold GET {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            Ok::<_, crate::error::TapeError>(body)
+        },
+        Box::pin(super::changer::fixture_cold_recall(
+            changer_control,
+            changer_drive,
+            changer,
+            robot
+        )),
+    )
+    .unwrap();
+    assert_eq!(response.as_ref(), expected);
+    assert_eq!(library.move_commands(), before_moves + 1);
+    let commands = timing.lock().unwrap().take().unwrap().1;
+    let loads = commands
+        .iter()
+        .filter(|command| {
+            command.cdb[0] == crate::scsi::cdb::opcode::LOAD_UNLOAD && command.cdb[4] & 1 != 0
+        })
+        .count();
+    assert_eq!(
+        loads, 1,
+        "cold GET must thread the mechanically loaded cartridge exactly once"
+    );
+    let reads = commands
+        .iter()
+        .filter(|command| command.cdb[0] == crate::scsi::cdb::opcode::READ_6)
+        .count();
+    let mut positions = Vec::new();
+    for command in &commands {
+        match command.cdb[0] {
+            crate::scsi::cdb::opcode::LOCATE_16 => positions.push((
+                command.cdb[3],
+                u64::from_be_bytes(command.cdb[4..12].try_into().unwrap()),
+            )),
+            crate::scsi::cdb::opcode::SPACE_6
+            | crate::scsi::cdb::opcode::WRITE_6
+            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+            | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE => {
+                panic!("unexpected cold GET command {:?}", command.cdb)
+            }
+            _ => {}
+        }
+    }
+    // This fixture reads one fixed record for the original body. There
+    // must be no unpositioned sequential reads beyond label and body.
+    assert_eq!(
+        reads,
+        positions.len(),
+        "cold GET read outside the located label and body records"
+    );
+    assert_eq!(
+        positions.iter().filter(|&&p| p == (1, first_block)).count(),
+        1
+    );
+    assert!(
+        positions
+            .iter()
+            .all(|&position| position == (0, 2) || position == (1, first_block)),
+        "cold GET positioned outside label and original body: {positions:?}"
+    );
+    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    for event in received.try_iter() {
+        assert!(
+            !matches!(event, NodeInput::Exec(ExecEvent::Lost { .. })),
+            "{event:?}"
+        );
+    }
+}
+
+/// Exercise both public routers with a real simulator drive worker while the
+/// original paged group is published and still holds its index obligation.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_http_paged_read(
+    control: DeviceCatalog,
+    owner: DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    files: Arc<FileService>,
+    library: crate::scsi::onboarding_test_fixture::SimLibrary,
+    initiator: u32,
+    path: &str,
+    expected: &[u8],
+    range: Option<(usize, usize)>,
+    lifecycle: Option<(
+        &crate::managed_catalog::ActiveFileRequest,
+        &crate::managed_catalog::ActiveFileRequest,
+        &crate::managed_catalog::ActiveFileRequest,
+        &[u8],
+    )>,
+) {
+    use axum::body::Body;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+
+    let (events, received) = mpsc::channel();
+    let (send, requests) = mpsc::channel();
+    let (ready, initialized) = mpsc::channel();
+    let checkpoint_owner = owner.clone();
+    let node = owner.claim.node;
+    let round = owner.claim.round;
+    let raw = library.drive_as(0, initiator);
+    let trace = raw.fixture_command_log_handle();
+    let writable = lifecycle.is_some();
+    let observed_library = library.clone();
+    let context = Arc::new(RuntimeContext {
+        status: Arc::new(Mutex::new(RaftNodeStatus {
+            id: u64::from(node),
+            executor: Some(super::state::Executor {
+                node: u64::from(node),
+                term: 1,
+                round,
+                fenced: true,
+            }),
+            executor_ready: true,
+            ..Default::default()
+        })),
+        files: files.clone(),
+        exec: Mutex::new(send.clone()),
+        node: Mutex::new(events.clone()),
+        client_addrs: Default::default(),
+        wait_timeout: Duration::from_secs(120),
+    });
+    let serial = control.serial.clone();
+    let drive_name = owner.drive.clone();
+    let route = control.route;
+    let catalog = control.catalog.clone();
+    let drive = DriveHandle {
+        library: serial.clone(),
+        drive: drive_name.clone(),
+        context: context.clone(),
+        read_control: Some(control.clone()),
+    };
+    let worker_files = files.clone();
+    let worker = std::thread::Builder::new()
+        .name("http-paged-read-fixture".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let permit = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(600);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permit.renew(round, phase, deadline));
+            }
+            let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
+                Ok(Box::new(library.drive_as(0, initiator)))
+            });
+            let device = GuardedTransport::new(Box::new(raw), permit.clone(), round);
+            reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
+            let mut active = Worker::fenced_drive(owner.claim, None, device);
+            // Preserve the unresolved original writer identity through worker
+            // shutdown; this read-only worker cannot checkpoint the group.
+            active.writer = Some(epoch);
+            active.owner = Some(owner);
+            active.onboarding_confirmed = true;
+            Worker {
+                control,
+                drive: drive_name,
+                node,
+                files: worker_files,
+                events,
+                writable,
+                shared_ie: None,
+            }
+            .run(open, requests, ready, Some((permit, active)));
+        })
+        .unwrap();
+    initialized
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
+    let native = TowerToHyperService::new(
+        super::http::catalog::drive_ha_router(
+            catalog.clone(),
+            routes.clone(),
+            Default::default(),
+            writable.then(Default::default),
+            vec![drive.clone()],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let s3 = TowerToHyperService::new(if writable {
+        super::http::s3::drive_write_router(
+            catalog.clone(),
+            routes,
+            context,
+            Default::default(),
+            vec![drive],
+            Default::default(),
+        )
+    } else {
+        super::http::s3::loaded_drive_router(
+            catalog.clone(),
+            routes,
+            context,
+            Default::default(),
+            vec![drive],
+        )
+    });
+    let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    let key = path.trim_start_matches('/');
+    let request = |uri: String| {
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let native_url = format!(
+        "/v1/fdb/files/{serial}?pool={pool}&path={}",
+        URL_SAFE_NO_PAD.encode(path)
+    );
+    let mut outcomes = Vec::new();
+    let s3_url = format!("/{bucket}/{key}");
+    for (router, uri) in [(&native, native_url), (&s3, s3_url.clone())] {
+        let response = router.call(request(uri)).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096).await;
+        outcomes.push((status, body));
+    }
+    let range_outcome = if let Some((start, end)) = range {
+        let request = axum::http::Request::builder()
+            .uri(s3_url)
+            .header("range", format!("bytes={start}-{}", end - 1))
+            .body(Body::empty())
+            .unwrap();
+        let response = s3.call(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096).await;
+        Some((status, body, start, end))
+    } else {
+        None
+    };
+    let lifecycle_result = Box::pin(async {
+        if let Some((original, deleted, sibling, sibling_bytes)) = lifecycle {
+            use crate::managed_catalog::{PublishOutcome, UploadReceiptOutcome};
+            use sha2::{Digest, Sha256};
+            let original_receipt = |request: &crate::managed_catalog::ActiveFileRequest| {
+                let catalog = catalog.clone();
+                let request = request.clone();
+                async move {
+                    assert_eq!(
+                        catalog.active_upload_result(&request, route).await.unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    let UploadReceiptOutcome::Committed(receipt) = catalog
+                        .active_upload_receipt(&request, route, 1 << 20)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected immutable migrated receipt");
+                    };
+                    assert_eq!(receipt.version, 1);
+                    receipt.receipt
+                }
+            };
+            let wait_for_checkpoint = async |prior_generation: u64| {
+                // A deferred body copy may refer to the prior observed index
+                // generation. Poll the original writer's actual pending
+                // group and require the physical index to advance.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                loop {
+                    for input in received.try_iter() {
+                        if let NodeInput::Exec(ExecEvent::Lost { reason, .. }) = input {
+                            panic!("typed lifecycle idle checkpoint lost authority: {reason}");
+                        }
+                    }
+                    let epoch = catalog
+                        .current_volume_writer(&serial, route, &checkpoint_owner)
+                        .await
+                        .unwrap()
+                        .expect("worker retains exact writer during checkpoint");
+                    if catalog
+                        .pending_deferred_body(
+                            &serial,
+                            route,
+                            epoch,
+                            checkpoint_owner.volume,
+                            checkpoint_owner.claim.reservation(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none()
+                    {
+                        assert!(
+                            catalog
+                                .observed_active_volume_index(&serial, checkpoint_owner.volume)
+                                .await
+                                .unwrap()
+                                .generation
+                                > prior_generation
+                        );
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "ordinary idle checkpoint did not settle published group"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let before = original_receipt(original).await;
+            let sibling_before = original_receipt(sibling).await;
+            let deleted_before = original_receipt(deleted).await;
+            let deleted_key = deleted.ltfs_path().unwrap();
+            let deleted_url = format!("/{bucket}/{}", deleted_key.trim_start_matches('/'));
+            let renamed_key = "typed-renamed";
+            let renamed_url = format!("/{bucket}/{renamed_key}");
+            let sibling_key = sibling.ltfs_path().unwrap();
+            let sibling_url = format!("/{bucket}/{}", sibling_key.trim_start_matches('/'));
+            let rename_token = uuid::Uuid::new_v4().to_string();
+            let response = tokio::select! {
+                response = Box::pin(s3.call(
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri(format!("{renamed_url}?renameObject"))
+                        .header("x-amz-rename-source", format!("{bucket}/{key}"))
+                        .header("x-amz-client-token", &rename_token)
+                        .header("content-length", 0)
+                        .body(Body::empty())
+                        .unwrap()
+                )) => response.unwrap(),
+                reason = Box::pin(async {
+                    loop {
+                        for input in received.try_iter() {
+                            if let NodeInput::Exec(ExecEvent::Lost { reason, .. }) = input {
+                                return reason;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }) => panic!("typed lifecycle worker lost authority: {reason}"),
+            };
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "rename {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(original_receipt(original).await, before);
+            assert_eq!(
+                Box::pin(s3.call(request(format!("/{bucket}/{key}"))))
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+            let response = Box::pin(s3.call(request(renamed_url.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), expected.len())
+                    .await
+                    .unwrap(),
+                expected
+            );
+            // Metadata changes require original claims to have settled. Test
+            // canonical deletion before admitting newer deferred PUTs.
+            let response = Box::pin(
+                s3.call(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(&deleted_url)
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                204,
+                "delete {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(original_receipt(deleted).await, deleted_before);
+            assert_eq!(
+                Box::pin(s3.call(request(deleted_url.clone())))
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+            let head = Box::pin(
+                s3.call(
+                    axum::http::Request::builder()
+                        .method("HEAD")
+                        .uri(&renamed_url)
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(head.status(), 200);
+            let etag = head.headers()["etag"].clone();
+            let replacement = vec![0x91; 4097];
+            let put = |url: &str, data: Vec<u8>, condition: (&str, &str)| {
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(url)
+                    .header("content-length", data.len())
+                    .header(
+                        "x-amz-content-sha256",
+                        format!("{:x}", Sha256::digest(&data)),
+                    )
+                    .header(condition.0, condition.1)
+                    .body(Body::from(data))
+                    .unwrap()
+            };
+            let before_replacement = catalog
+                .observed_active_volume_index(&serial, checkpoint_owner.volume)
+                .await
+                .unwrap()
+                .generation;
+            let put_response = Box::pin(s3.call(put(
+                &renamed_url,
+                replacement.clone(),
+                ("if-match", etag.to_str().unwrap()),
+            )))
+            .await
+            .unwrap();
+            let status = put_response.status();
+            let body = axum::body::to_bytes(put_response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "overwrite {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(original_receipt(original).await, before);
+            let response = Box::pin(s3.call(request(renamed_url.clone())))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), replacement.len())
+                    .await
+                    .unwrap(),
+                replacement
+            );
+            // This ordinary short-record group retains its claim until the
+            // normal idle worker publishes a checkpoint. Wait on its actual
+            // index generation before sending the next independent PUT.
+            wait_for_checkpoint(before_replacement).await;
+            let before_recreation = catalog
+                .observed_active_volume_index(&serial, checkpoint_owner.volume)
+                .await
+                .unwrap()
+                .generation;
+            let recreated = vec![0x98; 2307];
+            let response =
+                Box::pin(s3.call(put(&deleted_url, recreated.clone(), ("if-none-match", "*"))))
+                    .await
+                    .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "recreate {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            let response = Box::pin(s3.call(request(deleted_url))).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), recreated.len())
+                    .await
+                    .unwrap(),
+                recreated
+            );
+            let response = Box::pin(s3.call(request(sibling_url))).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), sibling_bytes.len())
+                    .await
+                    .unwrap(),
+                sibling_bytes
+            );
+            assert_eq!(original_receipt(original).await, before);
+            assert_eq!(original_receipt(sibling).await, sibling_before);
+            assert_eq!(original_receipt(deleted).await, deleted_before);
+            assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+            wait_for_checkpoint(before_recreation).await;
+            assert_eq!(original_receipt(original).await, before);
+            assert_eq!(original_receipt(sibling).await, sibling_before);
+            assert_eq!(original_receipt(deleted).await, deleted_before);
+            Some((
+                renamed_key,
+                replacement,
+                deleted_key,
+                recreated,
+                sibling_key,
+                sibling_bytes,
+            ))
+        } else {
+            None
+        }
+    })
+    .await;
+    let (done, stopped) = mpsc::channel();
+    send.send(ExecRequest::Shutdown { done: Some(done) })
+        .unwrap();
+    stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+    worker.join().unwrap();
+    for (status, body) in outcomes {
+        let body = body.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body.as_ref(), expected);
+    }
+    if let Some((status, body, start, end)) = range_outcome {
+        let body = body.unwrap();
+        assert_eq!(status, 206, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body.as_ref(), &expected[start..end]);
+    }
+    if let Some((renamed, contents, deleted, recreated, sibling, sibling_bytes)) = lifecycle_result
+    {
+        let raw = observed_library.drive(0);
+        let mounted = crate::ltfs::volume::LtfsVolume::mount(&raw).unwrap();
+        assert!(mounted.index().find_file(path).is_none());
+        let mut actual = Vec::new();
+        mounted.read_file_to_writer(renamed, &mut actual).unwrap();
+        assert_eq!(actual, contents);
+        actual.clear();
+        mounted.read_file_to_writer(&deleted, &mut actual).unwrap();
+        assert_eq!(actual, recreated);
+        actual.clear();
+        mounted.read_file_to_writer(&sibling, &mut actual).unwrap();
+        assert_eq!(actual, sibling_bytes);
+        return;
+    }
+    assert!(!trace.lock().unwrap().iter().any(|&op| matches!(
+        op,
+        crate::scsi::cdb::opcode::WRITE_6
+            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+            | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+    )));
+}
+
 /// Exercise the actual native and S3 routers against a fenced simulated
 /// writer, including the checked publication and subsequent catalog reads.
 #[cfg(test)]
@@ -3000,6 +3709,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
     range_mode: bool,
     rename_mode: bool,
     recreate: bool,
+    shared_lifecycle: bool,
+    shared_deferred_published: bool,
     copy_frame_bytes: Option<usize>,
 ) {
     use axum::body::Body;
@@ -3114,6 +3825,172 @@ pub(crate) async fn fixture_http_deferred_singleton(
         Default::default(),
     ));
     let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
+    if shared_lifecycle || shared_deferred_published {
+        let initial_shared_index = catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap();
+        let request = |method, key: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/{bucket}/{key}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let expect_file = |key: &str, size: usize, byte: u8| {
+            let s3 = s3.clone();
+            let head = request("HEAD", key);
+            let get = request("GET", key);
+            let mut expected = vec![byte; size];
+            if shared_deferred_published && key == "shared-1" {
+                expected[100 << 10..].fill(0x44);
+            }
+            async move {
+                let response = s3.call(head).await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.headers()["content-length"], size.to_string());
+                let response = s3.call(get).await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), size)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+        };
+        let expect_siblings = || async {
+            expect_file("shared-1", 150 << 10, 0x22).await;
+            expect_file("shared-2", 99, 0x33).await;
+            expect_file("shared-3", 0, 0).await;
+            let range = axum::http::Request::builder()
+                .uri(format!("/{bucket}/shared-1"))
+                .header("range", "bytes=102399-102400")
+                .body(Body::empty())
+                .unwrap();
+            let response = s3.call(range).await.unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 2).await.unwrap(),
+                if shared_deferred_published {
+                    &[0x22, 0x44][..]
+                } else {
+                    &[0x22, 0x22][..]
+                }
+            );
+        };
+        expect_file("shared-0", (512 - 100) << 10, 0x11).await;
+        expect_siblings().await;
+        if shared_deferred_published {
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .uri(format!("/{bucket}?list-type=2"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let data = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let list = String::from_utf8_lossy(&data);
+            for key in ["shared-0", "shared-1", "shared-2", "shared-3"] {
+                assert!(list.contains(&format!("<Key>{key}</Key>")));
+            }
+            let (done, stopped) = mpsc::channel();
+            send.send(ExecRequest::Shutdown { done: Some(done) })
+                .unwrap();
+            stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(&serial, owner.volume)
+                    .await
+                    .unwrap(),
+                initial_shared_index
+            );
+            let commands = trace.lock().unwrap();
+            assert!(!commands.iter().any(|&op| matches!(
+                op,
+                crate::scsi::cdb::opcode::WRITE_6
+                    | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                    | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+            )));
+            return;
+        }
+        let replacement = vec![0x44; 4096];
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/{bucket}/shared-0"))
+                    .header("content-length", replacement.len())
+                    .header(
+                        "x-amz-content-sha256",
+                        format!("{:x}", Sha256::digest(&replacement)),
+                    )
+                    .body(Body::from(replacement))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        expect_file("shared-0", 4096, 0x44).await;
+        expect_siblings().await;
+        let response = s3.call(request("DELETE", "shared-1")).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            s3.call(request("HEAD", "shared-1")).await.unwrap().status(),
+            404
+        );
+        expect_file("shared-0", 4096, 0x44).await;
+        expect_file("shared-2", 99, 0x33).await;
+        expect_file("shared-3", 0, 0).await;
+        let response = s3
+            .call(
+                axum::http::Request::builder()
+                    .uri(format!("/{bucket}?list-type=2"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let list = String::from_utf8_lossy(&body);
+        assert!(list.contains("<Key>shared-0</Key>") && list.contains("<Key>shared-2</Key>"));
+        assert!(!list.contains("<Key>shared-1</Key>"));
+        let (done, stopped) = mpsc::channel();
+        send.send(ExecRequest::Shutdown { done: Some(done) })
+            .unwrap();
+        stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+        worker.join().unwrap();
+        let device = observed_library.drive_as(0, u32::from(owner.claim.node));
+        let mounted = crate::ltfs::volume::LtfsVolume::mount(&device).unwrap();
+        for (key, expected) in [
+            ("shared-0", vec![0x44; 4096]),
+            ("shared-2", vec![0x33; 99]),
+            ("shared-3", vec![]),
+        ] {
+            let mut actual = Vec::new();
+            mounted.read_file_to_writer(key, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert!(mounted.index().find_file("shared-1").is_none());
+        return;
+    }
     let path = "/native-aligned";
     let query = format!("pool={pool}&path={}", URL_SAFE_NO_PAD.encode(path));
     let native_url = format!("/v1/fdb/files/{serial}?{query}");
@@ -4891,3 +5768,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
 mod replica_fixture;
 #[cfg(all(test, feature = "fdb"))]
 pub(crate) use replica_fixture::fixture_multi_drive_http;
+
+#[cfg(all(test, feature = "fdb"))]
+mod shared_actor_fixture;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use shared_actor_fixture::fixture_queued_shared_actor;

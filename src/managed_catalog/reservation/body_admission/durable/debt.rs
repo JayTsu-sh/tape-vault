@@ -10,13 +10,17 @@ const MAX_VALUE_BYTES: usize = 64 * 1024;
 const MAX_GROUP_DEBT_BYTES: usize = 4 << 20;
 
 pub(super) mod checkpoint_common;
-pub(super) mod frontier;
+pub(in crate::managed_catalog) mod directory_overlay;
+pub(in crate::managed_catalog::reservation::body_admission) mod frontier;
+pub(super) mod later_recovery;
 mod paged_manifest;
+pub(super) mod paged_registration;
 
 const LEGACY_GROUP_MANIFEST: u8 = 1;
 const REQUIRED_PAGES_GROUP_MANIFEST: u8 = 2;
 const AUTHORITATIVE_GROUP_MANIFEST: u8 = 3;
 pub(super) const FRONTIER_GROUP_MANIFEST: u8 = 4;
+const PAGED_REGISTRATION_MANIFEST: u8 = 5;
 
 /// Required pages deliberately use a new exact manifest version. A v1
 /// executor cannot interpret this authority as an optional companion.
@@ -26,6 +30,7 @@ pub(crate) enum DeferredManifestFormat {
     Companion,
     RequiredPages,
     AuthoritativePages,
+    PagedRegistration,
     Frontier,
 }
 
@@ -35,12 +40,13 @@ impl DeferredManifestFormat {
             Self::Legacy | Self::Companion => LEGACY_GROUP_MANIFEST,
             Self::RequiredPages => REQUIRED_PAGES_GROUP_MANIFEST,
             Self::AuthoritativePages => AUTHORITATIVE_GROUP_MANIFEST,
+            Self::PagedRegistration => PAGED_REGISTRATION_MANIFEST,
             Self::Frontier => FRONTIER_GROUP_MANIFEST,
         }
     }
 
     pub(crate) fn group_file_limit(self) -> usize {
-        if self == Self::AuthoritativePages {
+        if matches!(self, Self::AuthoritativePages | Self::PagedRegistration) {
             super::super::MAX_PAGED_GROUP_FILES
         } else {
             super::super::MAX_DEFERRED_GROUP_FILES
@@ -50,7 +56,10 @@ impl DeferredManifestFormat {
     fn with_pages(self) -> bool {
         matches!(
             self,
-            Self::Companion | Self::RequiredPages | Self::AuthoritativePages
+            Self::Companion
+                | Self::RequiredPages
+                | Self::AuthoritativePages
+                | Self::PagedRegistration
         )
     }
 }
@@ -173,6 +182,59 @@ impl DurableBodyEvidence {
     }
 }
 
+/// Build the same exact member page for experimental staging and public
+/// read verification. Ordinary publication keeps its existing row writes.
+fn captured_member_rows(
+    evidence: &DurableBodyEvidence,
+    source: &DeferredBodySource,
+    attributes: &NodeAttributes,
+    prepared: upload_receipts::Preparation,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let receipt = &source.receipt;
+    let ns = receipt.namespace;
+    let copy = source.copy()?;
+    let head = FileHead {
+        version: copy.version,
+        size: copy.size,
+        copy_id: receipt.copy_id,
+    };
+    let node = Node {
+        kind: NodeKind::File,
+        directory_version: None,
+        parent: receipt.parent,
+        name: receipt.name.clone(),
+        attributes: Some(attributes.clone()),
+    };
+    let mut reverse_value = copy.version.to_be_bytes().to_vec();
+    reverse_value.extend_from_slice(&receipt_fingerprint(receipt));
+    let mut rows = body_layouts::deferred_layout_rows(source)?;
+    rows.extend(prepared.captured_rows());
+    rows.extend([
+        (source.publication_key(), source.publication_value()?),
+        (
+            child_key(ns, receipt.parent, &receipt.name),
+            receipt.file_id.as_bytes().to_vec(),
+        ),
+        (node_key(ns, receipt.file_id), encode_node(&node)),
+        (head_key(ns, receipt.file_id), encode_head(&head)),
+        (
+            copy_key(ns, receipt.file_id, receipt.copy_id),
+            copy_records::encode_physical_copy(&copy)?,
+        ),
+        (
+            crate::managed_catalog::volume_key(
+                receipt.volume_id,
+                receipt.volume_scan_id,
+                ns,
+                receipt.file_id,
+                receipt.copy_id,
+            ),
+            reverse_value,
+        ),
+        evidence.deferred_terminal(copy.version),
+    ]);
+    Ok(rows)
+}
 impl IndexDebt {
     #[cfg(test)]
     fn confirm(
@@ -557,7 +619,7 @@ impl IndexDebt {
     // volume-range claim remain held until a future checkpoint settles them;
     // no second append or ordinary S4 recovery is authorized by this method.
     // The caller must discard the entire transaction on any domain error.
-    async fn publish_single_at(
+    async fn publish_single_at<const CAPTURE: bool>(
         &self,
         evidence: &DurableBodyEvidence,
         tr: &Transaction,
@@ -567,6 +629,8 @@ impl IndexDebt {
             u64,
             crate::scsi::reservation::ReservationKey,
         )>,
+        capture: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
+        expected_references: Option<&[(Vec<u8>, Vec<u8>)]>,
     ) -> Result<PublishOutcome> {
         let source = DeferredBodySource::from_evidence(evidence, self)?;
         let (initial_binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
@@ -575,6 +639,9 @@ impl IndexDebt {
         let receipt = &source.receipt;
         let intent = &evidence.admission.original;
         let namespace = receipt.namespace;
+        if CAPTURE != evidence.admission.paged_visibility {
+            return Err(CatalogError::Invalid("实验分页目录准入与发布方式不同"));
+        }
         let copy = source.copy()?;
         let head = FileHead {
             version: copy.version,
@@ -621,13 +688,16 @@ impl IndexDebt {
             return Err(CatalogError::Invalid("延迟正文发布要求原池及文件属性"));
         }
         let published = tr.get(&source.publication_key(), false).await?;
-        if control::replicated_pools::archive::authorize_deferred_member(
+        let replica = control::replicated_pools::archive::authorize_deferred_member(
             tr,
             intent,
             published.is_some(),
         )
-        .await?
-        {
+        .await?;
+        if CAPTURE && replica {
+            return Err(CatalogError::Invalid("实验分页目录不支持副本成员"));
+        }
+        if replica {
             control::tape_import::require_pool_readable(tr, namespace, placement.pool_id).await?;
         } else {
             control::tape_import::require_app_pool_readable(tr, namespace, placement.pool_id)
@@ -672,8 +742,19 @@ impl IndexDebt {
             return Err(CatalogError::Invalid("实验延迟正文发布不支持回收成员"));
         }
         if let Some((route, epoch, reservation)) = takeover {
+            let expected_terminal = expected_references.and_then(|rows| {
+                rows.iter()
+                    .find(|(key, _)| *key == op)
+                    .map(|(_, value)| value.as_slice())
+            });
             evidence
-                .require_recovered_registration_at(tr, route, epoch, reservation)
+                .require_recovered_registration_with_terminal_at(
+                    tr,
+                    route,
+                    epoch,
+                    reservation,
+                    expected_terminal,
+                )
                 .await?;
         } else if evidence.store_at(tr).await? {
             return Err(CatalogError::Corrupt("延迟正文发布前缺少原持久化证明配对"));
@@ -694,7 +775,13 @@ impl IndexDebt {
             active_batch::file_claim_key_for(namespace, receipt.file_id),
             op.clone(),
         ] {
-            if tr.get(&key, false).await?.is_some() {
+            let saved = tr.get(&key, false).await?;
+            let expected = expected_references.and_then(|rows| {
+                rows.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_slice())
+            });
+            if saved.as_deref() != expected {
                 return Ok(PublishOutcome::OperationConflict);
             }
         }
@@ -703,6 +790,44 @@ impl IndexDebt {
             upload_receipts::prepare_at(tr, receipt, permit, &placement.barcode, attributes, false)
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
+        if CAPTURE {
+            let rows = capture.ok_or(CatalogError::Incomplete)?;
+            if published.is_some()
+                || receipt.expected_version.is_some()
+                || s3_upload::parents::for_receipt(tr, receipt)
+                    .await?
+                    .is_some()
+                || receipt.size > MAX_UPLOAD_DIGEST_BYTES
+            {
+                return Err(CatalogError::Invalid(
+                    "实验分页目录仅支持已有父目录的新文件",
+                ));
+            }
+            body_layouts::deferred_layout_at(
+                tr,
+                &source,
+                body_layouts::DeferredLayoutAction::CheckStage,
+            )
+            .await?;
+            rows.extend(captured_member_rows(
+                evidence,
+                &source,
+                attributes,
+                original_receipt,
+            )?);
+            // The experiment does not overlay existing canonical rows.
+            for (key, _) in rows.iter() {
+                let expected = expected_references.and_then(|refs| {
+                    refs.iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.as_slice())
+                });
+                if tr.get(key, false).await?.as_deref() != expected {
+                    return Err(CatalogError::Invalid("实验分页目录要求原目标记录未物化"));
+                }
+            }
+            return Ok(PublishOutcome::Applied(copy.version));
+        }
         body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Stage)
             .await?;
         s3_upload::parents::publish_deferred_at(tr, receipt, &self.parents).await?;
@@ -1059,7 +1184,10 @@ fn build_group_manifest(
     } else {
         Vec::new()
     };
-    let manifest = if format == DeferredManifestFormat::AuthoritativePages {
+    let manifest = if matches!(
+        format,
+        DeferredManifestFormat::AuthoritativePages | DeferredManifestFormat::PagedRegistration
+    ) {
         paged_manifest::compact(&manifest, &pages)?
     } else {
         manifest
@@ -1101,6 +1229,21 @@ pub(in crate::managed_catalog) async fn occupied_file_count_at(
     );
     let count = count?;
     let rows = rows?;
+    if let Some((key, raw)) = rows
+        .items
+        .iter()
+        .find(|(key, raw)| key.len() == prefix.len() + 24 && raw.first() == Some(&9))
+    {
+        let admission = BodyAppendAdmission::decode(
+            raw,
+            namespace,
+            read_u64(&key[prefix.len()..]),
+            uuid_from(&key[prefix.len() + 8..])?,
+        )?;
+        return count
+            .checked_add(Box::pin(frontier::paged::occupied_at(tr, &admission.original)).await?)
+            .ok_or(CatalogError::Corrupt("分页正文占用数溢出"));
+    }
     if rows.next.is_some() {
         return Err(CatalogError::Corrupt("原正文占用超过范围预算"));
     }
@@ -1111,6 +1254,12 @@ pub(in crate::managed_catalog) async fn occupied_file_count_at(
     let mut admissions = Vec::with_capacity(rows.items.len());
     let (_, index) = active_volume::observed_at(tr, serial, volume).await?;
     for (key, raw) in rows.items {
+        if key.len() == prefix.len() + 16 && (raw.starts_with(b"SRD1") || raw.starts_with(b"SRR1"))
+        {
+            // This terminal shared group is not an ordinary occupancy proof.
+            // Do not treat it as corrupt or infer capacity pressure from it.
+            return Err(CatalogError::PoolBusy);
+        }
         if key.len() != prefix.len() + 24 {
             return Err(CatalogError::Corrupt("原正文占用记录键无效"));
         }
@@ -1217,6 +1366,17 @@ pub(super) async fn load_ordered_group_with_frontier(
     tr: &Transaction,
     leader: &ActiveFileIntent,
 ) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
+    load_original_group_manifest_at::<true>(tr, leader).await
+}
+
+/// Decode the original immutable member manifest. The caller must also check
+/// its live or historical frontier context before using it as authority.
+async fn load_original_group_manifest_at<const CHECK_FRONTIER: bool>(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<(Vec<(DurableBodyEvidence, IndexDebt)>, bool)>> {
+    #[cfg(test)]
+    directory_overlay::count_group_load();
     let key = group_key(leader);
     let Some((mut manifest, pages)) = paged_manifest::read_group_at(tr, &key).await? else {
         let member = IndexDebt::load_at(tr, leader).await?;
@@ -1240,13 +1400,20 @@ pub(super) async fn load_ordered_group_with_frontier(
         AUTHORITATIVE_GROUP_MANIFEST => {
             manifest = paged_manifest::expand(&key, &manifest, &pages)?;
         }
+        PAGED_REGISTRATION_MANIFEST => {
+            paged_registration::require_sealed_barrier_at(tr, leader, &manifest).await?;
+            manifest = paged_manifest::expand(&key, &manifest, &pages)?;
+        }
         _ => return Err(corrupt()),
     }
     let count =
         u16::from_be_bytes(manifest[33..35].try_into().expect("fixed group header")) as usize;
     if count == 0
         || count
-            > if version == AUTHORITATIVE_GROUP_MANIFEST {
+            > if matches!(
+                version,
+                AUTHORITATIVE_GROUP_MANIFEST | PAGED_REGISTRATION_MANIFEST
+            ) {
                 super::super::MAX_PAGED_GROUP_FILES
             } else {
                 super::super::MAX_DEFERRED_GROUP_FILES
@@ -1308,8 +1475,15 @@ pub(super) async fn load_ordered_group_with_frontier(
         .iter()
         .map(|(evidence, debt)| (evidence, debt))
         .collect::<Vec<_>>();
+    if group[0].0.admission.paged_registration != (version == PAGED_REGISTRATION_MANIFEST) {
+        return Err(corrupt());
+    }
     if !group[0].0.admission.is_grouped()
-        || group[0].0.admission.paged_group != (version == AUTHORITATIVE_GROUP_MANIFEST)
+        || group[0].0.admission.paged_group
+            != matches!(
+                version,
+                AUTHORITATIVE_GROUP_MANIFEST | PAGED_REGISTRATION_MANIFEST
+            )
         || group[0].0.admission.original != *leader
         || encode_group_manifest(&refs, version)?.as_slice() != manifest.as_slice()
     {
@@ -1328,7 +1502,7 @@ pub(super) async fn load_ordered_group_with_frontier(
     if group[0].0.admission.frontier_group && version != FRONTIER_GROUP_MANIFEST {
         return Err(corrupt());
     }
-    if version == FRONTIER_GROUP_MANIFEST {
+    if CHECK_FRONTIER && version == FRONTIER_GROUP_MANIFEST {
         frontier::require_at(tr, &refs).await?;
     }
     Ok(Some((group, version == FRONTIER_GROUP_MANIFEST)))
@@ -1359,9 +1533,17 @@ pub(crate) struct PublishedDeferredGroup {
     bytes: u64,
     source: [u8; 32],
     after: [u8; 32],
+    paged: bool,
+    group_count: u64,
     reservation: crate::scsi::reservation::ReservationKey,
 }
 impl PublishedDeferredGroup {
+    pub(crate) fn is_paged(&self) -> bool {
+        self.paged
+    }
+    pub(crate) fn group_count(&self) -> u64 {
+        self.group_count
+    }
     pub(crate) fn base(&self) -> crate::ltfs::volume::CommittedIndexConstruct {
         self.base
     }
@@ -1385,6 +1567,246 @@ impl PublishedDeferredGroup {
     }
 }
 
+/// Immutable ordinary prefix of the isolated two-kind frontier. The exact
+/// singleton original live value is reconstructed from published member
+/// proofs and the original history; the caller verifies the actual mixed
+/// envelope and complete admission/claim union separately.
+pub(in crate::managed_catalog::reservation::body_admission) struct MixedOrdinary {
+    pub(crate) published: PublishedDeferredGroup,
+    pub(crate) admissions: Vec<BodyAppendAdmission>,
+    pub(crate) original_live: Vec<u8>,
+    pub(crate) receipts: Vec<CommitReceipt>,
+}
+
+impl PublishedDeferredGroup {
+    pub(in crate::managed_catalog::reservation::body_admission) fn leader(
+        &self,
+    ) -> &ActiveFileIntent {
+        &self.leader
+    }
+}
+
+impl MixedOrdinary {
+    /// Replay the original ordinary debt and recover its exclusive record
+    /// spans without interpreting the separately packed shared tail.
+    pub(in crate::managed_catalog::reservation::body_admission) async fn recovery_prefix_at(
+        &self,
+        tr: &Transaction,
+        volume: &mut LtfsVolume<'_>,
+    ) -> crate::error::Result<DeferredBodyRecovery> {
+        let tape = |e: CatalogError| crate::error::TapeError::Catalog(e.to_string());
+        let Some((members, true)) =
+            load_original_group_manifest_at::<false>(tr, self.published.leader())
+                .await
+                .map_err(tape)?
+        else {
+            return Err(tape(CatalogError::Incomplete));
+        };
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        if members.len() != self.admissions.len()
+            || members
+                .iter()
+                .zip(&self.admissions)
+                .zip(&self.receipts)
+                .any(|(((proof, _), admission), receipt)| {
+                    proof.admission.encode() != admission.encode() || &proof.receipt != receipt
+                })
+            || ordered_source_proof(&refs).map_err(tape)? != self.published.source_proof()
+        {
+            return Err(tape(CatalogError::Corrupt("混合普通原恢复前沿不同")));
+        }
+        checkpoint_common::recover_members(&refs, volume)
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) async fn load_at(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+        write: bool,
+    ) -> Result<Self> {
+        Self::load_mode(
+            tr,
+            leader,
+            shared_files,
+            shared_bytes,
+            shared_debt_bytes,
+            write,
+            false,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) async fn historical_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        volume: Uuid,
+        epoch: u64,
+        operation: Uuid,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+    ) -> Result<Self> {
+        let key =
+            super::record_key_for_identity(namespace, volume, epoch, operation, super::SUBTYPE);
+        let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+        let proof = DurableBodyEvidence::decode_for_key(namespace, volume, epoch, operation, &raw)?;
+        Self::load_mode(
+            tr,
+            &proof.admission.original,
+            shared_files,
+            shared_bytes,
+            shared_debt_bytes,
+            false,
+            true,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) async fn bodies_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<Vec<(Extent, [u8; 32])>> {
+        let Some((members, true)) =
+            load_original_group_manifest_at::<false>(tr, self.published.leader()).await?
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        if members.len() != self.admissions.len()
+            || members
+                .iter()
+                .zip(&self.admissions)
+                .zip(&self.receipts)
+                .any(|(((proof, _), admission), receipt)| {
+                    proof.admission.encode() != admission.encode() || &proof.receipt != receipt
+                })
+        {
+            return Err(CatalogError::Corrupt("混合普通原恢复前沿不同"));
+        }
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        if ordered_source_proof(&refs)? != self.published.source_proof() {
+            return Err(CatalogError::Corrupt("混合普通原恢复证明不同"));
+        }
+        let mut bodies = Vec::new();
+        for (proof, debt) in members {
+            let ContentDigest::Sha256(hash) = proof.receipt.content_digest else {
+                return Err(CatalogError::Incomplete);
+            };
+            if let Some(extent) = debt.file.extents.first() {
+                bodies.push((extent.clone(), hash));
+            }
+        }
+        Ok(bodies)
+    }
+
+    async fn load_mode(
+        tr: &Transaction,
+        leader: &ActiveFileIntent,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+        write: bool,
+        historical: bool,
+    ) -> Result<Self> {
+        let Some((members, true)) = load_original_group_manifest_at::<false>(tr, leader).await?
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        let first = &members[0].0.admission;
+        if !first.frontier_group
+            || first.original != *leader
+            || members.iter().any(|(proof, debt)| {
+                let admission = &proof.admission;
+                admission.batch != first.batch
+                    || admission.paged_group
+                    || admission.original.expected_version.is_some()
+                    || debt.added_files() != 1
+                    || debt.after_uid.checked_sub(debt.before_uid) != Some(1)
+            })
+            || tr
+                .get(&super::record_key_for(leader, 13), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let refs = members
+            .iter()
+            .map(|(proof, debt)| (proof, debt))
+            .collect::<Vec<_>>();
+        let original_live = frontier::require_mixed_prefix_at(
+            tr,
+            &refs,
+            shared_files,
+            shared_bytes,
+            shared_debt_bytes,
+        )
+        .await?;
+        if historical {
+            super::require_historical_publications_at(tr, &members).await?;
+        } else {
+            let window = requests::window(tr, leader.namespace).await?;
+            for (proof, debt) in &refs {
+                checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
+                    .await?;
+            }
+        }
+        if write {
+            first
+                .require_current(
+                    tr,
+                    leader,
+                    active_volume::observed_at(tr, &leader.library_serial, leader.volume_id)
+                        .await?
+                        .1,
+                )
+                .await?;
+        }
+        let index = first.index;
+        Ok(Self {
+            published: PublishedDeferredGroup {
+                leader: leader.clone(),
+                base: crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: index.volume_uuid,
+                    generation: index.generation,
+                    location: index.location,
+                    sha256: index.sha256,
+                    incremental: index.incremental,
+                },
+                end: members.last().unwrap().0.admission.end_block,
+                files: members.len(),
+                bytes: members
+                    .iter()
+                    .try_fold(0u64, |total, (proof, _)| {
+                        total.checked_add(proof.admission.original.expected_size)
+                    })
+                    .ok_or(CatalogError::Invalid("混合前沿容量溢出"))?,
+                source: ordered_source_proof(&refs)?,
+                after: members.last().unwrap().1.after_view,
+                paged: false,
+                group_count: 1,
+                reservation: first.reservation,
+            },
+            receipts: members
+                .iter()
+                .map(|(proof, _)| proof.receipt.clone())
+                .collect(),
+            admissions: members
+                .into_iter()
+                .map(|(proof, _)| proof.admission)
+                .collect(),
+            original_live,
+        })
+    }
+}
+
 impl ManagedCatalog {
     pub(crate) async fn published_deferred_group(
         &self,
@@ -1395,6 +1817,80 @@ impl ManagedCatalog {
     ) -> Result<PublishedDeferredGroup> {
         let tr = self.db.create_trx()?;
         Self::published_deferred_group_at(&tr, leader, route, epoch, reservation).await
+    }
+
+    /// Selected typed continuation proves only its exact published head and
+    /// final original, never reconstructing all prior bodies at reservation.
+    pub(crate) async fn published_paged_deferred_group(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<PublishedDeferredGroup> {
+        let tr = self.db.create_trx()?;
+        let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            &leader.library_serial,
+            route,
+            epoch,
+            leader.volume_id,
+            reservation,
+        )
+        .await?;
+        if namespace != leader.namespace || leader.owner_epoch != epoch {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let proof = frontier::paged::checkpoint_head_at(&tr, leader).await?;
+        let latest = frontier::paged::checkpoint_any_group_at(
+            &tr,
+            leader,
+            proof.group_count - 1,
+            &proof,
+            false,
+        )
+        .await?;
+        let (current_route, current_reservation, current_epoch) = match &latest {
+            frontier::paged::CheckpointGroup::Typed(members) => {
+                let admission = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
+                (
+                    admission.route,
+                    admission.reservation,
+                    admission.original.owner_epoch,
+                )
+            }
+            frontier::paged::CheckpointGroup::Shared(group) => (
+                group.plan().route,
+                group.plan().reservation(),
+                group.plan().members()[0].intent().owner_epoch,
+            ),
+        };
+        if proof.first_leader != *leader
+            || current_route != route
+            || current_reservation != reservation
+            || current_epoch != epoch
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        checkpoint::require_no_unregistered_checkpoint_at(&tr, leader).await?;
+        Ok(PublishedDeferredGroup {
+            leader: leader.clone(),
+            base: crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: proof.base.volume_uuid,
+                generation: proof.base.generation,
+                location: proof.base.location,
+                sha256: proof.base.sha256,
+                incremental: proof.base.incremental,
+            },
+            end: proof.end,
+            files: usize::try_from(proof.files).map_err(|_| CatalogError::PoolBusy)?,
+            bytes: proof.bytes,
+            source: proof.source_proof,
+            after: proof.after,
+            paged: true,
+            group_count: proof.group_count,
+            reservation,
+        })
     }
 
     async fn published_deferred_group_at(
@@ -1417,6 +1913,36 @@ impl ManagedCatalog {
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let first = &members[0].0.admission;
+        if first.paged_visibility {
+            let (_, proof) =
+                Box::pin(frontier::paged::load_published_prefix_at(tr, leader)).await?;
+            if proof.first_leader != *leader
+                || first.route != route
+                || first.reservation != reservation
+                || leader.owner_epoch != epoch
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            checkpoint::require_no_unregistered_checkpoint_at(tr, leader).await?;
+            return Ok(PublishedDeferredGroup {
+                leader: leader.clone(),
+                base: crate::ltfs::volume::CommittedIndexConstruct {
+                    volume_uuid: proof.base.volume_uuid,
+                    generation: proof.base.generation,
+                    location: proof.base.location,
+                    sha256: proof.base.sha256,
+                    incremental: proof.base.incremental,
+                },
+                end: proof.end,
+                files: proof.files as usize,
+                bytes: proof.bytes,
+                source: proof.source_proof,
+                after: proof.after,
+                paged: true,
+                group_count: proof.group_count,
+                reservation,
+            });
+        }
         if !has_frontier
             || !first.frontier_group
             || first.route != route
@@ -1430,13 +1956,11 @@ impl ManagedCatalog {
             .iter()
             .map(|(proof, debt)| (proof, debt))
             .collect::<Vec<_>>();
-        require_checkpoint_groups_at(
-            tr,
-            &checkpoint_common::groups(&members)
-                .map(|members| members.iter().map(|(proof, _)| &proof.admission).collect())
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let groups = checkpoint_common::groups(&members)
+            .map(|members| members.iter().map(|(proof, _)| &proof.admission).collect())
+            .collect::<Vec<_>>();
+        require_checkpoint_groups_at(tr, &groups).await?;
+        let group_count = groups.len() as u64;
         let window = requests::window(tr, leader.namespace).await?;
         for (proof, debt) in &refs {
             checkpoint::require_published_at(tr, proof, debt, leader.namespace, Some(window))
@@ -1478,6 +2002,8 @@ impl ManagedCatalog {
                 .ok_or(CatalogError::Invalid("原正文前沿容量溢出"))?,
             source: checkpoint_common::source_proof(&refs)?,
             after: members.last().unwrap().1.after_view,
+            paged: false,
+            group_count,
             reservation,
         })
     }
@@ -1671,6 +2197,42 @@ impl ManagedCatalog {
     }
 
     #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_register_paged_group_lost_reply(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        stop_after: usize,
+    ) -> crate::error::Result<()> {
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            DeferredManifestFormat::PagedRegistration,
+            None,
+            Some(stop_after),
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_register_paged_group_after_stage(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        hook: &(dyn Fn() -> crate::error::Result<()> + Sync),
+    ) -> crate::error::Result<()> {
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            DeferredManifestFormat::PagedRegistration,
+            None,
+            None,
+            Some(hook),
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(in crate::managed_catalog) async fn fixture_stage_deferred_manifest(
         &self,
         members: &[PreparedDeferredMember],
@@ -1694,15 +2256,122 @@ impl ManagedCatalog {
         members: &[PreparedDeferredMember],
         format: DeferredManifestFormat,
     ) -> crate::error::Result<()> {
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            format,
+            None,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    /// Register and publish one complete original paged group on the worker's
+    /// still-held physical append channel. No canonical/index writes occur.
+    pub(crate) async fn register_and_publish_finished_paged_group(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        witness: crate::ltfs::volume::SharedBodyEnd,
+        prior: Option<&PublishedDeferredGroup>,
+    ) -> crate::error::Result<Vec<PublishOutcome>> {
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let first = members
             .first()
             .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        self.register_deferred_group_inner(
+            volume,
+            members,
+            DeferredManifestFormat::PagedRegistration,
+            Some(witness),
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
+        let refs = members
+            .iter()
+            .map(|member| (&member.evidence, &member.debt))
+            .collect::<Vec<_>>();
+        let source = ordered_source_proof(&refs).map_err(catalog)?;
+        let admission = &first.evidence.admission;
+        let (physical_source, groups) = if let Some(prior) = prior {
+            if !prior.paged {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            (
+                Sha256::new()
+                    .chain_update(b"tape-rs/deferred-common-checkpoint/1")
+                    .chain_update(prior.source)
+                    .chain_update(source)
+                    .finalize()
+                    .into(),
+                prior
+                    .group_count
+                    .checked_add(1)
+                    .ok_or_else(|| catalog(CatalogError::PoolBusy))?,
+            )
+        } else {
+            (source, 1)
+        };
+        let (device, witness) = volume.registered_paged_publication_device(
+            physical_source,
+            groups,
+            admission.reservation,
+        )?;
+        let lane =
+            directory_overlay::TypedPublicationLane::capture(device, source).map_err(catalog)?;
+        volume.require_paged_registration_witness(&witness)?;
+        self.publish_typed_deferred_group(
+            &admission.original,
+            admission.route,
+            admission.original.owner_epoch,
+            admission.reservation,
+            &lane,
+        )
+        .await
+        .map_err(catalog)
+    }
+
+    async fn register_deferred_group_inner(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        members: &[PreparedDeferredMember],
+        format: DeferredManifestFormat,
+        finished_witness: Option<crate::ltfs::volume::SharedBodyEnd>,
+        #[cfg(test)] stop_after: Option<usize>,
+        #[cfg(test)] after_stage: Option<&(dyn Fn() -> crate::error::Result<()> + Sync)>,
+    ) -> crate::error::Result<()> {
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let first = members
+            .first()
+            .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+        #[cfg(not(test))]
+        if members.iter().any(|member| {
+            member.evidence.admission.paged_registration
+                && !member.evidence.admission.paged_visibility
+        }) {
+            return Err(catalog(CatalogError::Invalid("分页正文登记尚未启用")));
+        }
         let reservation = first.evidence.admission.reservation;
         let result = async {
-            if first.evidence.admission.paged_group
-                != (format == DeferredManifestFormat::AuthoritativePages)
+            let paged = matches!(
+                format,
+                DeferredManifestFormat::AuthoritativePages
+                    | DeferredManifestFormat::PagedRegistration
+            );
+            if first.evidence.admission.paged_registration
+                != (format == DeferredManifestFormat::PagedRegistration)
             {
+                return Err(catalog(CatalogError::Invalid(
+                    "分页正文原登记准入版本与封存格式不同",
+                )));
+            }
+            if first.evidence.admission.paged_group != paged {
                 return Err(catalog(CatalogError::Invalid(
                     "正文组准入版本与封存格式不同",
                 )));
@@ -1736,6 +2405,22 @@ impl ManagedCatalog {
                 .iter()
                 .map(|(evidence, _)| &evidence.admission)
                 .collect::<Vec<_>>();
+            let mut witness = if let Some(witness) = finished_witness {
+                if !first.evidence.admission.paged_visibility {
+                    return Err(catalog(CatalogError::Invalid(
+                        "原固定写入证明须绑定分页准入",
+                    )));
+                }
+                volume.require_paged_registration_witness(&witness)?;
+                Some(witness)
+            } else {
+                first
+                    .evidence
+                    .admission
+                    .paged_visibility
+                    .then(|| volume.paged_body_end_witness(reservation, end))
+                    .transpose()?
+            };
             for member in members {
                 if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
                     let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)
@@ -1765,7 +2450,7 @@ impl ManagedCatalog {
             require_segments_at(&tr, &admissions, members)
                 .await
                 .map_err(catalog)?;
-            if format != DeferredManifestFormat::AuthoritativePages
+            if !paged
                 && group_manifest_exists(&tr, &first.evidence.admission.original)
                     .await
                     .map_err(catalog)?
@@ -1798,12 +2483,27 @@ impl ManagedCatalog {
             let key = group_key(&first.evidence.admission.original);
             let (manifest, pages) = build_group_manifest(&refs, format).map_err(catalog)?;
             drop(tr);
-            if format == DeferredManifestFormat::AuthoritativePages {
+            if paged {
                 self.stage_manifest_pages(members, &pages, pages.len())
                     .await
                     .map_err(catalog)?;
             }
-            if admissions
+            let registration_plan = if format == DeferredManifestFormat::PagedRegistration {
+                Some(
+                    paged_registration::stage(self, members, &manifest, &pages)
+                        .await
+                        .map_err(catalog)?,
+                )
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(hook) = after_stage {
+                hook()?;
+            }
+            if let Some(witness) = &mut witness {
+                volume.persist_paged_body_append(witness)?;
+            } else if admissions
                 .iter()
                 .all(|admission| admission.original.expected_size == 0)
             {
@@ -1812,6 +2512,49 @@ impl ManagedCatalog {
                 volume.persist_original_body_append(reservation, end)?;
             }
             volume.retain_deferred_body_attempt(reservation);
+            if let Some(plan) = &registration_plan {
+                paged_registration::observe_barrier(
+                    self,
+                    members,
+                    &pages,
+                    plan,
+                    volume,
+                    witness.as_ref(),
+                )
+                .await
+                .map_err(catalog)?;
+                paged_registration::resume(
+                    self,
+                    &first.evidence.admission.original,
+                    first.evidence.admission.route,
+                    first.evidence.admission.original.owner_epoch,
+                    reservation,
+                    #[cfg(test)]
+                    stop_after,
+                )
+                .await
+                .map_err(catalog)?;
+                if let Some(witness) = &witness {
+                    volume.require_paged_registration_witness(witness)?;
+                }
+                volume.activate_registered_deferred_body(
+                    reservation,
+                    crate::ltfs::volume::CommittedIndexConstruct {
+                        volume_uuid: base.volume_uuid,
+                        generation: base.generation,
+                        location: base.location,
+                        sha256: base.sha256,
+                        incremental: base.incremental,
+                    },
+                    end,
+                    proof,
+                    last.debt.after_view,
+                )?;
+                if let Some(witness) = &witness {
+                    volume.require_paged_registration_witness(witness)?;
+                }
+                return Ok(());
+            }
             for member in members {
                 if member.evidence.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
                     let source = DeferredBodySource::from_evidence(&member.evidence, &member.debt)
@@ -1927,6 +2670,14 @@ impl ManagedCatalog {
             crate::scsi::reservation::ReservationKey,
         )>,
     ) -> Result<Vec<PublishOutcome>> {
+        #[cfg(not(test))]
+        if members
+            .iter()
+            .any(|(proof, _)| proof.admission.paged_registration)
+        {
+            // Typed publication requires its own authenticated visibility marker.
+            return Err(CatalogError::Incomplete);
+        }
         let mut attrs = Vec::with_capacity(members.len());
         for (_, debt) in members {
             let value = NodeAttributes::from_file(&debt.file)?;
@@ -1960,7 +2711,9 @@ impl ManagedCatalog {
                 let request = leader.request();
                 let attempt = active_file_attempt_at(&tr, &request).await?;
                 let mut confirmed =
-                    confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref()).await?;
+                    confirmed_group_at(&tr, &request, &first.receipt, attempt.as_ref())
+                        .await?
+                        .ok_or(CatalogError::PoolBusy)?;
                 // A completed common checkpoint proves both original groups.
                 // The original publication response still covers only its own
                 // immutable members, even when the physical history is shared.
@@ -1988,7 +2741,7 @@ impl ManagedCatalog {
             let mut outcomes = Vec::with_capacity(members.len());
             for ((evidence, debt), attributes) in members.iter().zip(&attrs) {
                 let outcome = debt
-                    .publish_single_at(evidence, &tr, attributes, takeover)
+                    .publish_single_at::<false>(evidence, &tr, attributes, takeover, None, None)
                     .await?;
                 if !matches!(
                     outcome,

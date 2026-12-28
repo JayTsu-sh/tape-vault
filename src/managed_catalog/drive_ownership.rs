@@ -3015,3 +3015,38 @@ async fn loaded_read_owners_preserve_order_and_exclude_paused_drives() {
             .is_empty()
     );
 }
+
+#[cfg(test)]
+impl ManagedCatalog {
+    /// Establish a new simulator owner, like the existing original-attempt
+    /// takeover fixtures, without changing any original reservation.
+    pub(crate) async fn fixture_later_paged_drive_owner(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        previous: &DriveReadOwner,
+    ) -> Result<DriveReadOwner> {
+        let mut owner = previous.clone();
+        owner.claim.round += 1;
+        let tr = self.db.create_trx()?;
+        let namespace =
+            routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        store(
+            &tr,
+            &owner_key(namespace, serial, &owner.drive),
+            Record {
+                claim: owner.claim,
+                phase: Phase::Reading {
+                    volume: owner.volume,
+                },
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                recall_mount: None,
+                identity_wait: false,
+            },
+        )?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(owner)
+    }
+}

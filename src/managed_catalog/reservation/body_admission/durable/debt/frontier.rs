@@ -2,6 +2,8 @@
 //! original manifest and per-member proof remain the receipt authority.
 use super::*;
 
+pub(in crate::managed_catalog) mod paged;
+
 const MAX_GROUPS: usize = super::super::super::MAX_DEFERRED_GROUP_FILES;
 const DOMAIN: &[u8] = b"tape-rs/published-deferred-frontier/1";
 
@@ -23,6 +25,50 @@ pub(super) struct Group {
     debt_bytes: usize,
 }
 
+fn scope_for(admission: &BodyAppendAdmission) -> [u8; 32] {
+    scope_for_parts(
+        &admission.original,
+        admission.route,
+        admission.index,
+        admission.partition,
+        admission.block_size,
+        admission.reservation,
+    )
+}
+
+fn scope_for_parts(
+    original: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    base: ActiveIndexIdentity,
+    partition: char,
+    block_size: u32,
+    reservation: crate::scsi::reservation::ReservationKey,
+) -> [u8; 32] {
+    let mut scope = Sha256::new();
+    // Bind the continuously required original route and physical base,
+    // partition, record size and PR. The scope deliberately omits the
+    // original batch ID and body range, which differ for each group.
+    scope.update(routing::encode_active(route));
+    let mut index = Vec::new();
+    active_volume::encode_index(&mut index, base);
+    scope.update(index);
+    scope.update(original.namespace.as_bytes());
+    scope.update(original.volume_id.as_bytes());
+    scope.update(original.volume_scan_id.as_bytes());
+    scope.update(original.owner_epoch.to_be_bytes());
+    scope.update(original.volume_generation.to_be_bytes());
+    scope.update((original.library_serial.len() as u64).to_be_bytes());
+    scope.update(original.library_serial.as_bytes());
+    scope.update([u8::from(original.pool_id.is_some())]);
+    if let Some(pool) = original.pool_id {
+        scope.update(pool.as_bytes());
+    }
+    scope.update([partition as u8]);
+    scope.update(block_size.to_be_bytes());
+    scope.update(reservation.0.to_be_bytes());
+    scope.finalize().into()
+}
+
 impl Group {
     pub(super) fn capture(members: &[(&DurableBodyEvidence, &IndexDebt)]) -> Result<Self> {
         let proof = ordered_source_proof(members)?;
@@ -30,28 +76,6 @@ impl Group {
         let (last, after) = members[members.len() - 1];
         let admission = &first.admission;
         let original = &admission.original;
-        let mut scope = Sha256::new();
-        // Bind the continuously required original route and physical base,
-        // partition, record size and PR. The scope deliberately omits the
-        // original batch ID and body range, which differ for each group.
-        scope.update(routing::encode_active(admission.route));
-        let mut index = Vec::new();
-        active_volume::encode_index(&mut index, admission.index);
-        scope.update(index);
-        scope.update(original.namespace.as_bytes());
-        scope.update(original.volume_id.as_bytes());
-        scope.update(original.volume_scan_id.as_bytes());
-        scope.update(original.owner_epoch.to_be_bytes());
-        scope.update(original.volume_generation.to_be_bytes());
-        scope.update((original.library_serial.len() as u64).to_be_bytes());
-        scope.update(original.library_serial.as_bytes());
-        scope.update([u8::from(original.pool_id.is_some())]);
-        if let Some(pool) = original.pool_id {
-            scope.update(pool.as_bytes());
-        }
-        scope.update([admission.partition as u8]);
-        scope.update(admission.block_size.to_be_bytes());
-        scope.update(admission.reservation.0.to_be_bytes());
         let mut bytes = 0u64;
         let mut debt_bytes = 0usize;
         for (evidence, debt) in members {
@@ -63,7 +87,7 @@ impl Group {
                 .ok_or(CatalogError::Invalid("正文前沿欠账预算溢出"))?;
         }
         Ok(Self {
-            scope: scope.finalize().into(),
+            scope: scope_for(admission),
             batch: admission.batch,
             epoch: original.request_epoch,
             operation: original.operation_id,
@@ -78,6 +102,70 @@ impl Group {
             bytes,
             debt_bytes,
         })
+    }
+
+    fn capture_shared(
+        group: &super::super::super::shared_records::PagedSharedGroup,
+    ) -> Result<Self> {
+        Self::capture_shared_parts(group.plan(), group.summary()?)
+    }
+
+    fn capture_shared_parts(
+        plan: &super::super::super::shared_records::SharedRecordPlan,
+        summary: super::super::super::shared_records::SharedGroupSummary,
+    ) -> Result<Self> {
+        let original = plan.members()[0].intent();
+        let (proof, before, after, before_uid, after_uid, debt_bytes) = summary;
+        let bytes = plan.members().iter().try_fold(0u64, |bytes, member| {
+            bytes
+                .checked_add(member.intent().expected_size)
+                .ok_or(CatalogError::Invalid("共享前沿容量溢出"))
+        })?;
+        Ok(Self {
+            scope: scope_for_parts(
+                original,
+                plan.route,
+                plan.index(),
+                plan.partition(),
+                crate::tape::commands::BATCH_RECORD_BYTES as u32,
+                plan.reservation(),
+            ),
+            batch: plan.group(),
+            epoch: original.request_epoch,
+            operation: original.operation_id,
+            proof,
+            start: plan.start_block(),
+            end: plan.end_block(),
+            before,
+            after,
+            before_uid,
+            after_uid,
+            files: plan.members().len(),
+            bytes,
+            debt_bytes,
+        })
+    }
+
+    fn require_mixed_budget(
+        &self,
+        shared_files: usize,
+        shared_bytes: u64,
+        shared_debt_bytes: usize,
+    ) -> Result<()> {
+        let invalid = || CatalogError::Invalid("混合前沿组容量或欠账预算超限");
+        let count = self.files.checked_add(shared_files).ok_or_else(invalid)?;
+        let bytes = self.bytes.checked_add(shared_bytes).ok_or_else(invalid)?;
+        let debt_bytes = self
+            .debt_bytes
+            .checked_add(shared_debt_bytes)
+            .ok_or_else(invalid)?;
+        if count > super::super::super::MAX_DEFERRED_GROUP_FILES
+            || bytes > super::super::super::MAX_DEFERRED_GROUP_BYTES
+            || debt_bytes > MAX_GROUP_DEBT_BYTES
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     fn encode(&self, raw: &mut Vec<u8>) {
@@ -96,6 +184,42 @@ impl Group {
         raw.extend_from_slice(&self.bytes.to_be_bytes());
         raw.extend_from_slice(&(self.debt_bytes as u64).to_be_bytes());
     }
+}
+
+/// Typed prefixes retain per-group bounds, not an aggregate session limit.
+pub(super) fn require_paged_chain(groups: &[Group]) -> Result<()> {
+    let invalid = || CatalogError::Invalid("分页正文前沿组不连续");
+    if groups.is_empty() {
+        return Err(invalid());
+    }
+    let mut batches = std::collections::HashSet::new();
+    let mut originals = std::collections::HashSet::new();
+    for group in groups {
+        if group.start >= group.end
+            || group.bytes == 0
+            || group.bytes > MAX_DEFERRED_GROUP_BYTES
+            || group.files == 0
+            || group.files > MAX_PAGED_GROUP_FILES
+            || group.before_uid >= group.after_uid
+            || group.debt_bytes == 0
+            || group.debt_bytes > MAX_GROUP_DEBT_BYTES
+            || !batches.insert(group.batch)
+            || !originals.insert((group.epoch, group.operation))
+        {
+            return Err(invalid());
+        }
+    }
+    for pair in groups.windows(2) {
+        let (prior, next) = (&pair[0], &pair[1]);
+        if prior.scope != next.scope
+            || prior.end != next.start
+            || prior.after != next.before
+            || prior.after_uid != next.before_uid
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn require_chain(groups: &[Group]) -> Result<()> {
@@ -256,6 +380,68 @@ fn decode_live(raw: &[u8], key: &[u8]) -> Result<Vec<(Group, bool)>> {
     Ok(groups)
 }
 
+/// The test-only mixed envelope occupies the same old live key. Its payload
+/// binds the authenticated singleton ordinary value and the exact shared
+/// reservation and claims. The ordinary decoder above rejects its version.
+pub(in crate::managed_catalog::reservation::body_admission) fn encode_mixed_live(
+    key: &[u8],
+    original_live: &[u8],
+    shared: [u8; 32],
+    claims: [u8; 32],
+) -> Vec<u8> {
+    let payload = [b"MFX1".as_slice(), original_live, &shared, &claims].concat();
+    let mut value = Sha256::new()
+        .chain_update(b"tape-rs/mixed-frontier/1")
+        .chain_update(key)
+        .chain_update(&payload)
+        .finalize()
+        .to_vec();
+    value.extend_from_slice(&payload);
+    value
+}
+
+/// Identify the exact shared original in a current valid mixed envelope.
+/// A later valid ordinary frontier has no shared original. Unknown or damaged
+/// live encodings cannot establish a successful cancelled-result replay.
+pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_shared_proof(
+    raw: &[u8],
+    key: &[u8],
+) -> Result<Option<[u8; 32]>> {
+    let corrupt = || CatalogError::Corrupt("混合前沿编码无效");
+    let payload = raw.get(32..).ok_or_else(corrupt)?;
+    let Some(mixed) = payload.strip_prefix(b"MFX1") else {
+        decode_live(raw, key)?;
+        return Ok(None);
+    };
+    const ORIGINAL_BYTES: usize = 32 + 3 + GROUP_BYTES;
+    if mixed.len() != ORIGINAL_BYTES + 64 {
+        return Err(corrupt());
+    }
+    let original = &mixed[..ORIGINAL_BYTES];
+    if !matches!(decode_live(original, key)?.as_slice(), [(_, true)]) {
+        return Err(corrupt());
+    }
+    let shared = mixed[ORIGINAL_BYTES..ORIGINAL_BYTES + 32]
+        .try_into()
+        .unwrap();
+    let claims = mixed[ORIGINAL_BYTES + 32..].try_into().unwrap();
+    if encode_mixed_live(key, original, shared, claims) != raw {
+        return Err(corrupt());
+    }
+    Ok(Some(shared))
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) fn mixed_live_leader(
+    raw: &[u8],
+    key: &[u8],
+) -> Result<(u64, Uuid)> {
+    mixed_live_shared_proof(raw, key)?.ok_or(CatalogError::Incomplete)?;
+    let original = &raw[36..36 + 32 + 3 + GROUP_BYTES];
+    let groups = decode_live(original, key)?;
+    let first = &groups[0].0;
+    Ok((first.epoch, first.operation))
+}
+
 async fn live_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<Vec<(Group, bool)>> {
     let key = live_frontier_key(intent.namespace, intent.volume_id);
     tr.get(&key, false)
@@ -337,6 +523,30 @@ pub(super) async fn leaders_at(
         return Err(CatalogError::Corrupt("原正文前沿组不在链中"));
     }
     Ok(leaders)
+}
+
+/// Reconstruct only a single published ordinary original, reserving the
+/// maximum encoded member debt for the new shared group before admission.
+pub(super) async fn require_mixed_prefix_at(
+    tr: &Transaction,
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    shared_files: usize,
+    shared_bytes: u64,
+    shared_debt_bytes: usize,
+) -> Result<Vec<u8>> {
+    let group = Group::capture(members)?;
+    group.require_mixed_budget(shared_files, shared_bytes, shared_debt_bytes)?;
+    let original = &members[0].0.admission.original;
+    let history = group_key(original);
+    if tr.get(&history, false).await?.as_deref() != Some(encode(&group, &history, true)?.as_slice())
+    {
+        return Err(CatalogError::Corrupt("原普通前沿发布历史不同"));
+    }
+    encode(
+        &group,
+        &live_frontier_key(original.namespace, original.volume_id),
+        true,
+    )
 }
 
 pub(super) async fn require_append_at(
@@ -530,6 +740,41 @@ pub(super) async fn retire_at(tr: &Transaction, original: &ActiveFileIntent) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_frontier_combined_budget_checks_exact_boundaries() {
+        let shared_debt = 3 * MAX_VALUE_BYTES;
+        let ordinary = Group {
+            scope: [1; 32],
+            batch: Uuid::new_v4(),
+            epoch: 1,
+            operation: Uuid::new_v4(),
+            proof: [2; 32],
+            start: 10,
+            end: 20,
+            before: [3; 32],
+            after: [4; 32],
+            before_uid: 1,
+            after_uid: 15,
+            files: super::super::super::super::MAX_DEFERRED_GROUP_FILES - 2,
+            bytes: super::super::super::super::MAX_DEFERRED_GROUP_BYTES - 2,
+            debt_bytes: MAX_GROUP_DEBT_BYTES - shared_debt,
+        };
+        ordinary.require_mixed_budget(2, 2, shared_debt).unwrap();
+        assert!(ordinary.require_mixed_budget(3, 2, shared_debt).is_err());
+        assert!(ordinary.require_mixed_budget(2, 3, shared_debt).is_err());
+        assert!(
+            ordinary
+                .require_mixed_budget(2, 2, shared_debt + 1)
+                .is_err()
+        );
+        assert!(
+            ordinary
+                .require_mixed_budget(2, u64::MAX, shared_debt)
+                .is_err()
+        );
+        assert!(ordinary.require_mixed_budget(2, 2, usize::MAX).is_err());
+    }
 
     #[test]
     fn two_original_groups_require_contiguous_scope_view_and_bounded_debt() {

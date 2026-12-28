@@ -96,6 +96,7 @@ macro_rules! forward_fc_path {
         fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
         fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
         fn guarded_handle_id(&self)->Option<uuid::Uuid>{self.$($field)+.guarded_handle_id()}
+        fn has_sg_session_epoch(&self)->bool{self.$($field)+.has_sg_session_epoch()}
         fn qualify_guarded_lane(&self)->$crate::error::Result<Option<uuid::Uuid>>{self.$($field)+.qualify_guarded_lane()}
         fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>)->$crate::error::Result<$crate::scsi::transport::GuardedLaneScope<'_>>{self.$($field)+.pin_guarded_lane(expected)}
     };
@@ -232,8 +233,16 @@ pub trait ScsiTransport {
         false
     }
 
-    /// Whether the transport can certify the above transition before issuing
-    /// a shared-record WRITE. Unsupported transports must fail before I/O.
+    /// The real SG command path increments its handle-local session epoch
+    /// exactly once for a successful session-changing CDB, and on errors.
+    /// This is not a global cartridge mutation attestation. Use it only
+    /// within the managed, pinned execution lane and strict command checks.
+    fn has_sg_session_epoch(&self) -> bool {
+        false
+    }
+
+    /// Whether the transport provides the global token mutation attestation.
+    /// Real SG uses a separate managed fixed-lane command/session contract.
     fn supports_single_medium_mutation(&self) -> bool {
         false
     }
@@ -382,6 +391,53 @@ pub trait ScsiTransport {
     fn identity(&self) -> &str;
 }
 
+/// Select the physical witness supported by this managed command lane.
+/// `None` here denotes exact SG command/session evidence, not an attested
+/// mutation token. The caller must pin the actual managed execution lane and
+/// verify the original PR, strict CDB response and physical boundaries.
+pub(crate) fn shared_medium_evidence(device: &dyn ScsiTransport) -> Result<Option<[u8; 32]>> {
+    let medium = device.medium_change_token();
+    if (medium.is_some() && device.supports_single_medium_mutation())
+        || (medium.is_none()
+            && !device.supports_single_medium_mutation()
+            && device.has_sg_session_epoch())
+    {
+        Ok(medium)
+    } else {
+        Err(TapeError::ReadIntegrity("共享记录缺少可验证设备执行证据"))
+    }
+}
+
+/// Verify one strictly successful shared mutation using its original kind
+/// of evidence. For SG the epoch is local to the pinned command dispatcher;
+/// the ordinary guarded command/PR/EOD contract supplies physical isolation.
+pub(crate) fn shared_medium_transition(
+    device: &dyn ScsiTransport,
+    opcode: u8,
+    previous: Option<[u8; 32]>,
+    previous_session: u64,
+    current_session: u64,
+) -> Result<Option<[u8; 32]>> {
+    let current = shared_medium_evidence(device)?;
+    let verified = match (previous, current) {
+        (Some(before), Some(after)) => device.verify_single_medium_mutation(
+            opcode,
+            before,
+            previous_session,
+            after,
+            current_session,
+        ),
+        (None, None) => previous_session.checked_add(1) == Some(current_session),
+        _ => false,
+    };
+    if !verified {
+        return Err(TapeError::ReadIntegrity(
+            "共享记录物理命令介质状态变化无法证明",
+        ));
+    }
+    Ok(current)
+}
+
 pub(crate) fn changes_session(cdb: &[u8]) -> bool {
     // SSC REPORT DENSITY SUPPORT (44h) reports format capabilities without
     // positioning or changing the medium. Errors/UA still advance the epoch.
@@ -392,6 +448,10 @@ pub(crate) fn changes_session(cdb: &[u8]) -> bool {
 }
 
 impl ScsiTransport for ScsiDevice {
+    fn has_sg_session_epoch(&self) -> bool {
+        true
+    }
+
     #[cfg(feature = "fdb")]
     fn prepare_write_buffer(&self, bytes: usize) {
         ScsiDevice::prepare_write_buffer(self, bytes)

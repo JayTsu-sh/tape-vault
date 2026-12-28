@@ -20,6 +20,11 @@ const QUEUED_RECORDS: usize = 2;
 const DIRECT_WINDOW_CREDITS: usize = QUEUED_RECORDS + 2 + (8 << 20) / RECORD;
 const NODE_WINDOW_CREDITS: usize = 32 * DIRECT_WINDOW_CREDITS;
 
+fn node_windows() -> &'static Arc<Semaphore> {
+    static WINDOWS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    WINDOWS.get_or_init(|| Arc::new(Semaphore::new(NODE_WINDOW_CREDITS)))
+}
+
 #[derive(Clone)]
 pub(in crate::daemon) struct UploadWindow {
     state: Arc<WindowState>,
@@ -36,11 +41,7 @@ struct WindowState {
 
 impl UploadWindow {
     pub(in crate::daemon) fn acquire(lanes: usize) -> std::io::Result<Self> {
-        static WINDOWS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-        Self::acquire_from(
-            WINDOWS.get_or_init(|| Arc::new(Semaphore::new(NODE_WINDOW_CREDITS))),
-            lanes,
-        )
+        Self::acquire_from(node_windows(), lanes)
     }
 
     pub(in crate::daemon) fn acquire_from(
@@ -425,6 +426,41 @@ impl std::fmt::Debug for DirectBody {
 }
 
 impl DirectBody {
+    #[cfg(feature = "fdb")]
+    fn shared_ready(&self, size: u64) -> bool {
+        if size == 0
+            || size >= RECORD as u64
+            || !self.finished.load(Ordering::Acquire)
+            || self.ready.load(Ordering::Acquire) != 1
+            || self
+                ._window
+                .as_ref()
+                .is_none_or(|window| window.state.lanes != 0)
+            || self.require_live().is_err()
+        {
+            return false;
+        }
+        // Finished means the producer has already enqueued verified EOF.
+        // Inspect the first record without consuming any body frames or
+        // waiting. Leaving it primed is also valid for the ordinary reader.
+        let mut slot = self.reader.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(reader) = slot.as_mut() else {
+            return false;
+        };
+        if reader.block.is_empty() && !reader.eof {
+            match reader.receiver.try_recv() {
+                Ok(Some(record)) => reader.block = record,
+                Ok(None) => reader.eof = true,
+                Err(_) => return false,
+            }
+        }
+        !reader.eof
+            && reader.block.len as u64 == size
+            && !reader.block.continues
+            && reader.block.aligned.is_none()
+            && self.require_live().is_ok()
+    }
+
     // Never hold a strong sender while waiting for input: a disconnect
     // must still wake the reader. This observation grants no I/O authority.
     pub(in crate::daemon) fn has_queued_input(&self) -> bool {
@@ -627,6 +663,73 @@ impl std::io::Read for DirectReader {
             self.block.freeze();
         }
         Ok(self.block.read_into(buffer, false))
+    }
+}
+
+/// The combined final transfer is charged to the same node budget before
+/// any single-use member source is opened. It remains charged until the
+/// final physical allocation has been dropped.
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) struct SharedInputGrant {
+    credit: OwnedSemaphorePermit,
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) struct BudgetedSharedRecords {
+    pub(in crate::daemon) packed: crate::managed_catalog::shared_records::PackedSharedRecords,
+    _grant: SharedInputGrant,
+}
+
+#[cfg(feature = "fdb")]
+impl SharedInputGrant {
+    fn acquire(bytes: u64) -> Option<Self> {
+        Self::acquire_from(node_windows(), bytes)
+    }
+
+    fn acquire_from(windows: &Arc<Semaphore>, bytes: u64) -> Option<Self> {
+        if bytes == 0 {
+            return None;
+        }
+        let allocation = TransferBuffer::storage_bytes(usize::try_from(bytes).ok()?);
+        let count = u32::try_from(allocation.div_ceil(RECORD)).ok()?;
+        let credit = windows.clone().try_acquire_many_owned(count).ok()?;
+        Some(Self { credit })
+    }
+
+    pub(in crate::daemon) fn pack<'a>(
+        self,
+        plan: crate::managed_catalog::shared_records::SharedRecordPlan,
+        bodies: impl IntoIterator<Item = &'a WriteBody>,
+    ) -> crate::error::Result<BudgetedSharedRecords> {
+        use crate::error::TapeError;
+        use crate::managed_catalog::shared_records::PackedSharedRecords;
+        let budget = self.credit.num_permits() * RECORD;
+        let bodies = bodies.into_iter().collect::<Vec<_>>();
+        if plan.storage_bytes() > budget || plan.members().len() != bodies.len() {
+            return Err(TapeError::ReadIntegrity("共享正文缓冲预算或原成员不符"));
+        }
+        let mut sources = Vec::with_capacity(bodies.len());
+        for (member, body) in plan.members().iter().zip(bodies) {
+            let WriteBody::Stream(body) = body else {
+                return Err(TapeError::ReadIntegrity("共享正文必须来自直接上传"));
+            };
+            if !body.shared_ready(member.intent().expected_size) {
+                return Err(TapeError::ReadIntegrity("共享正文原接收窗口已改变"));
+            }
+            sources.push(body);
+        }
+        // No allocation of another private record: eligibility guarantees
+        // one complete uncoalesced record. PackedSharedRecords::fill passes
+        // final member slices directly to the existing DirectReader.
+        let readers = sources
+            .into_iter()
+            .map(DirectBody::open)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let packed = PackedSharedRecords::fill(plan, readers, budget)?;
+        Ok(BudgetedSharedRecords {
+            packed,
+            _grant: self,
+        })
     }
 }
 
@@ -992,6 +1095,175 @@ impl<'a> RollingWriteQueue<'a> {
         });
     }
 
+    /// Preview exactly one complete ready 17-member typed cohort. The
+    /// bounded receive prefix is left untouched until metadata/resource
+    /// preflight passes. No body is primed or consumed here.
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn preview_ready_paged(
+        &mut self,
+        writes: &[QueuedWrite],
+        slots: u64,
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> Option<Vec<ActiveFileRequest>> {
+        fn ready(request: &ActiveFileRequest, body: &WriteBody, arrival: WriteArrival) -> bool {
+            independent(request, arrival)
+                && arrival.parent_plan_free
+                && crate::daemon::media_write::paged_fixed_request_selected(request)
+                && matches!(body, WriteBody::Stream(body)
+                    if body._window.as_ref().is_some_and(|window| window.state.lanes == 0))
+                && body.ready_for(request.expected_size)
+        }
+        let [first] = writes else {
+            return None;
+        };
+        let limit =
+            crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
+        if self.policy.max_files < limit
+            || slots < limit as u64
+            || !self.state.yielded.is_empty()
+            || !ready(&first.request, &first.body, first.queue)
+            || !eligible(&first.request)
+        {
+            return None;
+        }
+        self.state.fill(self.receiver, self.drive);
+        let mut seen = vec![&first.request];
+        let mut total = first.request.expected_size;
+        let mut oldest = first.queue.at;
+        for message in self.state.prefix.iter().take(limit - 1) {
+            let (request, body, arrival) = as_candidate(message, self.drive)?;
+            if !ready(request, body, arrival)
+                || !eligible(request)
+                || request.parent != first.request.parent
+                || !compatible_requests(&seen, request)
+            {
+                return None;
+            }
+            total = total.checked_add(request.expected_size)?;
+            oldest = oldest.min(arrival.at);
+            if total
+                > self
+                    .policy
+                    .max_bytes
+                    .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
+            {
+                return None;
+            }
+            seen.push(request);
+        }
+        if seen.len() != limit || oldest.elapsed() >= self.policy.max_wait {
+            return None;
+        }
+        // Every member satisfies the fixed-batch minimum and is therefore
+        // large; an incompatible or protected small arrival in the prefix
+        // would have prevented selection rather than being jumped.
+        Some(seen.into_iter().cloned().collect())
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn take_ready_paged(
+        &mut self,
+        writes: &mut Vec<QueuedWrite>,
+        slots: u64,
+        expected: &[ActiveFileRequest],
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> bool {
+        if self.preview_ready_paged(writes, slots, eligible).as_deref() != Some(expected) {
+            return false;
+        }
+        for _ in 1..expected.len() {
+            writes.push(
+                self.state
+                    .pop_front()
+                    .and_then(queued_request)
+                    .expect("paged ready prefix"),
+            );
+        }
+        true
+    }
+
+    /// A ready prefix may be packed as one terminal shared group. Never
+    /// wait for input or cross a control request, protected arrival, or
+    /// incompatible parent/target. The queue is unchanged if no physical
+    /// record is saved or the final allocation cannot be charged.
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn take_ready_shared(
+        &mut self,
+        writes: &mut Vec<QueuedWrite>,
+        slots: u64,
+        byte_limit: u64,
+        eligible: impl Fn(&ActiveFileRequest) -> bool,
+    ) -> Option<SharedInputGrant> {
+        fn ready(request: &ActiveFileRequest, body: &WriteBody, arrival: WriteArrival) -> bool {
+            independent(request, arrival)
+                && arrival.parent_plan_free
+                && matches!(
+                    request.expected_digest,
+                    crate::managed_catalog::ContentDigest::Sha256(_)
+                )
+                && matches!(body, WriteBody::Stream(body) if body.shared_ready(request.expected_size))
+        }
+        let [first] = writes.as_slice() else {
+            return None;
+        };
+        let limit = self
+            .policy
+            .max_files
+            .min(crate::managed_catalog::MAX_DEFERRED_GROUP_FILES)
+            .min(usize::try_from(slots).unwrap_or(usize::MAX));
+        if limit < 2
+            || !self.state.yielded.is_empty()
+            || !ready(&first.request, &first.body, first.queue)
+            || !eligible(&first.request)
+        {
+            return None;
+        }
+        self.state.fill(self.receiver, self.drive);
+        let mut seen = vec![&first.request];
+        let mut total = first.request.expected_size;
+        if total > byte_limit {
+            return None;
+        }
+        let mut oldest = first.queue.at;
+        for message in self.state.prefix.iter().take(limit - 1) {
+            let Some((request, body, arrival)) = as_candidate(message, self.drive) else {
+                break;
+            };
+            if !ready(request, body, arrival)
+                || !eligible(request)
+                || request.parent != first.request.parent
+                || request.barcode != first.request.barcode
+                || !compatible_requests(&seen, request)
+            {
+                break;
+            }
+            let bytes = total.checked_add(request.expected_size)?;
+            let earliest = oldest.min(arrival.at);
+            if bytes > self.policy.max_bytes.min(byte_limit)
+                || !self.state.fits(earliest, bytes, true)
+            {
+                break;
+            }
+            seen.push(request);
+            total = bytes;
+            oldest = earliest;
+        }
+        let count = seen.len();
+        if total.div_ceil(RECORD as u64) >= count as u64 {
+            return None;
+        }
+        let grant = SharedInputGrant::acquire(total)?;
+        for _ in 1..count {
+            writes.push(
+                self.state
+                    .pop_front()
+                    .and_then(queued_request)
+                    .expect("shared ready prefix"),
+            );
+        }
+        Some(grant)
+    }
+
     #[cfg(feature = "fdb")]
     pub(in crate::daemon) fn take_ready(
         &mut self,
@@ -1179,6 +1451,171 @@ mod tests {
         assert_eq!(first.request.operation_id, first_id);
         assert!(matches!(state.pop_front(), Some(ExecRequest::Stop { .. })));
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn shared_ready_requires_verified_eof_and_original_uncoalesced_frames() {
+        let (body, sender) = WriteBody::try_stream().unwrap();
+        let WriteBody::Stream(body) = body else {
+            unreachable!()
+        };
+        let mut record = DirectRecord::default();
+        let size = 32;
+        let mut frame = bytes::Bytes::from(vec![7; size]);
+        assert!(
+            record
+                .take_ready(&mut frame, 0, RecordDestination::WholeRecords)
+                .unwrap()
+                .is_none()
+        );
+        futures_executor::block_on(sender.send_chunk(record)).unwrap();
+        assert!(!body.shared_ready(size as u64));
+        futures_executor::block_on(sender.finish()).unwrap();
+        assert!(body.shared_ready(size as u64));
+        assert!(body.shared_ready(size as u64));
+        let mut output = Vec::new();
+        std::io::Read::read_to_end(&mut body.open().unwrap(), &mut output).unwrap();
+        assert_eq!(output, vec![7; size]);
+    }
+
+    #[cfg(feature = "fdb")]
+    fn ready_small(
+        template: Option<&ActiveFileRequest>,
+        size: usize,
+        coalesced: bool,
+    ) -> QueuedWrite {
+        let mut write = queued(template, size as u64);
+        let (body, sender) = WriteBody::try_stream().unwrap();
+        let mut record = DirectRecord::default();
+        let frame_size = if coalesced { 1 } else { size };
+        for offset in (0..size).step_by(frame_size) {
+            let len = frame_size.min(size - offset);
+            let mut frame = bytes::Bytes::from(vec![9; len]);
+            record
+                .take_ready(
+                    &mut frame,
+                    (size - offset - len) as u64,
+                    RecordDestination::WholeRecords,
+                )
+                .unwrap();
+        }
+        futures_executor::block_on(async {
+            sender.send_chunk(record).await.unwrap();
+            sender.finish().await.unwrap();
+        });
+        write.body = body;
+        write
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paged_preview_leaves_unready_or_ineligible_prefix_unconsumed() {
+        let windows = Arc::new(Semaphore::new(17 * DIRECT_WINDOW_CREDITS));
+        let ready =
+            || WriteBody::stream_with_window(UploadWindow::acquire_from(&windows, 0).unwrap());
+        let supply = |sender: &DirectSender| {
+            futures_executor::block_on(async {
+                for _ in 0..QUEUED_RECORDS {
+                    sender.send_record(vec![9; RECORD]).await.unwrap();
+                }
+            });
+        };
+        let mut first = queued(None, 8 << 20);
+        let (body, sender) = ready();
+        supply(&sender);
+        first.body = body;
+        let mut senders = vec![sender];
+        let mut expected = vec![first.request.clone()];
+        let (tx, rx) = channel();
+        for ordinal in 1..17 {
+            let mut candidate = queued(Some(&first.request), 8 << 20);
+            let (body, sender) = ready();
+            if ordinal < 16 {
+                supply(&sender);
+            }
+            candidate.body = body;
+            expected.push(candidate.request.clone());
+            senders.push(sender);
+            enqueue(&tx, candidate);
+        }
+        let mut writes = vec![first];
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        assert!(rolling.preview_ready_paged(&writes, 17, |_| true).is_none());
+        assert_eq!(rolling.state.prefix.len(), 16);
+        supply(&senders[16]);
+        assert!(rolling.preview_ready_paged(&writes, 16, |_| true).is_none());
+        let last = expected[16].operation_id;
+        assert!(
+            rolling
+                .preview_ready_paged(&writes, 17, |r| r.operation_id != last)
+                .is_none()
+        );
+        assert_eq!(rolling.state.prefix.len(), 16);
+        assert_eq!(
+            rolling.preview_ready_paged(&writes, 17, |_| true),
+            Some(expected.clone())
+        );
+        let mut changed = expected.clone();
+        changed.swap(15, 16);
+        assert!(!rolling.take_ready_paged(&mut writes, 17, &changed, |_| true));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(rolling.state.prefix.len(), 16);
+        assert!(rolling.take_ready_paged(&mut writes, 17, &expected, |_| true));
+        assert_eq!(
+            writes.iter().map(|w| w.request.clone()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(rolling.state.prefix.is_empty());
+        assert!(
+            writes
+                .iter()
+                .all(|w| w.body.ready_for(w.request.expected_size))
+        );
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn shared_ready_prefix_preserves_barrier_and_unconsumed_fallback() {
+        let first = ready_small(None, 100 << 10, false);
+        let second = ready_small(Some(&first.request), 100 << 10, false);
+        let coalesced = ready_small(Some(&first.request), 129, true);
+        let third_id = coalesced.request.operation_id;
+        let (tx, rx) = channel();
+        enqueue(&tx, second);
+        enqueue(&tx, coalesced);
+        enqueue(&tx, ready_small(Some(&first.request), 100 << 10, false));
+        let mut state = AdaptiveQueue::default();
+        let mut writes = vec![first];
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let grant = rolling
+            .take_ready_shared(&mut writes, 3, u64::MAX, |_| true)
+            .expect("two ready short files save a record");
+        assert_eq!(writes.len(), 2);
+        assert_eq!(grant.credit.num_permits(), 1);
+        drop(grant);
+        let third = queued_request(state.pop_front().unwrap()).unwrap();
+        assert_eq!(third.request.operation_id, third_id);
+        let WriteBody::Stream(body) = third.body else {
+            unreachable!()
+        };
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut body.open().unwrap(), &mut data).unwrap();
+        assert_eq!(data, vec![9; 129]);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn shared_final_transfer_credit_is_bounded_and_released() {
+        let pool = Arc::new(Semaphore::new(1));
+        // The aligned transfer allocates up to 4095 bytes of alignment
+        // padding even for exactly one logical record.
+        assert!(SharedInputGrant::acquire_from(&pool, RECORD as u64).is_none());
+        let grant = SharedInputGrant::acquire_from(&pool, RECORD as u64 - 4095).unwrap();
+        assert!(SharedInputGrant::acquire_from(&pool, 1).is_none());
+        drop(grant);
+        assert_eq!(pool.available_permits(), 1);
     }
 
     #[test]

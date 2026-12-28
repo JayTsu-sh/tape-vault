@@ -5,10 +5,33 @@
 //! issued record consumes that authority once; the original pending record
 //! blocks ordinary recovery until the same group's S4 index is confirmed.
 #![allow(dead_code)]
+mod deferred_checkpoint;
+mod deferred_debt;
+mod metadata;
+mod mixed;
+pub(crate) use metadata::SharedMetadata;
+mod standalone;
+pub(in crate::managed_catalog) use deferred_checkpoint::SharedCheckpointTransport;
+pub(in crate::managed_catalog) use deferred_checkpoint::shared_history_description_at;
+pub(crate) use mixed::IssuedMixedSharedRecords;
+pub(in crate::managed_catalog) use mixed::{
+    confirmed_historical_ordinary_at, confirmed_mixed_ordinary_receipt_at,
+    mixed_history_description_at,
+};
+mod deferred_publish;
+mod paged_checkpoint;
+pub(in crate::managed_catalog::reservation::body_admission) use paged_checkpoint::shared_physical_records;
+mod paged_shared;
 use super::*;
 use crate::error::{Result as TapeResult, TapeError};
 use crate::scsi::buffer::TransferBuffer;
 use crate::tape::commands::BATCH_RECORD_BYTES;
+pub(in crate::managed_catalog) use deferred_publish::{
+    confirmed_shared_receipt_at, shared_source_at,
+};
+pub(in crate::managed_catalog::reservation::body_admission) use paged_shared::{
+    PagedSharedGroup, SharedGroupSummary, load_pending_at as load_paged_shared_at,
+};
 use std::io::Read;
 
 // The #277 small-file experiment uses a 1 MiB upper bound. Combined with
@@ -45,7 +68,7 @@ impl SharedRecordMember {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SharedRecordPlan {
-    route: ActiveLibraryRoute,
+    pub(in crate::managed_catalog::reservation::body_admission) route: ActiveLibraryRoute,
     group: Uuid,
     index: ActiveIndexIdentity,
     reservation: crate::scsi::reservation::ReservationKey,
@@ -69,7 +92,10 @@ impl SharedRecordPlan {
         let invalid = || CatalogError::Invalid("共享记录成员范围或原执行身份无效");
         let first = intents.first().ok_or_else(invalid)?;
         let index = validate_body_start(route, group, start, first)?;
-        if intents.len() > MAX_DEFERRED_GROUP_FILES || first.pool_id.is_none() {
+        if start.block_size as usize != BATCH_RECORD_BYTES
+            || intents.len() > MAX_DEFERRED_GROUP_FILES
+            || first.pool_id.is_none()
+        {
             return Err(invalid());
         }
         let mut operation_ids = std::collections::HashSet::new();
@@ -163,6 +189,10 @@ impl SharedRecordPlan {
             return Err(invalid());
         }
         Ok(plan)
+    }
+
+    pub(crate) fn partition(&self) -> char {
+        self.partition
     }
 
     pub(crate) fn start_block(&self) -> u64 {
@@ -332,6 +362,7 @@ impl SharedRecordPlan {
 pub(crate) struct PackedSharedRecords {
     plan: SharedRecordPlan,
     buffer: Option<TransferBuffer>,
+    metadata: SharedMetadata,
 }
 
 impl PackedSharedRecords {
@@ -384,11 +415,22 @@ impl PackedSharedRecords {
         // slices. This explicit tail clear also makes reuse safe if a future
         // implementation changes how the one allocation is obtained.
         bytes[plan.valid_bytes..].fill(0);
-        Ok(Self { plan, buffer })
+        let metadata = SharedMetadata::defaults(&plan);
+        Ok(Self {
+            plan,
+            buffer,
+            metadata,
+        })
     }
 
     pub(crate) fn plan(&self) -> &SharedRecordPlan {
         &self.plan
+    }
+
+    pub(crate) fn bind_metadata(&mut self, metadata: SharedMetadata) -> Result<()> {
+        metadata.require_plan(&self.plan)?;
+        self.metadata = metadata;
+        Ok(())
     }
 
     pub(crate) fn member_bytes(&self, member: &SharedRecordMember) -> &[u8] {
@@ -549,8 +591,12 @@ impl PendingSharedRecords {
     }
 
     fn encode(&self) -> Vec<u8> {
+        self.encode_with_magic(b"SRR1")
+    }
+
+    fn encode_with_magic(&self, magic: &[u8; 4]) -> Vec<u8> {
         let plan = self.plan.encode();
-        let mut bytes = b"SRR1".to_vec();
+        let mut bytes = magic.to_vec();
         bytes.extend_from_slice(&(plan.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&plan);
         bytes.extend_from_slice(&self.proof.encode());
@@ -558,8 +604,12 @@ impl PendingSharedRecords {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_with_magic(bytes, b"SRR1")
+    }
+
+    fn decode_with_magic(bytes: &[u8], magic: &[u8; 4]) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("共享记录原预约编码无效");
-        if bytes.len() < 8 || &bytes[..4] != b"SRR1" {
+        if bytes.len() < 8 || &bytes[..4] != magic {
             return Err(corrupt());
         }
         let length = u32::from_be_bytes(bytes[4..8].try_into().expect("fixed header")) as usize;
@@ -632,6 +682,387 @@ impl PendingSharedRecords {
             }
         }
         Ok(())
+    }
+}
+
+/// Immutable deferred shared reservation and record proofs. The normal build
+/// decodes original evidence; automatic producer selection remains unqualified.
+pub(crate) struct DeferredSharedReservation(PendingSharedRecords, [u8; 32]);
+
+impl DeferredSharedReservation {
+    fn new(packed: &PackedSharedRecords) -> Result<Self> {
+        let pending = PendingSharedRecords {
+            plan: packed.plan.clone(),
+            proof: packed.record_proof(),
+        };
+        packed.metadata.require_plan(packed.plan())?;
+        Self::validate(pending, packed.metadata.fingerprint())
+    }
+
+    fn validate(pending: PendingSharedRecords, metadata: [u8; 32]) -> Result<Self> {
+        if pending
+            .plan
+            .members
+            .iter()
+            .filter(|member| member.intent().expected_size > 0)
+            .count()
+            < 2
+        {
+            return Err(CatalogError::Invalid("延迟共享记录需要至少两个非空成员"));
+        }
+        Ok(Self(pending, metadata))
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.0.encode_with_magic(b"SRD1");
+        bytes.extend_from_slice(&self.1);
+        let fingerprint = Sha256::new()
+            .chain_update(b"tape-rs/deferred-shared-reservation/1")
+            .chain_update(&bytes)
+            .finalize();
+        bytes.extend_from_slice(&fingerprint);
+        bytes
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) fn decode(
+        bytes: &[u8],
+    ) -> Result<Self> {
+        let corrupt = || CatalogError::Corrupt("延迟共享记录预约指纹无效");
+        let end = bytes.len().checked_sub(32).ok_or_else(corrupt)?;
+        let expected = Sha256::new()
+            .chain_update(b"tape-rs/deferred-shared-reservation/1")
+            .chain_update(&bytes[..end])
+            .finalize();
+        if expected.as_slice() != &bytes[end..] {
+            return Err(corrupt());
+        }
+        let metadata_end = end.checked_sub(32).ok_or_else(corrupt)?;
+        Self::validate(
+            PendingSharedRecords::decode_with_magic(&bytes[..metadata_end], b"SRD1")?,
+            bytes[metadata_end..end].try_into().unwrap(),
+        )
+    }
+
+    fn phase_key(&self, phase: &[u8]) -> Vec<u8> {
+        let first = self.plan().members[0].intent();
+        shared_phase_key(first.namespace, first.volume_id, self.plan().group(), phase)
+    }
+
+    pub(in crate::managed_catalog::reservation::body_admission) fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.encode()).into()
+    }
+
+    pub(crate) fn plan(&self) -> &SharedRecordPlan {
+        self.0.plan()
+    }
+
+    pub(crate) fn proof(&self) -> &SharedRecordProof {
+        self.0.proof()
+    }
+}
+
+fn shared_phase_key(namespace: Uuid, volume: Uuid, group: Uuid, phase: &[u8]) -> Vec<u8> {
+    [
+        PREFIX,
+        b"shared-deferred/1/",
+        phase,
+        namespace.as_bytes(),
+        volume.as_bytes(),
+        group.as_bytes(),
+    ]
+    .concat()
+}
+
+fn retired_claim_corrupt() -> CatalogError {
+    CatalogError::Corrupt("已结清共享原成员存在无效预约")
+}
+
+/// A retired original may share a target with an actual later reservation.
+/// Malformed or orphan claim bytes cannot corroborate historical settlement.
+async fn require_later_claim_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+    claim_key: Vec<u8>,
+) -> Result<()> {
+    let Some(raw) = tr.get(&claim_key, false).await? else {
+        return Ok(());
+    };
+    let original = super::super::claim_value(intent);
+    if raw.len() != original.len() || raw.as_ref() == original {
+        return Err(retired_claim_corrupt());
+    }
+    let epoch = read_u64(&raw[..8]);
+    let operation = uuid_from(&raw[8..])?;
+    if epoch == 0 || operation.is_nil() {
+        return Err(retired_claim_corrupt());
+    }
+    let reservation_key = [
+        requests::epoch_prefix(b'0', intent.namespace, epoch),
+        operation.as_bytes().to_vec(),
+    ]
+    .concat();
+    let saved = tr
+        .get(&reservation_key, false)
+        .await?
+        .ok_or_else(retired_claim_corrupt)?;
+    let (later, _) = super::super::decode(&saved, intent.namespace, epoch, operation)?;
+    if (claim_key != path_key(&later) && claim_key != file_key(&later))
+        || !claims_match(tr, &later).await?
+        || tr
+            .get(&super::super::volume_key(&later), false)
+            .await?
+            .as_deref()
+            != Some(later.namespace.as_bytes())
+    {
+        return Err(retired_claim_corrupt());
+    }
+    Ok(())
+}
+
+/// An original cannot remain reserved once the exact shared checkpoint has
+/// retired its Q. A newly reserved target must belong to another exact attempt.
+async fn require_retired_member_at(tr: &Transaction, intent: &ActiveFileIntent) -> Result<()> {
+    let stub = receipt_stub(intent);
+    if matching_at(tr, &stub).await?.is_some()
+        || tr
+            .get(&super::super::volume_key(intent), false)
+            .await?
+            .is_some()
+        || tr
+            .get(&super::super::upgraded_key_for(&stub), false)
+            .await?
+            .is_some()
+        || tr.get(&requests::intent_key(&stub), false).await?.is_some()
+        || tr
+            .get(&active_batch::claim_key(&stub), false)
+            .await?
+            .is_some()
+        || tr.get(&record_key(intent), false).await?.is_some()
+    {
+        return Err(retired_claim_corrupt());
+    }
+    require_later_claim_at(tr, intent, path_key(intent)).await?;
+    require_later_claim_at(tr, intent, file_key(intent)).await?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharedBodyPhase {
+    Reserved,
+    IssuedUnconfirmed,
+    Registered,
+    Published,
+}
+
+impl SharedBodyPhase {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Reserved => "已预约",
+            Self::IssuedUnconfirmed => "已发令，结果未确认",
+            Self::Registered => "正文已登记",
+            Self::Published => "已发布",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingSharedRecovery {
+    pub(crate) namespace: Uuid,
+    pub(crate) group: Uuid,
+    pub(crate) mixed: bool,
+    pub(crate) phase: SharedBodyPhase,
+}
+
+/// Classify the exact deferred reservation read from the original volume
+/// range. This is recovery discovery only, and carries no command authority.
+/// A legacy SRR1 row, mixed envelope or incomplete phase cannot be mistaken
+/// for the ordinary body append protocol.
+pub(super) async fn classify_pending_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    namespace: Uuid,
+    volume: Uuid,
+    writer_epoch: u64,
+    rows: &Page<(Vec<u8>, Vec<u8>)>,
+) -> Result<PendingSharedRecovery> {
+    let corrupt = || CatalogError::Corrupt("延迟共享原预约与阶段不同");
+    let prefix = volume_prefix_for(namespace, volume);
+    let mut shared = rows
+        .items
+        .iter()
+        .filter(|(key, _)| key.len() == prefix.len() + 16);
+    let (key, raw) = shared.next().ok_or_else(corrupt)?;
+    if shared.next().is_some() || rows.next.is_some() {
+        return Err(corrupt());
+    }
+    let pending = DeferredSharedReservation::decode(raw)?;
+    let first = pending.plan().members()[0].intent();
+    if pending.0.key() != *key
+        || first.namespace != namespace
+        || first.volume_id != volume
+        || first.library_serial != serial
+        || pending.plan().route != route
+        || active_volume::request_current_index(tr, &receipt_stub(first)).await?
+            != Some(pending.plan().index())
+    {
+        return Err(corrupt());
+    }
+    volume_write_binding::require_execution_at(tr, namespace, volume, writer_epoch).await?;
+    let mixed = rows.items.len() > 1;
+    let issue = tr.get(&pending.phase_key(b"issued/"), false).await?;
+    if mixed {
+        mixed::require_pending_at(tr, &pending, issue.as_deref()).await?;
+    } else {
+        require_no_live_frontier_at(tr, namespace, volume).await?;
+        pending.0.require_original_claims(tr).await?;
+        standalone::require_no_suffix_at(tr, &pending).await?;
+        SharedMetadata::load_at(tr, &pending).await?;
+        if issue
+            .as_deref()
+            .is_some_and(|raw| standalone::issue_time(&pending, raw).is_err())
+            || tr.get(&pending.0.execution_key(), false).await?.is_some()
+        {
+            return Err(corrupt());
+        }
+    }
+    for phase in [
+        b"cancelled/".as_slice(),
+        b"settled-original/",
+        b"settled/",
+        b"mixed-original/",
+        b"mixed-settled/",
+    ] {
+        if tr.get(&pending.phase_key(phase), false).await?.is_some() {
+            return Err(corrupt());
+        }
+    }
+    let body = tr.get(&pending.phase_key(b"body/"), false).await?;
+    let publication = tr.get(&pending.phase_key(b"published/"), false).await?;
+    if publication.is_none() {
+        for member in pending.plan().members() {
+            let intent = member.intent();
+            if tr
+                .get(
+                    &op_key(namespace, intent.request_epoch, intent.operation_id),
+                    false,
+                )
+                .await?
+                .is_some()
+                || tr
+                    .get(
+                        &deferred_publish::source_key(
+                            namespace,
+                            volume,
+                            intent.request_epoch,
+                            intent.operation_id,
+                        ),
+                        false,
+                    )
+                    .await?
+                    .is_some()
+            {
+                return Err(corrupt());
+            }
+        }
+    }
+    let was_issued = issue.is_some();
+    let phase = match (issue, body, publication) {
+        (None, None, None) | (Some(_), None, None) => {
+            deferred_debt::Debt::require_absent_at(tr, &pending).await?;
+            if was_issued {
+                SharedBodyPhase::IssuedUnconfirmed
+            } else {
+                SharedBodyPhase::Reserved
+            }
+        }
+        (Some(_), Some(_), publication) => {
+            let group = if mixed {
+                mixed::load_group_at(tr, namespace, volume, pending.plan().group())
+                    .await?
+                    .ok_or_else(corrupt)?
+            } else {
+                deferred_publish::Group::load_at(tr, namespace, volume, pending.plan().group())
+                    .await?
+            };
+            if group.settled || group.pending.fingerprint() != pending.fingerprint() {
+                return Err(corrupt());
+            }
+            if publication.is_some() {
+                group.require_published(tr).await?;
+                SharedBodyPhase::Published
+            } else {
+                SharedBodyPhase::Registered
+            }
+        }
+        _ => return Err(corrupt()),
+    };
+    Ok(PendingSharedRecovery {
+        namespace,
+        group: pending.plan().group(),
+        mixed,
+        phase,
+    })
+}
+
+/// Immutable completed body-only proof. Its original hash binds every member,
+/// record digest, physical range and reservation. No index authority follows.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeferredSharedBodyProof {
+    original: [u8; 32],
+    issued: [u8; 32],
+    device: [u8; 32],
+    debt: [u8; 32],
+}
+
+impl DeferredSharedBodyProof {
+    fn binding(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"tape-rs/deferred-shared-body-binding/1")
+            .chain_update(self.original)
+            .chain_update(self.issued)
+            .chain_update(self.device)
+            .finalize()
+            .into()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut raw = [
+            b"SRB2".as_slice(),
+            &self.original,
+            &self.issued,
+            &self.device,
+            &self.debt,
+        ]
+        .concat();
+        let hash = Sha256::new()
+            .chain_update(b"tape-rs/deferred-shared-body-proof/1")
+            .chain_update(&raw)
+            .finalize();
+        raw.extend_from_slice(&hash);
+        raw
+    }
+
+    fn decode(pending: &DeferredSharedReservation, issue: &[u8], raw: &[u8]) -> Result<Self> {
+        if raw.len() != 164
+            || !raw.starts_with(b"SRB2")
+            || raw[4..36] != pending.fingerprint()
+            || &raw[36..68] != Sha256::digest(issue).as_slice()
+            || Sha256::new()
+                .chain_update(b"tape-rs/deferred-shared-body-proof/1")
+                .chain_update(&raw[..132])
+                .finalize()
+                .as_slice()
+                != &raw[132..]
+        {
+            return Err(CatalogError::Corrupt("延迟共享正文原持久证明不同"));
+        }
+        Ok(Self {
+            original: pending.fingerprint(),
+            issued: Sha256::digest(issue).into(),
+            device: raw[68..100].try_into().expect("checked proof"),
+            debt: raw[100..132].try_into().expect("checked debt"),
+        })
     }
 }
 
@@ -708,6 +1139,461 @@ impl ManagedCatalog {
             plan: packed.plan.clone(),
             proof: packed.record_proof(),
         };
+        let value = pending.encode();
+        self.reserve_shared_records_inner(&pending, &value, &[], None)
+            .await
+    }
+
+    /// Retain the qualified original clean lane through reservation and issue.
+    pub(crate) async fn reserve_deferred_shared_records_on_lane<'device>(
+        &self,
+        volume: &mut LtfsVolume<'device>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<crate::ltfs::volume::DeferredSharedIssueGuard<'device>> {
+        let guard = volume.deferred_shared_issue_guard()?;
+        self.reserve_deferred_shared_records_with_guard(volume, packed, &guard)
+            .await?;
+        Ok(guard)
+    }
+
+    /// The actor captures this exact guard before packing or other work that
+    /// can span asynchronous preparation. Never rebase the clean channel.
+    pub(crate) async fn reserve_deferred_shared_records_with_guard(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+    ) -> TapeResult<()> {
+        volume.require_shared_clean_baseline(guard)?;
+        self.reserve_deferred_shared_records(volume, packed).await?;
+        guard.check()
+    }
+
+    pub(crate) async fn reserve_deferred_shared_records(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<()> {
+        volume.require_deferred_shared_execution_capability()?;
+        let pending = DeferredSharedReservation::new(packed)
+            .map_err(|error| TapeError::Catalog(error.to_string()))?;
+        let start = volume.body_append_start()?;
+        let plan = pending.plan();
+        if start.block_size as usize != BATCH_RECORD_BYTES
+            || ActiveIndexIdentity::from(start.index) != plan.index
+            || start.partition != plan.partition
+            || start.block != plan.start_block
+            || start.reservation != plan.reservation
+        {
+            return Err(TapeError::ReadIntegrity("延迟共享记录原卷、预约或位置不同"));
+        }
+        for member in plan.members() {
+            let path = member
+                .intent()
+                .ltfs_path()
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+            let (parent, _) = path
+                .rsplit_once('/')
+                .ok_or(TapeError::ReadIntegrity("延迟共享原父目录缺失"))?;
+            if volume.index().find_directory(parent).is_none()
+                || volume.index().find_file(&path).is_some()
+            {
+                return Err(TapeError::ReadIntegrity("延迟共享仅允许现有父目录新文件"));
+            }
+        }
+        self.reserve_shared_records_inner(
+            &pending.0,
+            &pending.encode(),
+            &[
+                pending.phase_key(b"cancelled/"),
+                pending.phase_key(b"issued/"),
+                pending.phase_key(b"body/"),
+            ],
+            Some(&packed.metadata),
+        )
+        .await
+        .map_err(|error| TapeError::Catalog(error.to_string()))
+    }
+
+    pub(crate) async fn pending_deferred_shared_records(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        volume: Uuid,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<Option<DeferredSharedReservation>> {
+        let tr = self.db.create_trx()?;
+        let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
+            &tr,
+            serial,
+            route,
+            writer_epoch,
+            volume,
+            reservation,
+        )
+        .await?;
+        let rows = read_page(&tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
+        if rows.items.is_empty() {
+            return Ok(None);
+        }
+        let [(key, bytes)] = rows.items.as_slice() else {
+            return Err(CatalogError::PoolBusy);
+        };
+        let pending = DeferredSharedReservation::decode(bytes)?;
+        let first = pending.plan().members[0].intent();
+        if rows.next.is_some()
+            || pending.0.key() != *key
+            || first.namespace != namespace
+            || first.volume_id != volume
+            || first.library_serial != serial
+            || pending.plan().route != route
+        {
+            return Err(CatalogError::Corrupt("延迟共享原预约卷身份不同"));
+        }
+        pending.0.require_original_claims(&tr).await?;
+        Ok(Some(pending))
+    }
+
+    async fn require_deferred_shared_attempt_at(
+        tr: &Transaction,
+        pending: &DeferredSharedReservation,
+    ) -> Result<()> {
+        let plan = pending.plan();
+        let first = plan.members[0].intent();
+        volume_write_binding::require_for_route(
+            tr,
+            &first.library_serial,
+            plan.route,
+            first.owner_epoch,
+            first.volume_id,
+        )
+        .await?;
+        volume_write_binding::require_execution_at(
+            tr,
+            first.namespace,
+            first.volume_id,
+            first.owner_epoch,
+        )
+        .await?;
+        volume_write_binding::require_body_reservation_at(tr, first, plan.reservation).await?;
+        require_no_live_frontier_at(tr, first.namespace, first.volume_id).await?;
+        Self::verify_reserved_append_tail_at(
+            tr,
+            &first.library_serial,
+            plan.route,
+            first.owner_epoch,
+            plan.index,
+            plan.start_block,
+        )
+        .await?;
+        if active_volume::request_current_index(tr, &receipt_stub(first)).await? != Some(plan.index)
+            || active_volume::recovery_active(tr, first.volume_id).await?
+            || tr.get(&pending.0.key(), false).await?.as_deref()
+                != Some(pending.encode().as_slice())
+            || tr.get(&pending.0.execution_key(), false).await?.is_some()
+            || tr
+                .get(&pending.phase_key(b"cancelled/"), false)
+                .await?
+                .is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        pending.0.require_original_claims(tr).await
+    }
+
+    /// Cancel only the exact still-unissued original group. The issue and
+    /// cancellation transactions conflict on the same pending and phase keys.
+    pub(crate) async fn cancel_deferred_shared_records(
+        &self,
+        packed: &PackedSharedRecords,
+    ) -> Result<()> {
+        let pending = DeferredSharedReservation::new(packed)?;
+        let tr = self.db.create_trx()?;
+        let cancelled = pending.phase_key(b"cancelled/");
+        let value = pending.encode();
+        if tr.get(&cancelled, false).await?.as_deref() == Some(value.as_slice())
+            && tr.get(&pending.0.key(), false).await?.is_none()
+            && tr
+                .get(&pending.phase_key(b"issued/"), false)
+                .await?
+                .is_none()
+            && tr.get(&pending.phase_key(b"body/"), false).await?.is_none()
+        {
+            SharedMetadata::require_absent_at(&tr, &pending).await?;
+            return Ok(());
+        }
+        Self::require_deferred_shared_attempt_at(&tr, &pending).await?;
+        standalone::require_body_only_at(&tr, &pending).await?;
+        let metadata = standalone::require_original_metadata_at(&tr, &pending).await?;
+        deferred_debt::Debt::require_absent_at(&tr, &pending).await?;
+        if tr
+            .get(&pending.phase_key(b"issued/"), false)
+            .await?
+            .is_some()
+            || tr.get(&pending.phase_key(b"body/"), false).await?.is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        for member in pending.plan().members() {
+            let intent = member.intent();
+            let stub = receipt_stub(intent);
+            let (_, permit) = matching_at(&tr, &stub)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            let terminal = op_key(intent.namespace, intent.request_epoch, intent.operation_id);
+            if tr.get(&terminal, false).await?.is_some()
+                || tr.get(&requests::intent_key(&stub), false).await?.is_some()
+                || tr
+                    .get(&active_batch::claim_key(&stub), false)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            maintenance::release(&tr, intent.namespace, permit)
+                .await?
+                .apply(&tr);
+            tr.set(
+                &terminal,
+                &requests::terminal_value(&cancellation_fingerprint(intent), None),
+            );
+            super::super::clear(&tr, intent);
+        }
+        volume_write_binding::refund_unissued_shared_space_at(
+            &tr,
+            pending.plan().members[0].intent(),
+            pending.plan().physical_bytes as u64,
+        )
+        .await?;
+        metadata.clear_at(&tr, &pending);
+        tr.set(&cancelled, &value);
+        tr.clear(&pending.0.key());
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(())
+    }
+
+    async fn issue_deferred_shared_record(
+        &self,
+        pending: &DeferredSharedReservation,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+    ) -> Result<Vec<u8>> {
+        let tr = self.db.create_trx()?;
+        Self::require_deferred_shared_attempt_at(&tr, pending).await?;
+        standalone::require_body_only_at(&tr, pending).await?;
+        standalone::require_original_metadata_at(&tr, pending).await?;
+        deferred_debt::Debt::require_absent_at(&tr, pending).await?;
+        let issued = pending.phase_key(b"issued/");
+        if tr.get(&issued, false).await?.is_some()
+            || tr.get(&pending.phase_key(b"body/"), false).await?.is_some()
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let value = standalone::issue_value(
+            pending,
+            guard.fingerprint(),
+            &crate::ltfs::label::ltfs_time_now(),
+        );
+        guard.check().map_err(|_| CatalogError::OwnerFenced)?;
+        tr.set(&issued, &value);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(value)
+    }
+
+    /// Simulate losing the original issue transaction reply before execution.
+    #[cfg(test)]
+    pub(crate) async fn fixture_deferred_shared_lose_issue_reply(
+        &self,
+        volume: &LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<()> {
+        let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
+        let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
+        let guard = volume.deferred_shared_issue_guard()?;
+        self.issue_deferred_shared_record(&pending, &guard)
+            .await
+            .map_err(catalog)?;
+        Ok(())
+    }
+
+    /// Consume the separate one-shot SRD1 issue authority and persist only a
+    /// body proof. The local volume is frozen for the future checkpoint protocol.
+    #[cfg(test)]
+    pub(crate) async fn append_deferred_shared_group(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+    ) -> TapeResult<DeferredSharedBodyProof> {
+        self.append_standalone_body(volume, packed, None, || {})
+            .await
+            .map(|(proof, _)| proof)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_append_deferred_shared_after_issue(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        after_issue: impl FnOnce(),
+    ) -> TapeResult<DeferredSharedBodyProof> {
+        self.append_standalone_body(volume, packed, None, after_issue)
+            .await
+            .map(|(proof, _)| proof)
+    }
+
+    async fn append_standalone_body(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        verified_lane: Option<&crate::ltfs::volume::DeferredSharedIssueGuard<'_>>,
+        after_issue: impl FnOnce(),
+    ) -> TapeResult<(DeferredSharedBodyProof, crate::ltfs::volume::SharedBodyEnd)> {
+        let catalog = |error: CatalogError| TapeError::Catalog(error.to_string());
+        volume.require_deferred_shared_execution_capability()?;
+        let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
+        let result = async {
+            let fallback;
+            let guard = match verified_lane {
+                Some(guard) => {
+                    volume.require_shared_clean_baseline(guard)?;
+                    guard
+                }
+                None => {
+                    fallback = volume.deferred_shared_issue_guard()?;
+                    &fallback
+                }
+            };
+            let value = self
+                .issue_deferred_shared_record(&pending, guard)
+                .await
+                .map_err(catalog)?;
+            after_issue();
+            let issued = pending.phase_key(b"issued/");
+            let body = pending.phase_key(b"body/");
+            let mut end = volume.append_deferred_shared_records(
+                IssuedSharedRecords(packed),
+                guard,
+                standalone::issue_time(&pending, &value).map_err(catalog)?,
+                &packed.metadata.attributes(packed.plan()).map_err(catalog)?,
+                verified_lane.is_some(),
+            )?;
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            Self::require_deferred_shared_attempt_at(&tr, &pending)
+                .await
+                .map_err(catalog)?;
+            standalone::require_body_only_at(&tr, &pending)
+                .await
+                .map_err(catalog)?;
+            let metadata = standalone::require_original_metadata_at(&tr, &pending)
+                .await
+                .map_err(catalog)?;
+            if tr
+                .get(&issued, false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
+                .as_deref()
+                != Some(value.as_slice())
+                || tr
+                    .get(&body, false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+                    .is_some()
+            {
+                return Err(catalog(CatalogError::PoolBusy));
+            }
+            let mut proof = DeferredSharedBodyProof {
+                original: pending.fingerprint(),
+                issued: Sha256::digest(&value).into(),
+                device: volume.verify_deferred_shared_body_end(&mut end)?,
+                debt: [0; 32],
+            };
+            let debt = deferred_debt::Debt::capture(
+                &pending,
+                &proof,
+                volume.index(),
+                volume.staged_index(),
+            )
+            .map_err(catalog)?;
+            debt.require_metadata(
+                standalone::issue_time(&pending, &value).map_err(catalog)?,
+                &metadata.attributes(pending.plan()).map_err(catalog)?,
+            )
+            .map_err(catalog)?;
+            proof.debt = debt.fingerprint();
+            debt.store_at(&tr, &pending).await.map_err(catalog)?;
+            tr.set(&body, &proof.encode());
+            volume.require_mixed_shared_body_witness(&end)?;
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            volume.require_mixed_shared_body_witness(&end)?;
+            Ok((proof, end))
+        }
+        .await;
+        volume.retain_deferred_body_attempt(pending.plan().reservation());
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn deferred_shared_body_proof(
+        &self,
+        packed: &PackedSharedRecords,
+    ) -> Result<Option<DeferredSharedBodyProof>> {
+        let pending = DeferredSharedReservation::new(packed)?;
+        let tr = self.db.create_trx()?;
+        Self::require_deferred_shared_attempt_at(&tr, &pending).await?;
+        let Some(raw) = tr.get(&pending.phase_key(b"body/"), false).await? else {
+            deferred_debt::Debt::require_absent_at(&tr, &pending).await?;
+            return Ok(None);
+        };
+        let issued = tr
+            .get(&pending.phase_key(b"issued/"), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        standalone::issue_time(&pending, &issued)?;
+        let proof = DeferredSharedBodyProof::decode(&pending, &issued, &raw)?;
+        deferred_debt::Debt::load_at(&tr, &pending, &proof).await?;
+        Ok(Some(proof))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_replay_deferred_shared_debt(
+        &self,
+        packed: &PackedSharedRecords,
+        base: &crate::ltfs::index::LtfsIndex,
+    ) -> Result<crate::ltfs::index::LtfsIndex> {
+        let pending = DeferredSharedReservation::new(packed)?;
+        let tr = self.db.create_trx()?;
+        Self::require_deferred_shared_attempt_at(&tr, &pending).await?;
+        let body = tr
+            .get(&pending.phase_key(b"body/"), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let issue = tr
+            .get(&pending.phase_key(b"issued/"), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let proof = DeferredSharedBodyProof::decode(&pending, &issue, &body)?;
+        deferred_debt::Debt::load_at(&tr, &pending, &proof)
+            .await?
+            .replay(&pending, base)
+    }
+
+    async fn reserve_shared_records_inner(
+        &self,
+        pending: &PendingSharedRecords,
+        value: &[u8],
+        blocked_keys: &[Vec<u8>],
+        metadata: Option<&SharedMetadata>,
+    ) -> Result<()> {
         let plan = pending.plan();
         let first = plan.members[0].intent();
         let tr = self.db.create_trx()?;
@@ -734,15 +1620,38 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::PoolBusy);
         }
+        for key in blocked_keys {
+            if tr.get(key, false).await?.is_some() {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        let deferred = if value.starts_with(b"SRD1") {
+            let deferred = DeferredSharedReservation::decode(value)?;
+            standalone::require_body_only_at(&tr, &deferred).await?;
+            let prepared = metadata.ok_or(CatalogError::Incomplete)?;
+            if prepared.fingerprint() != deferred.1 {
+                return Err(CatalogError::Corrupt("共享原预约属性根不同"));
+            }
+            prepared.require_source_at(&tr, deferred.plan()).await?;
+            deferred_debt::Debt::require_absent_at(&tr, &deferred).await?;
+            Some(deferred)
+        } else {
+            None
+        };
         let key = pending.key();
-        let value = pending.encode();
         let rows = read_page(&tr, &volume_prefix(first), None, 2, false).await?;
         match rows.items.as_slice() {
-            [(saved_key, saved_value)] if *saved_key == key && *saved_value == value => {
+            [(saved_key, saved_value)] if *saved_key == key && saved_value.as_slice() == value => {
+                if let Some(deferred) = &deferred {
+                    SharedMetadata::load_at(&tr, deferred).await?;
+                }
                 return pending.require_original_claims(&tr).await;
             }
             [] => {}
             _ => return Err(CatalogError::PoolBusy),
+        }
+        if let Some(deferred) = &deferred {
+            SharedMetadata::require_absent_at(&tr, deferred).await?;
         }
         Self::verify_append_tail_at(
             &tr,
@@ -818,7 +1727,12 @@ impl ManagedCatalog {
                 .ok_or(CatalogError::OwnerFenced)?
                 .apply(&tr);
         }
-        tr.set(&key, &value);
+        if let Some(deferred) = &deferred {
+            metadata
+                .expect("validated shared metadata")
+                .store_at(&tr, deferred);
+        }
+        tr.set(&key, value);
         pending.require_original_claims(&tr).await?;
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())

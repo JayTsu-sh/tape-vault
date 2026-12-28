@@ -287,6 +287,28 @@ impl<'layout> BodyLayout<'layout> {
     }
 }
 
+pub(in crate::managed_catalog) fn shared_deferred_layout_digest(
+    volume: Uuid,
+    node: &crate::ltfs::index::FileNode,
+    partition: char,
+) -> Result<[u8; 32]> {
+    let index = match partition {
+        'a' => 'b',
+        'b' => 'a',
+        _ => return Err(CatalogError::Invalid("共享布局分区不符")),
+    };
+    Ok(BodyLayout::borrowed(
+        volume,
+        node.meta.file_uid,
+        node.length,
+        crate::tape::commands::BATCH_RECORD_BYTES as u32,
+        [index, partition],
+        &node.extents,
+    )?
+    .manifest()?
+    .digest)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayoutManifest {
     digest: [u8; 32],
@@ -460,6 +482,7 @@ enum LayoutProvenance {
 /// A staged binding is private until the original catalog copy becomes visible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopyLayoutBinding {
+    shared_deferred: bool,
     namespace: Uuid,
     file: Uuid,
     copy: Uuid,
@@ -505,8 +528,7 @@ impl CopyLayoutBinding {
         ]
     }
 
-    #[cfg(test)]
-    pub(super) fn fixture_chunk_key(&self, chunk: u32) -> Vec<u8> {
+    pub(super) fn layout_chunk_key(&self, chunk: u32) -> Vec<u8> {
         chunk_key(self.storage(), self.manifest, chunk)
     }
 
@@ -517,6 +539,7 @@ impl CopyLayoutBinding {
     fn from_verified(batch: Uuid, verified: &VerifiedCommittedBodyLayout<'_>) -> Result<Self> {
         let receipt = &verified.receipt;
         let binding = Self {
+            shared_deferred: false,
             namespace: receipt.namespace,
             file: receipt.file_id,
             copy: receipt.copy_id,
@@ -565,6 +588,7 @@ impl CopyLayoutBinding {
             .inherited_copy
             .unwrap_or((receipt.copy_id, source.copy()?.version));
         let binding = Self {
+            shared_deferred: source.shared_deferred,
             namespace: receipt.namespace,
             file: receipt.file_id,
             copy,
@@ -620,6 +644,17 @@ impl CopyLayoutBinding {
                 operation,
                 digest_pages,
             } => {
+                let extent_count_valid = self.manifest.extents == u32::from(self.length != 0);
+                let extent_count_valid = if self.shared_deferred {
+                    self.length <= 1 << 20
+                        && if self.length == 0 {
+                            self.manifest.extents == 0
+                        } else {
+                            (1..=3).contains(&self.manifest.extents)
+                        }
+                } else {
+                    extent_count_valid
+                };
                 if *proof == [0; 32]
                     || *request_epoch == 0
                     || operation.is_nil()
@@ -629,7 +664,7 @@ impl CopyLayoutBinding {
                     || Some(digest_pages.len())
                         != range_checksums::deferred_digest_page_count(self.length)
                     || digest_pages.iter().any(|hash| *hash == [0; 32])
-                    || self.manifest.extents != u32::from(self.length != 0)
+                    || !extent_count_valid
                     || self.path == "/"
                     || self.path.starts_with("//")
                 {
@@ -684,11 +719,13 @@ impl CopyLayoutBinding {
         let mut out = match &self.provenance {
             LayoutProvenance::CommittedReceipt { .. } => b"LB1".to_vec(),
             LayoutProvenance::DeferredBody { .. } => {
-                if self.length > MAX_UPLOAD_DIGEST_BYTES {
-                    b"LB4".to_vec()
+                let format = if self.length > MAX_UPLOAD_DIGEST_BYTES {
+                    b"LB4"
                 } else {
-                    b"LB3".to_vec()
-                }
+                    b"LB3"
+                };
+                let format = if self.shared_deferred { b"LB5" } else { format };
+                format.to_vec()
             }
             LayoutProvenance::VerifiedCopySource {
                 source_identity, ..
@@ -760,6 +797,7 @@ impl CopyLayoutBinding {
         let format = reader.take(3)?;
         let lb2 = match format {
             b"LB1" | b"LB3" | b"LB4" => false,
+            b"LB5" => false,
             b"LB2" => true,
             _ => return Err(CatalogError::Corrupt("正文布局绑定版本")),
         };
@@ -801,7 +839,7 @@ impl CopyLayoutBinding {
                 source_identity_sha,
                 source_identity,
             }
-        } else if format == b"LB3" || format == b"LB4" {
+        } else if format == b"LB3" || format == b"LB4" || format == b"LB5" {
             if (format == b"LB4") != (length > MAX_UPLOAD_DIGEST_BYTES) {
                 return Err(CatalogError::Corrupt("延迟正文布局摘要版本"));
             }
@@ -838,6 +876,7 @@ impl CopyLayoutBinding {
             return Err(CatalogError::Corrupt("正文布局绑定含多余尾部"));
         }
         let binding = Self {
+            shared_deferred: format == b"LB5",
             namespace,
             file,
             copy,
@@ -1213,6 +1252,28 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let location = source.binding_location();
+                        if let Some(member) = location.paged_member_at(&tr, binding).await? {
+                            let ResolvedPath::File {
+                                id,
+                                head,
+                                copy,
+                                placement,
+                                ..
+                            } = member.metadata
+                            else {
+                                return Err(CatalogError::OwnerFenced);
+                            };
+                            let selected = source.metadata();
+                            if id != selected.id
+                                || head != selected.head
+                                || *copy != selected.copy
+                                || placement != selected.placement
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            tr.set(&read_quarantine_key(binding), b"body_integrity");
+                            return Ok(());
+                        }
                         location.require_at(&tr).await?;
                         if location.selected_binding_at(&tr, binding).await?.as_ref()
                             != Some(binding)
@@ -1351,6 +1412,7 @@ async fn install_global_binding_at(
 pub(in crate::managed_catalog) enum DeferredLayoutAction {
     Stage,
     Require,
+    CheckStage,
 }
 
 /// Publication and replay share the exact single-extent encoding. Only a
@@ -1391,6 +1453,11 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
     match (saved_binding?.as_deref(), saved_required?.as_deref()) {
         (Some(raw), Some(mark))
             if !object.items.is_empty() && raw == binding_bytes && mark == required_bytes => {}
+        (None, None) if matches!(action, DeferredLayoutAction::CheckStage) => {
+            if !object.items.is_empty() {
+                return Err(CatalogError::Corrupt("实验分页目录要求原布局尚未物化"));
+            }
+        }
         (None, None) if matches!(action, DeferredLayoutAction::Stage) => {
             if object.items.is_empty() {
                 for (key, value) in expected {
@@ -1403,6 +1470,31 @@ pub(in crate::managed_catalog) async fn deferred_layout_at(
         _ => return Err(CatalogError::Corrupt("延迟正文布局或必需绑定缺失或不同")),
     }
     Ok(binding)
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) fn deferred_layout_rows(
+    source: &reservation::DeferredBodySource,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let (binding, layout) = CopyLayoutBinding::from_deferred(source)?;
+    let namespace = binding.namespace;
+    let manifest = binding.manifest;
+    let binding_bytes = binding.encode()?;
+    Ok(vec![
+        (progress_key(namespace, manifest), progress(manifest, 1)),
+        (
+            chunk_key(namespace, manifest, 0),
+            layout.chunk(manifest, 0)?,
+        ),
+        (
+            binding_key(namespace, binding.file, binding.copy),
+            binding_bytes.clone(),
+        ),
+        (
+            required_copy_key(namespace, binding.file, binding.copy),
+            required_copy_value(&binding_bytes).to_vec(),
+        ),
+    ])
 }
 
 /// A separate immutable publication marker binds each inherited copy to the

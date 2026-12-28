@@ -139,11 +139,19 @@ impl MaintenancePlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrictOrigin {
+    Shared,
+    Mixed,
+    PagedShared,
+}
+
 struct MaintenanceOrigin {
     namespace: Uuid,
     scan: Uuid,
     file_count: u64,
     plan_sha: [u8; 32],
+    origin: Option<StrictOrigin>,
 }
 
 async fn original_body_at(
@@ -153,8 +161,53 @@ async fn original_body_at(
     let history = active_volume::deferred_checkpoint_history_at(tr, base)
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let raw = read_history_plan_at(tr, &history).await?;
-    if !matches!(raw[32], 3 | 4 | 6 | 7) || history.ip_sha != [0; 32] {
+    let raw = read_optional_history_plan_at(tr, &history).await?;
+    let Some(raw) = raw else {
+        let (plan, origin) = match Box::pin(
+            super::super::super::shared_records::mixed_history_description_at(tr, &history),
+        )
+        .await?
+        {
+            Some(plan) => Some((plan, StrictOrigin::Mixed)),
+            None => Box::pin(
+                super::super::super::shared_records::shared_history_description_at(tr, &history),
+            )
+            .await?
+            .map(|plan| (plan, StrictOrigin::Shared)),
+        }
+        .ok_or(CatalogError::Incomplete)?;
+        let proof = plan.incremental_proof.ok_or(CatalogError::Incomplete)?;
+        if history.ip_sha != [0; 32] || plan.dp.incremental {
+            return Err(CatalogError::Corrupt("共享 DP Full 原 IP 欠账不同"));
+        }
+        return Ok((
+            MaintenanceOrigin {
+                namespace: history.namespace,
+                scan: history.scan,
+                file_count: history.file_count,
+                plan_sha: history.plan_sha,
+                origin: Some(origin),
+            },
+            proof,
+        ));
+    };
+    let paged_shared = if typed_checkpoint::is_typed_plan(&raw) {
+        Box::pin(typed_checkpoint::require_optional_history_at(
+            tr, &raw, &history,
+        ))
+        .await?
+    } else {
+        false
+    };
+    if !matches!(
+        raw[32],
+        3 | 4
+            | 6
+            | 7
+            | typed_checkpoint::DP_ONLY_VERSION
+            | typed_checkpoint::COMMON_DP_ONLY_VERSION
+    ) || history.ip_sha != [0; 32]
+    {
         return Err(CatalogError::Corrupt("周期 IP 欠账缺少原增量检查点证明"));
     }
     let proof = DeferredIncrementalProof {
@@ -173,6 +226,7 @@ async fn original_body_at(
             scan: history.scan,
             file_count: history.file_count,
             plan_sha: history.plan_sha,
+            origin: paged_shared.then_some(StrictOrigin::PagedShared),
         },
         proof,
     ))
@@ -280,10 +334,10 @@ pub(in crate::managed_catalog) async fn deferred_maintenance_retains_ip_at(
     Ok(!plan.description.updates_ip())
 }
 
-pub(in crate::managed_catalog) async fn require_deferred_ip_catchup_at(
+async fn verified_ip_catchup_at(
     tr: &Transaction,
     index: ActiveIndexIdentity,
-) -> Result<()> {
+) -> Result<MaintenancePlan> {
     let raw = match tr
         .get(
             &active_volume::deferred_ip_catchup_history_key(index),
@@ -313,7 +367,26 @@ pub(in crate::managed_catalog) async fn require_deferred_ip_catchup_at(
     {
         return Err(CatalogError::Corrupt("IP 追平历史未绑定原 DP Full"));
     }
-    Ok(())
+    Ok(plan)
+}
+
+pub(in crate::managed_catalog) async fn require_deferred_ip_catchup_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+) -> Result<()> {
+    verified_ip_catchup_at(tr, index).await.map(|_| ())
+}
+
+pub(in crate::managed_catalog) async fn shared_ip_catchup_description_at(
+    tr: &Transaction,
+    index: ActiveIndexIdentity,
+) -> Result<DeferredCheckpointDescription> {
+    let plan = verified_ip_catchup_at(tr, index).await?;
+    let (origin, _) = original_at(tr, index).await?;
+    if origin.origin != Some(StrictOrigin::Shared) {
+        return Err(CatalogError::Corrupt("共享 IP 追平缺少原共享计划"));
+    }
+    Ok(plan.description)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +398,7 @@ struct Context {
     source_proof: [u8; 32],
     original: DeferredIncrementalProof,
     stored: Option<MaintenancePlan>,
+    origin: Option<StrictOrigin>,
 }
 
 async fn context_at(
@@ -363,6 +437,20 @@ async fn context_at(
     }
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
+    if history.origin == Some(StrictOrigin::Mixed) {
+        for key in [
+            active_volume::deferred_maintenance_history_key(base),
+            active_volume::deferred_ip_catchup_history_key(base),
+        ] {
+            if tr.get(&key, false).await?.is_some() {
+                return Err(CatalogError::Corrupt("混合 IP 原欠账与已结清历史冲突"));
+            }
+        }
+    }
+    if history.origin.is_some() {
+        volume_write_binding::require_execution_at(tr, namespace, volume, epoch).await?;
+    }
+
     let stored = pending
         .as_ref()
         .map(|raw| MaintenancePlan::decode(volume, raw))
@@ -400,6 +488,7 @@ async fn context_at(
         source_proof: history.plan_sha,
         original,
         stored,
+        origin: history.origin,
     }))
 }
 
@@ -449,7 +538,29 @@ async fn last_full_time_at(
 ) -> Result<Option<String>> {
     for _ in 0..=5 {
         if let Some(history) = active_volume::deferred_checkpoint_history_at(tr, index).await? {
-            let raw = read_history_plan_at(tr, &history).await?;
+            let Some(raw) = read_optional_history_plan_at(tr, &history).await? else {
+                let plan = match Box::pin(
+                    super::super::super::shared_records::mixed_history_description_at(tr, &history),
+                )
+                .await?
+                {
+                    Some(plan) => Some(plan),
+                    None => {
+                        Box::pin(
+                            super::super::super::shared_records::shared_history_description_at(
+                                tr, &history,
+                            ),
+                        )
+                        .await?
+                    }
+                }
+                .ok_or(CatalogError::Incomplete)?;
+                if !index.incremental {
+                    return Ok(Some(plan.update_time));
+                }
+                index = plan.base.into();
+                continue;
+            };
             if !index.incremental {
                 return Ok(Some(
                     std::str::from_utf8(&raw[205..235])
@@ -478,6 +589,15 @@ async fn last_full_time_at(
         }
     }
     Err(CatalogError::Corrupt("DP 增量链超出边界"))
+}
+
+#[derive(Clone, Copy)]
+struct SharedIpCatchupScope<'a, 'device> {
+    origin: StrictOrigin,
+    transport: &'a super::super::super::shared_records::SharedCheckpointTransport<'device>,
+    base: ActiveIndexIdentity,
+    plan_sha: [u8; 32],
+    dp_eod: u64,
 }
 
 impl ManagedCatalog {
@@ -511,6 +631,9 @@ impl ManagedCatalog {
             else {
                 return Ok(None);
             };
+            if context.origin.is_some() {
+                return Ok(None);
+            }
             if context.stored.is_some() || context.base.incremental {
                 return Ok(None);
             }
@@ -720,6 +843,130 @@ impl ManagedCatalog {
         mut admit: impl FnMut() -> bool,
         now: chrono::DateTime<chrono::Utc>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_deferred_maintenance_inner(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            device,
+            force_ip,
+            &mut admit,
+            now,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog) async fn checkpoint_proven_standalone_shared_ip_maintenance(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        transport: &super::super::super::shared_records::SharedCheckpointTransport<'_>,
+        base: ActiveIndexIdentity,
+        plan_sha: [u8; 32],
+        dp_eod: u64,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_deferred_maintenance_inner(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            transport,
+            true,
+            admit,
+            chrono::Utc::now(),
+            Some(SharedIpCatchupScope {
+                origin: StrictOrigin::Shared,
+                transport,
+                base,
+                plan_sha,
+                dp_eod,
+            }),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(in crate::managed_catalog) async fn fixture_checkpoint_shared_ip_maintenance(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        transport: &super::super::super::shared_records::SharedCheckpointTransport<'_>,
+        base: ActiveIndexIdentity,
+        plan_sha: [u8; 32],
+        dp_eod: u64,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_proven_standalone_shared_ip_maintenance(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            transport,
+            base,
+            plan_sha,
+            dp_eod,
+            &mut || true,
+        )
+        .await
+    }
+
+    pub(in crate::managed_catalog) async fn checkpoint_proven_mixed_ip_maintenance(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        transport: &super::super::super::shared_records::SharedCheckpointTransport<'_>,
+        base: ActiveIndexIdentity,
+        plan_sha: [u8; 32],
+        dp_eod: u64,
+        admit: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_deferred_maintenance_inner(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            transport,
+            true,
+            admit,
+            chrono::Utc::now(),
+            Some(SharedIpCatchupScope {
+                origin: StrictOrigin::Mixed,
+                transport,
+                base,
+                plan_sha,
+                dp_eod,
+            }),
+        )
+        .await
+    }
+
+    async fn checkpoint_deferred_maintenance_inner(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        force_ip: bool,
+        admit: &mut dyn FnMut() -> bool,
+        now: chrono::DateTime<chrono::Utc>,
+        strict_shared: Option<SharedIpCatchupScope<'_, '_>>,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -742,6 +989,97 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
+        if strict_shared.is_none() && context.origin == Some(StrictOrigin::Mixed) {
+            if !force_ip && context.stored.is_none() {
+                return Ok(None);
+            }
+            return Box::pin(self.checkpoint_original_mixed_shared_ip_debt(
+                context.namespace,
+                volume_id,
+                route,
+                epoch,
+                reservation,
+                device,
+                admit,
+            ))
+            .await;
+        }
+        if strict_shared.is_none() && context.origin == Some(StrictOrigin::Shared) {
+            // A sealed original IP operation can also resume during idle.
+            // No new periodic DP Full is due for a shared DP Full.
+            if !force_ip && context.stored.is_none() {
+                return Ok(None);
+            }
+            return Box::pin(self.checkpoint_original_standalone_shared_ip_debt(
+                context.namespace,
+                volume_id,
+                route,
+                epoch,
+                reservation,
+                device,
+                admit,
+            ))
+            .await;
+        }
+        if strict_shared.is_none() && context.origin == Some(StrictOrigin::PagedShared) {
+            if context.stored.is_none() && (!force_ip || !admit()) {
+                return Ok(None);
+            }
+            let transport =
+                super::super::super::shared_records::SharedCheckpointTransport::new(device)?;
+            let dp_eod = Box::pin(self.verify_paged_shared_prefix_for_ip(
+                serial,
+                route,
+                epoch,
+                reservation,
+                context.base,
+                context.source_proof,
+                &transport,
+            ))
+            .await?;
+            if !admit() {
+                return Ok(None);
+            }
+            transport.permit_mutations()?;
+            // Recursive maintenance call is bounded by Some(strict scope).
+            return Box::pin(self.checkpoint_deferred_maintenance_inner(
+                serial,
+                route,
+                epoch,
+                volume_id,
+                reservation,
+                &transport,
+                true,
+                admit,
+                now,
+                Some(SharedIpCatchupScope {
+                    origin: StrictOrigin::PagedShared,
+                    transport: &transport,
+                    base: context.base,
+                    plan_sha: context.source_proof,
+                    dp_eod,
+                }),
+            ))
+            .await;
+        }
+        match strict_shared {
+            Some(scope)
+                if context.origin == Some(scope.origin)
+                    && force_ip
+                    && !context.base.incremental
+                    && context.base == scope.base
+                    && context.source_proof == scope.plan_sha
+                    && context
+                        .stored
+                        .as_ref()
+                        .is_none_or(MaintenancePlan::ip_catchup) => {}
+            None if context.origin.is_none() => {}
+            _ => {
+                return Err(crate::error::TapeError::ReadIntegrity(
+                    "共享 IP 追平需要原同代计划及严格执行通道",
+                ));
+            }
+        }
         // FDB preparation may have taken long enough for foreground work to
         // arrive. Only an unsealed operation may yield before physical I/O.
         if context.stored.is_none() && !admit() {
@@ -749,6 +1087,15 @@ impl ManagedCatalog {
         }
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
+        if let Some(scope) = strict_shared {
+            scope.transport.check()?;
+            if current != committed(scope.base) || volume.recovery().dp.eod != scope.dp_eod {
+                return Err(crate::error::TapeError::ReadIntegrity(
+                    "共享 IP 追平原 DP 或卷尾改变",
+                ));
+            }
+        }
+
         if context.stored.is_none() && !force_ip {
             if current != committed(context.base) {
                 return Err(crate::error::TapeError::ReadIntegrity(
@@ -909,6 +1256,27 @@ impl ManagedCatalog {
         {
             return Err(catalog(CatalogError::Corrupt("周期 Full 实际检查点不同")));
         }
+        let shared_witness = if let Some(scope) = strict_shared {
+            scope.transport.check()?;
+            if !plan.ip_catchup()
+                || receipt.description().dp != committed(scope.base)
+                || receipt.description().source_proof != scope.plan_sha
+                || receipt.dp_eod() != scope.dp_eod
+            {
+                return Err(crate::error::TapeError::ReadIntegrity(
+                    "共享 IP 追平原 DP 卷尾不同",
+                ));
+            }
+            let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
+            volume.verify_shared_checkpoint_vci(
+                receipt.description(),
+                receipt.dp_eod(),
+                &witness,
+            )?;
+            Some(witness)
+        } else {
+            None
+        };
         let raw = plan.encode().map_err(catalog)?;
         let settled = {
             let tr = self
@@ -947,6 +1315,10 @@ impl ManagedCatalog {
             )
             .await
             .map_err(catalog)?;
+            if let (Some(scope), Some(witness)) = (strict_shared, shared_witness.as_ref()) {
+                scope.transport.check()?;
+                witness.check(scope.transport)?;
+            }
             tr.commit()
                 .await
                 .map_err(foundationdb::FdbError::from)
