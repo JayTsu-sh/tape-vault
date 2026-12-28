@@ -2896,6 +2896,12 @@ fn common_typed_later_group_recovers_unknown_original_wfm() {
 }
 
 #[test]
+#[ignore = "isolated FDB/simulator; fourth typed original recovers against paged predecessor prefix"]
+fn common_typed_fourth_group_recovers_unknown_original_wfm() {
+    run_body_fixture(BodyCase::PagedWorkerCohort(true, true, false, true, 2));
+}
+
+#[test]
 #[ignore = "isolated FDB/simulator registered later original without publication, then takeover"]
 fn common_typed_later_group_recovers_registered_original() {
     run_body_fixture(BodyCase::PagedWorkerCohort(true, true, true, true, 0));

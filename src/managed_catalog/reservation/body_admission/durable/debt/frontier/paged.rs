@@ -1920,6 +1920,38 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn validate_ch
     if snapshot_with_head(tr, original, &head).await? != *expected {
         return Err(corrupt());
     }
+    validate_claim_page_at(tr, &head, expected, reverse, after).await
+}
+
+/// Same exact claim-page proof for an active unpublished tail. The preceding
+/// root excludes that tail, but every page authenticates its exact active
+/// reservation as well as every earlier published group. The caller counts
+/// the full union including the pending group's bounded members.
+pub(in crate::managed_catalog::reservation::body_admission) async fn validate_pending_claim_page_at(
+    tr: &Transaction,
+    pending_leader: &ActiveFileIntent,
+    expected: &PagedPrefixProof,
+    reverse: bool,
+    after: Option<&[u8]>,
+) -> Result<(Option<Vec<u8>>, u64)> {
+    let head = load_head(tr, pending_leader).await?.ok_or_else(corrupt)?;
+    let (latest, _, proof) = pending_with_head(tr, pending_leader, &head)
+        .await?
+        .ok_or_else(corrupt)?;
+    if latest != *pending_leader || proof != *expected {
+        return Err(corrupt());
+    }
+    validate_claim_page_at(tr, &head, expected, reverse, after).await
+}
+
+async fn validate_claim_page_at(
+    tr: &Transaction,
+    head: &Head,
+    expected: &PagedPrefixProof,
+    reverse: bool,
+    after: Option<&[u8]>,
+) -> Result<(Option<Vec<u8>>, u64)> {
+    let original = &expected.first_leader;
     let key_prefix = if reverse {
         super::super::super::super::super::volume_prefix(
             original.volume_id,
@@ -1975,7 +2007,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn validate_ch
         if point.session != expected.session {
             return Err(corrupt());
         }
-        let group = group_head_at(tr, original, &head, point.ordinal).await?;
+        let group = group_head_at(tr, original, head, point.ordinal).await?;
         let seed = load_seed(tr, original, &group).await?;
         if point.seed != group.seed
             || point.admission != digest(&admission.encode())

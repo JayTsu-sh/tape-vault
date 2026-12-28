@@ -967,19 +967,31 @@ impl ManagedCatalog {
                 .ok_or(TapeError::ReadIntegrity("分页正文恢复缺少固定设备通道"))?;
             let _lane = device.pin_guarded_lane(Some(handle))?;
             let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
-            let refs = prefix
-                .into_iter()
-                .flat_map(|prefix| prefix.members.iter().map(|(proof, debt)| (proof, debt)))
-                .chain(
-                    members
-                        .iter()
-                        .map(|member| (&member.evidence, &member.debt)),
-                )
+            let refs = members
+                .iter()
+                .map(|member| (&member.evidence, &member.debt))
                 .collect::<Vec<_>>();
-            let recovery = checkpoint_common::recover_members(&refs, &mut volume)?;
+            let recovery = if let Some(prefix) = prefix {
+                Box::pin(prefix.recovery_with_latest(
+                    self,
+                    &mut volume,
+                    &refs,
+                    route,
+                    epoch,
+                    reservation,
+                ))
+                .await?
+            } else {
+                checkpoint_common::recover_members(&refs, &mut volume)?
+            };
             let mut authorized = Ok(());
             let restored = volume.restore_unobserved_paged_body_with_admission(recovery, || {
                 authorized = futures_executor::block_on(tokio::task::unconstrained(async {
+                    if let Some(prefix) = prefix {
+                        prefix
+                            .require_all_at(self, route, epoch, reservation)
+                            .await?;
+                    }
                     let tr = self.db.create_trx()?;
                     if let Some(prefix) = prefix {
                         prefix.require_current_at(&tr).await?;

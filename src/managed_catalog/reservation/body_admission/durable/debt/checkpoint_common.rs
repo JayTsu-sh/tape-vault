@@ -140,6 +140,19 @@ pub(in super::super) fn recover_members(
 pub(in super::super) fn replay_paged_group(
     members: &[(DurableBodyEvidence, IndexDebt)],
     physical_base: ActiveIndexIdentity,
+    working: LtfsIndex,
+    bodies: &mut Vec<(Extent, [u8; 32])>,
+) -> Result<LtfsIndex> {
+    let refs = members
+        .iter()
+        .map(|(proof, debt)| (proof, debt))
+        .collect::<Vec<_>>();
+    replay_paged_refs(&refs, physical_base, working, bodies)
+}
+
+pub(in super::super) fn replay_paged_refs(
+    members: &[(&DurableBodyEvidence, &IndexDebt)],
+    physical_base: ActiveIndexIdentity,
     mut working: LtfsIndex,
     bodies: &mut Vec<(Extent, [u8; 32])>,
 ) -> Result<LtfsIndex> {

@@ -42,13 +42,7 @@ async fn registered_at(
     .await?;
     let expected_files = typed_checkpoint::authority_at(tr, &members, route, epoch, reservation)
         .await?
-        .checked_add(
-            prefix
-                .members
-                .iter()
-                .map(|(_, debt)| debt.added_files())
-                .sum(),
-        )
+        .checked_add(prefix.proof.files)
         .ok_or(CatalogError::Corrupt("后继分页正文全卷文件数溢出"))?;
     Ok((members, expected_files))
 }
@@ -119,26 +113,36 @@ impl ManagedCatalog {
             .ok_or(TapeError::ReadIntegrity("后继分页原设备通道缺失"))?;
         let _pin = device.pin_guarded_lane(Some(handle))?;
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
-        let refs = prefix
-            .members
-            .iter()
-            .chain(&members)
-            .map(|(proof, debt)| (proof, debt))
-            .collect::<Vec<_>>();
+        let refs = member_refs(&members);
         let mut physical_files = 0u64;
         volume.index().walk_files(|_, _| physical_files += 1);
-        if physical_files.checked_add(refs.iter().map(|(_, debt)| debt.added_files()).sum())
+        if physical_files
+            .checked_add(prefix.proof.files)
+            .and_then(|files| {
+                files.checked_add(refs.iter().map(|(_, debt)| debt.added_files()).sum())
+            })
             != Some(expected_files)
         {
             return Err(restricted());
         }
-        // The restored body covers the earlier published original(s), followed
-        // by the exact later original, from the same physical base to real EOD.
-        let recovery = checkpoint_common::recover_members(&refs, &mut volume)?;
+        // Reconstruct the complete earlier prefix in bounded original-group
+        // transactions and the exact latest original before physical readback.
+        let recovery = Box::pin(prefix.recovery_with_latest(
+            self,
+            &mut volume,
+            &refs,
+            route,
+            epoch,
+            reservation,
+        ))
+        .await?;
         let mut authorization = Ok(());
         let restored =
             volume.restore_previously_persisted_deferred_body_with_admission(recovery, || {
                 authorization = futures_executor::block_on(tokio::task::unconstrained(async {
+                    prefix
+                        .require_all_at(self, route, epoch, reservation)
+                        .await?;
                     let tr = self.db.create_trx().map_err(CatalogError::from)?;
                     let (current, files) =
                         registered_at(&tr, &prefix, route, epoch, reservation).await?;
