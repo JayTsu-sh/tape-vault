@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from catalog import ROOT, catalog, mappings, rows
 from functional_quick import Quick, SOURCE
 from generate_plan import plan, reason, costs
-from generate_views import automation, counts, missing, views
+from generate_views import automation, counts, missing, views, dimensions, design_view
 from validate_cases import check_case, check_mappings, links, validate
 
 
@@ -17,6 +17,47 @@ class Tests(unittest.TestCase):
     def setUpClass(cls):
         cls.cs = catalog()
         cls.by = {c.id:c for c in cls.cs}
+
+    def test_dimensions(self):
+        self.assertIn('正向闭环', dimensions(self.by['FT-E2E-06']))
+        self.assertIn('边界拒绝', dimensions(self.by['FT-S3-38']))
+        self.assertIn('故障未知态', dimensions(self.by['HA-WRITE-17']))
+        c = self.by['FT-META-02']
+        self.assertIn('性能监控', dimensions(c))
+        section = design_view([c]).split('## 性能监控')[-1]
+        self.assertEqual(section.count(c.link), 3)
+        self.assertIn(c.id+' 未知评审维度', check_case(replace(c, fields={**c.fields,'评审维度':'错误'})))
+
+    def test_stage_evidence(self):
+        c = self.by['HA-REN-02']
+        for field in ('注入前状态','M5 屏障','命中证据'):
+            with self.subTest(field=field):
+                self.assertTrue(check_case(replace(c, fields={k:v for k,v in c.fields.items() if k!=field})))
+
+    def test_acceptance_views(self):
+        out = {p.stem:body for p,body in views(self.cs).items()}
+        for c in self.cs:
+            protocol = c.path.name.startswith(('21-', '22-'))
+            self.assertEqual(c.link in out['protocol-regression'], protocol)
+            self.assertEqual(c.link in out['business-acceptance'], not protocol)
+
+    def test_hardware_windows(self):
+        for group in ('ASG','FMT','EXP','INB'):
+            for index in range(1,7):
+                c = self.by[f'HA-{group}-{index:02}']
+                self.assertIn('T2', c.levels)
+                self.assertEqual('T4' in c.levels, index not in (1,5))
+        self.assertEqual(self.by['HA-IE-10'].points, ['M6'])
+        self.assertTrue(reason(self.by['FT-LOG-09'],'T4',1,[],4))
+        self.assertTrue(reason(self.by['FT-TASK-04'],'T4',1,[],4))
+        self.assertFalse(reason(self.by['HA-DRV-10'],'T4',1,[],3))
+        args = SimpleNamespace(costs=None, gate='all', tier='T4', req=[], drives=1,
+                               cap=[], max_risk=3, minutes=None, buffer=20, scope='all')
+        output = plan(self.cs, args)
+        for i in ('HA-READ-10','PERF-X-08','FT-S3-04'):
+            self.assertIn(self.by[i].link, output)
+        self.assertIn('只读观察。', output)
+        self.assertIn('隔离 FDB 恢复', output)
 
     def test_catalog(self):
         self.assertEqual(validate()[2], [])
@@ -66,7 +107,7 @@ class Tests(unittest.TestCase):
         args = SimpleNamespace(costs=None, gate='all', tier='T4', req=[], drives=1,
                                cap=[], max_risk=2, minutes=None, buffer=20, scope='all')
         r2 = plan(self.cs, args)
-        for case in ('HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02'):
+        for case in ('HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02', 'HA-READ-10', 'PERF-X-08', 'FT-S3-04', 'FT-IDX-03', 'FT-IO-06', 'FT-LTFS-01'):
             c = self.by[case]
             self.assertNotIn(c.link, r2)
             self.assertTrue(check_case(replace(c, risk='R2')))

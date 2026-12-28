@@ -21,7 +21,7 @@ blockquote { border-left: 4px solid #d0d7de; margin: 12px 0; padding: 4px 16px; 
 </head>
 <body>
 <h1>Tape Vault 产品功能规格说明书</h1>
-<p><strong>唯一权威规格基线 · 主线 <a href="https://github.com/JayTsu-sh/tape-vault/tree/db6f88a5824d8e3bdb1f8692b6bed5eec21a8516">db6f88a</a> · 20 个模块 · 87 项需求</strong></p>
+<p><strong>规格核对基线 · 主线 <a href="https://github.com/JayTsu-sh/tape-vault/tree/06c3477d13eefbbcf81c53338b34d0ad64e45202">06c3477</a> · 20 个模块 · 88 项需求</strong></p>
 <p><a href="../README.md">覆盖统计</a> · <a href="../views/coverage.md">按用例反查需求</a> · <a href="../../management-model.md">管理模型</a> · <a href="../../reference/module-layout.md">模块地图</a></p>
 <h2>产品与交付边界</h2>
 <p>Tape Vault 让 Linux 集群统一管理真实物理带库。管理员划分设备和介质资源，应用按池保存、查询和召回文件，外部系统通过受控交接使用兼容介质。服务通过自研 SCSI/LTFS 访问磁带，运行时无需 GPFS 或 IBM EE。详见 <a href="../../adr/0002-gpfs-independent-runtime.md">ADR 0002</a>。</p>
@@ -58,7 +58,7 @@ blockquote { border-left: 4px solid #d0d7de; margin: 12px 0; padding: 4px 16px; 
 <tr><td><a href="#f06">F06 存储池管理</a></td><td>普通池在一个带库范围内提供独立目录和可管理的磁带成员。</td><td>5</td></tr>
 <tr><td><a href="#f07">F07 磁带介质管理</a></td><td>管理员能区分条码、卷 UUID、所属池和介质实际状态。</td><td>4</td></tr>
 <tr><td><a href="#f08">F08 出入库与共享 I/E</a></td><td>区分机械暂存、人工取放与实际入库，按布局及设备证明准入。</td><td>4</td></tr>
-<tr><td><a href="#f09">F09 文件归档与读取</a></td><td>通过原生接口访问池内的已发布文件，并按原请求核对持久化结果。</td><td>4</td></tr>
+<tr><td><a href="#f09">F09 文件归档与读取</a></td><td>通过原生接口访问池内的已发布文件，并按原请求核对持久化结果，覆盖受限的并发区间写入。</td><td>5</td></tr>
 <tr><td><a href="#f10">F10 S3 对象接口</a></td><td>应用通过受信网络内的匿名 S3 接口访问池对应的桶。</td><td>8</td></tr>
 <tr><td><a href="#f11">F11 FUSE 文件系统</a></td><td>客户端挂载固定命名空间与池，区分本地可见和服务端已归档。</td><td>4</td></tr>
 <tr><td><a href="#f12">F12 LTFS 与外部介质互通</a></td><td>既有介质能受控接入，业务提交、索引维护和外部交接有各自的完成条件。</td><td>5</td></tr>
@@ -84,10 +84,10 @@ blockquote { border-left: 4px solid #d0d7de; margin: 12px 0; padding: 4px 16px; 
 <h2>F02 物理带库纳管与交还</h2>
 <p><a href="../../adr/0008-online-library-discovery-and-onboarding.md">ADR 0008</a> · <a href="../../fdb-library-rescan.md">库存扫描</a> · <a href="../../reference/library-handoff.md">整库交还</a> · <a href="../views/coverage.md">覆盖检查</a></p>
 <table><thead><tr><th>需求编号</th><th>功能</th><th>验收条件</th></tr></thead><tbody>
-<tr><td><a id="f02-001"></a>F02-001</td><td>在线纳管</td><td>核对所有节点、机械手和每台驱动，拒绝外部预留或不安全装载。显式请求在线建立唯一登记，未上线的库不可用于业务。<br><a href="../views/coverage.md#f02-001">验收条件与场景</a></td></tr>
+<tr><td><a id="f02-001"></a>F02-001</td><td>在线纳管</td><td>核对所有节点、机械手和每台驱动，拒绝外部预留或不安全装载。合规预载磁带原位登记，空归槽位置与库存同时持久化。发现按节点及集群隔离探测与限流。显式请求在线建立唯一登记，未上线的库不可用于业务。<br><a href="../views/coverage.md#f02-001">验收条件与场景</a></td></tr>
 <tr><td><a id="f02-002"></a>F02-002</td><td>阻塞与续跑</td><td>未启用自动恢复时只读查询不触发重试。原参数人工恢复和启用策略后的自动续跑均须复核身份，身份冲突保持阻塞。<br><a href="../views/coverage.md#f02-002">验收条件与场景</a></td></tr>
 <tr><td><a id="f02-003"></a>F02-003</td><td>库存重扫</td><td>按库异步扫描，成功后原子更新完整观测。扫描不完整或失败不得以空库覆盖上次成功结果，失效数据不能授权移动。<br><a href="../views/coverage.md#f02-003">验收条件与场景</a></td></tr>
-<tr><td><a id="f02-004"></a>F02-004</td><td>设备交还与重获</td><td>处理在途业务、保留装载位置和目录，逐设备确认预留释放。按原交还身份重新取得，拒绝错误引用及外部占用，核验原版和追加读取。<br><a href="../views/coverage.md#f02-004">验收条件与场景</a></td></tr>
+<tr><td><a id="f02-004"></a>F02-004</td><td>设备交还与重获</td><td>处理在途业务、保留装载位置和目录，交还先确认预览并完成忙碌检查，再读回并封存所需介质证明，最后逐设备确认预留释放。按原交还身份重新取得，拒绝错误引用及外部占用，核验原版和追加读取。<br><a href="../views/coverage.md#f02-004">验收条件与场景</a></td></tr>
 <tr><td><a id="f02-005"></a>F02-005</td><td>整库完整同步屏障</td><td>目标要求。排空后仅封存仍装载的受管卷，不召回槽位或 I/E 卷。全体必要 DP/IP Full 与持久证明封存后才主动释放任一设备，不把 released 当作同步证明。<br><a href="../views/coverage.md#f02-005">验收条件与场景</a></td></tr>
 </tbody></table>
 <a id="f03"></a>
@@ -150,6 +150,7 @@ blockquote { border-left: 4px solid #d0d7de; margin: 12px 0; padding: 4px 16px; 
 <tr><td><a id="f09-002"></a>F09-002</td><td>受管读取</td><td>按 FDB 已发布布局直接定位，校验卷、长度、版本和摘要，冷读不得扫描索引查找正文。读取中换版、失权或 FDB 不可用不得拼接版本。目录、布局和摘要复用须符合原读版本及绑定约束，复用块模式前复核设备代次。<br><a href="../views/coverage.md#f09-002">验收条件与场景</a></td></tr>
 <tr><td><a id="f09-003"></a>F09-003</td><td>目录与跨入口</td><td>查询属性、子项、分页及深层路径。原生、S3、FUSE 遵循同一已发布内容，改名和删除后旧路径不复活。<br><a href="../views/coverage.md#f09-003">验收条件与场景</a></td></tr>
 <tr><td><a id="f09-004"></a>F09-004</td><td>子树改名</td><td>双路径请求绑定源和目标版本。参与卷全部提交后才能发布，不确定时保留原检查点，恢复不能覆盖并发新建路径。同任务并发推进时，已存页链一致可重试，不一致按损坏拒绝。<br><a href="../views/coverage.md#f09-004">验收条件与场景</a></td></tr>
+<tr><td><a id="f09-005"></a>F09-005</td><td>原生并发区间写入与冷续传</td><td>已支持直写独立池的根目录新文件可使用 concurrent-v1 固定区间计划。接收完成和发令均不代表发布。冷接管在已支持的单前沿记录范围证明 durable_prefix 后只续写缺失区间。覆盖旧版、子目录、更复杂冷续传及实带验证待开放。<br><a href="../views/coverage.md#f09-005">验收条件与场景</a></td></tr>
 </tbody></table>
 <a id="f10"></a>
 <h2>F10 S3 对象接口</h2>
@@ -157,7 +158,7 @@ blockquote { border-left: 4px solid #d0d7de; margin: 12px 0; padding: 4px 16px; 
 <table><thead><tr><th>需求编号</th><th>功能</th><th>验收条件</th></tr></thead><tbody>
 <tr><td><a id="f10-001"></a>F10-001</td><td>桶路由与上限</td><td>定向请求核对当前池与路由，退役桶不指向新池，旧目录索引补录不得改变身份。ListBuckets 超过 4096 个桶时明确拒绝。<br><a href="../views/coverage.md#f10-001">验收条件与场景</a></td></tr>
 <tr><td><a id="f10-002"></a>F10-002</td><td>桶与对象查询</td><td>列桶、区域、存在性、V1/V2 分页、前缀、分隔符、特殊字符与 HEAD 均遵循接口约定。纯元数据查询不召回磁带。<br><a href="../views/coverage.md#f10-002">验收条件与场景</a></td></tr>
-<tr><td><a id="f10-003"></a>F10-003</td><td>对象内容与条件</td><td>定长 PUT、完整 GET、条件覆盖、条件读取、用户元数据、同桶改名及条件删除保持版本正确。同版对象的 S3 响应元数据不随文件属性物化改变。<br><a href="../views/coverage.md#f10-003">验收条件与场景</a></td></tr>
+<tr><td><a id="f10-003"></a>F10-003</td><td>对象内容与条件</td><td>定长 PUT、完整 GET、条件覆盖、条件读取、用户元数据、同桶改名及条件删除保持版本正确。同版对象的 S3 响应元数据不随文件属性物化改变。显式 x-tapers-operation 同号同指纹查询原结果，异指纹拒绝；无操作号重新派发为新内部操作。<br><a href="../views/coverage.md#f10-003">验收条件与场景</a></td></tr>
 <tr><td><a id="f10-004"></a>F10-004</td><td>Range 读取</td><td>单区间读取支持开放尾和后缀，校验跨摘要边界与 256 MiB 限制，非法范围明确拒绝。<br><a href="../views/coverage.md#f10-004">验收条件与场景</a></td></tr>
 <tr><td><a id="f10-005"></a>F10-005</td><td>上传校验与拒绝</td><td>按接口核对 Content-MD5、SHA-256、CRC32 和 SDK 校验头。拒绝不支持的操作或编码，不能将其当作普通 PUT。<br><a href="../views/coverage.md#f10-005">验收条件与场景</a></td></tr>
 <tr><td><a id="f10-006"></a>F10-006</td><td>流式 GET 完成</td><td>可信分块允许先交付已验证前缀，末帧必须等待整对象摘要和最终许可。相邻请求不能复用错误边界或串入其他对象。相邻后继提前交付的前缀仍受独立证明约束，收尾失败不能补发完整成功。<br><a href="../views/coverage.md#f10-006">验收条件与场景</a></td></tr>
@@ -181,7 +182,7 @@ blockquote { border-left: 4px solid #d0d7de; margin: 12px 0; padding: 4px 16px; 
 <tr><td><a id="f12-002"></a>F12-002</td><td>外部交接</td><td>兼容性目标。前一系统完成同步并释放独占后另一方才可取得。外部改写后显式刷新，双方对照逐文件身份、路径与内容。<br><a href="../views/coverage.md#f12-002">验收条件与场景</a></td></tr>
 <tr><td><a id="f12-003"></a>F12-003</td><td>分区与分级同步</td><td>增量仅写 DP，IP 只写 Full。较长周期生成 DP Full，IP 在允许的窗口追平，无变更不反复写，链长和收尾硬约束不无限延期。<br><a href="../views/coverage.md#f12-003">验收条件与场景</a></td></tr>
 <tr><td><a id="f12-004"></a>F12-004</td><td>三层释放</td><td>逻辑停用不发设备命令。磁带释放取得必要完整索引和持久证明，可原位完成。设备交还另核实 PR，解绑和机械归槽单独验证。<br><a href="../views/coverage.md#f12-004">验收条件与场景</a></td></tr>
-<tr><td><a id="f12-005"></a>F12-005</td><td>发布与未决正文</td><td>按版本选用已启用协议。同步路径验证索引与 S4，延迟路径验证正文已持久、原范围受保护、FDB 原子发布和待同步记录，重启不能把未决尾部当空闲空间。<br><a href="../views/coverage.md#f12-005">验收条件与场景</a></td></tr>
+<tr><td><a id="f12-005"></a>F12-005</td><td>发布与未决正文</td><td>当前受管新 PUT 统一延迟索引，按完整摘要、正文持久和 FDB 原子发布判断成功。旧同步 S4 仅兼容原请求，仍要求同步的操作按各自合同核验。分页清单与未封存原组保留原范围，证据不足时只读核验。<br><a href="../views/coverage.md#f12-005">验收条件与场景</a></td></tr>
 </tbody></table>
 <a id="f13"></a>
 <h2>F13 多副本保护</h2>

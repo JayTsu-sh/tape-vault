@@ -6,7 +6,7 @@
 
 ### 已确认协议的独立验收分支
 
-- FT-S3-02、FT-IO-04、FT-LTFS-02 分别记录原同步路径与[受管 PUT 延迟索引合同](https://github.com/JayTsu-sh/tape-vault/blob/3245b5ec396f2ed429dda041dac8685c5a34cd9e/docs/adr/0009-managed-put-deferred-ltfs-index.md)的适用性。只有明确启用后者才能以正文持久证明及 FDB 原子发布核验成功。前者仍核对现行 DP 索引和 S4 提交。两轮不得混用证据。
+- 按[受管 PUT 延迟索引合同](../../adr/0009-managed-put-deferred-ltfs-index.md)验证当前普通新 PUT。成功基于正文持久、完整摘要及 FDB 原子发布，相关索引欠账独立结清。仅旧封存请求或仍需同步的导入、回收及独立 LTFS 路径使用各自 S4 或同步证明。交还 DP/IP Full 封存另取证。
 - FT-HOF-02、05 在支持交还索引屏障的构建上，排空后核对装载集合、同次 DP/IP Full 和持久证明先于主动交还。保留槽中及 I/E 卷位置。只有设备 released 回执时，不能给索引屏障记通过或许可外部读写。
 - FT-LTFS-01 在双驱场景下增加两轮。分别在已稳定导入期间刷新库存、在另一空闲驱动并行导入或上线独立介质。核对各自任务和卷映射，观察真实重叠，重复占用原卷须受保护。FT-LIB-02 另核对陈旧、冲突及几何范围不符的盘点样本不得替代原有效库存。
 
@@ -79,9 +79,9 @@ MGMT 是含协议和端口的管理地址。WWPN、NAME 和 OTHER_NAME 分别为
 
 **操作边界**　仅在整库独占窗口执行，先验证恢复通道。交还停止集群对整库设备的普通接管，保留目录。驱动内卷留在原位。单卷归槽见 FT-LTFS-02，逻辑资源释放见 FT-LOG-05～07。禁止重新 onboard、手动清 PR 或让第三方凭 released 读写。完整索引同步屏障见 [FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)，交付情况在执行计划登记。
 
-**执行顺序**　先在 online 状态独立做 03、04、17。每轮按实际装载选择 01、02、15 或 16，沿用同一次交还完成 05～09，再走 10～12。13～14 仅限已具备经批准的外部预留样本。18 单独安排。各条分别记录。先保存库 SN、NS、逐设备执行者、注册与持有键、槽位条码、对象版本、源文件长度与 SHA-256、池和历史任务。空驱样本也可用已归槽卷上的对象。读写须另有介质授权。
+**执行顺序**　先在 online 状态独立做 03、04、17。每轮按实际装载选择 01、02、15 或 16，沿用同一次交还完成 05～09，再走 10～12。新请求按 [交还预览与接回接口](../../reference/library-handoff.md) 执行，原请求文件与 task_id 用于重放和查询。13～14 仅限已具备经批准的外部预留样本。18 单独安排。各条分别记录。先保存库 SN、NS、逐设备执行者、注册与持有键、槽位条码、对象版本、源文件长度与 SHA-256、池和历史任务。空驱样本也可用已归槽卷上的对象。读写须另有介质授权。
 
-**命令卡**　EP 使用稳定管理节点，业务仍走原入口。每轮生成并持久记录两个不同且非零的新 UUID，分别为 RELEASE 和 RELOAD。以下仅定义函数，按步骤逐个调用。每次查询存档时间、原操作、状态、detail 和设备证据。单库 VIP 可能撤下。
+**命令卡**　EP 使用稳定管理节点，业务仍走原入口。当前主线按交还预览接口确定原请求，保存 release.json、acquire.json 及各自 task_id。下方原 UUID 命令卡仅供旧请求兼容或从已保存回执核验，不能用无预览方式创建新交还。每次查询存档时间、原操作、状态、detail 和设备证据。单库 VIP 可能撤下。
 
 ```bash
 hof_release(){ tv library release --namespace "${NS:?}" --operation "${RELEASE:?}"; }
@@ -89,7 +89,7 @@ hof_status(){ tv library handoff-status --namespace "${NS:?}" --operation "${1:?
 hof_acquire(){ tv library acquire --namespace "${NS:?}" --operation "${RELOAD:?}" --release "${RELEASE:?}"; }
 ```
 
-交还检查点 R 为排空后调用一次 `hof_release`，用 `hof_status "$RELEASE"` 跟踪 releasing 至 released，并核对每台设备确认。加载检查点 A 为确认外部使用结束且注销后调用一次 `hof_acquire`，用 `hof_status "$RELOAD"` 跟踪 loading 至 online，执行 FT-HOF-10 验收。状态跳过须保存服务端时间线。未知结果只查原 UUID，failed 或 blocked 留存 detail 并暂停后续变更。未重新确认 online、执行权、库存与数据前禁止恢复外部业务。
+交还检查点 R 在排空后用 `ltfsctl -e "$EP" library release "$LIB" --request release.json` 提交，核对显示的预览并确认。用 `task show TASK_ID` 跟踪 releasing 至 released，核对每台设备。加载检查点 A 在确认外部使用结束且注销后用 `library acquire "$LIB" --request acquire.json` 并通过返回的 task_id 跟踪 loading 至 online。执行 FT-HOF-10。状态跳过须保存服务端时间线。未知结果只查原 UUID，failed 或 blocked 留存 detail 并暂停后续变更。未重新确认 online、执行权、库存与数据前禁止恢复外部业务。
 
 
 ### 逻辑库隔离
@@ -199,6 +199,34 @@ FT-EXP-09 用认证网关按原逻辑库提交三盘：`ltfsctl -e "$GATEWAY" ta
 2. **交还与刷新**。单驱留卷、多驱含槽内对照、全部归槽分别执行。EE 单卷变更、多卷变更、外部移动或布局变化分轮记录。重获后先核 NS、LL、池、卷身份及索引代次。外部变化未确认前隔离受影响范围，保留无关业务。明确刷新后经 CLI、S3、FUSE 核对同一清单，再向原卷追加、交还给 EE 复读。交还、接手、重获、刷新各自注入回执丢失，外部持有未解除时禁止抢回。
 3. **跨入口与机械动作**。在偏移写入并同步后、条件删除前，插入 FT-E2E-03 的归槽、离线出库、原卷入库上线和跨入口冷读。分别插入换带、进程重启、Leader 切换、Drive Owner 切换，核对旧 ETag、打开句柄、旧回执及事件消费者的原事件。父池成员卷另分独占与受控共享 I/E 两轮，逐卷确认实际归槽、回程预约、门代次和归属。若策略不允许成员出库，只验证拒绝和零移动，不能算作出入库成功。
 4. **初始化中断**。按 HA-FMT-02/03/07～11 分开记录真实 FORMAT 与快速重初始化各自首个不可逆命令。仅限逐卷明确授权的牺牲卷。分别在发令前、在途、设备成功但标签未完成时申请取消，并在第一次接管核验尚未结束时再次接管。核原授权、原操作、预定新卷 UUID、PR、在途命令最终状态及旧节点迟到响应。已发令不能因取消或超时直接释放，结果未知禁止重发、卸带及换卷。任期变化后只允许获许可者沿原任务结清，确认成功后按原卷读回标签、索引及授权测试正文。独立驱动器保持对照读。
+
+<a id="customer-journeys"></a>
+
+## 客户连续业务验收
+
+按客户目的选一行，沿用同一批资源。只执行各用例中本层适用的步骤，保留各步独立结果。已覆盖的步骤可引用同版本、同环境、同前置条件的证据。维持原风险和授权边界，停机、写带、搬带及初始化分别核实。无需为每一行重建环境。
+
+|客户操作|执行顺序|最终交付证据|
+|---|---|---|
+|首次使用|[纳管](../cases/02-library-lifecycle.md#ft-onb-03) → 按需划分逻辑库 → [建池](../cases/05-pool-media.md#ft-pool-01) → [核对成员](../cases/05-pool-media.md#ft-asg-09) → [归档](../cases/07-archive-read.md#ft-file-01) → 独立下载|明细可按库、池、卷找到文件；下载版本、长度、SHA-256 与原件一致。空池先验证无卷时不发布，加入首卷后用合法新请求写入。|
+|持续归档与扩容|[自动换卷](../cases/12-capacity-reclaim.md#ft-e2e-04) → [整池耗尽与加卷](../cases/12-capacity-reclaim.md#ft-cap-03) → [容量复核](../cases/05-pool-media.md#ft-stat-01)。提前准备两盘临界卷，使换卷后的余量也不足以下一文件。容量复核用新增卷作独立样本。|新旧文件均可读。单驱只在虚拟库执行[回收资源不足](../cases/12-capacity-reclaim.md#ft-rec-10)，有两台独立驱动且另获授权才做原生回收。|
+|单驱双副本保护|[两池三卷](../cases/11-replication.md#ft-rep-05) → [单侧换卷与扩容](../cases/11-replication.md#ft-srep-01)。先规划各文件大小，首轮归档可复用为 X。中断分支另跑[模拟恢复](../cases/11-replication.md#ha-srep-01)。|父版本固定，两份来源独立读回。B1 满后不能用 A 的空卷代替 B。|
+|出库保管与回库|[同卷在途拒绝](../cases/06-media-movement.md#ft-exp-05) → [另一卷出库](../cases/06-media-movement.md#ft-exp-14)。另以有原件的离线卷按 [FT-MOVE-02](../cases/06-media-movement.md#ft-move-02) 先移至独占 I/E，暂不归槽，再按 [FT-EXP-12](../cases/06-media-movement.md#ft-exp-12) 取走，离库期间在同池其他卷写新路径，按 [HA-RAFT-17](../cases/14-ha-fencing.md#ha-raft-17) 完成计划重启后按 [FT-INB-02](../cases/06-media-movement.md#ft-inb-02) 归槽，执行 FT-INB-03、FT-INB-14。|对照任务阶段、条码、实物位置、原池归属。离库卷不参与写入，回库后历史文件、离库期间的新文件及追加内容均可读。|
+|故障与维护|[多池并发](../cases/13-scheduling.md#ft-mpool-01) → 双驱场地做[降级与恢复](../cases/04-drive-changer.md#ft-drv-02)，单驱场地做[读者退出](../cases/13-scheduling.md#ft-seq-05) → 排空后按 [HA-RAFT-17](../cases/14-ha-fencing.md#ha-raft-17) 全停再启。|核原身份、驱动授权、积压请求、恢复后新旧文件。已交还库不得因重启自动重获。|
+
+按实际客户入口选原生、S3 或 FUSE 之一跑主流程。发生空间不足或入口中断时，保留原生操作号和回执、S3 条件与响应或 FUSE 写入及 fsync/close 结果，再从独立入口查发布版本。普通 S3 未指定操作号时重发会产生新操作。结果未知先核实，不能凭超时或 HEAD 未命中就重传。FUSE 未决日志须保留，不能把本地 write 返回当作归档完成。
+
+### 按现场条件补选
+
+先跑上表主流程，再按当前环境选择下列分支。临界容量、故障窗口与恢复点必须有命中证据，不用重建现场来凑通过数。T1、T2 与 T3 的结果不能替代实际读写与设备位置。
+
+|现场问题|优先核实|扩展条件|
+|---|---|---|
+|有空带仍写不进去|[无可写卷](../cases/05-pool-media.md#ft-pool-14)、[无写驱](../cases/05-pool-media.md#ft-pool-15)、[单卷不足](../cases/12-capacity-reclaim.md#ft-cap-05)|有临界卷再跑[连续换卷](../cases/12-capacity-reclaim.md#ft-cap-04)和[并发换卷](../cases/12-capacity-reclaim.md#ft-cap-06)|
+|单驱写两个副本|[并发写入](../cases/11-replication.md#ft-srep-03)、[较大成员池先满](../cases/11-replication.md#ft-srep-04)、[覆盖](../cases/11-replication.md#ft-srep-05)|共享驱动的[暂存不足](../cases/11-replication.md#ft-srep-08)只做模拟；[第二份失权](../cases/11-replication.md#ha-srep-02)另需故障授权|
+|池数超过驱动数|[单驱三池](../cases/13-scheduling.md#ft-mpool-02)或[双驱五池](../cases/13-scheduling.md#ft-mpool-03)|关注[冷热业务竞争](../cases/13-scheduling.md#ft-mpool-04)与[单池异常](../cases/13-scheduling.md#ft-mpool-06)|
+|取走一盘，其他业务继续|[混合批次](../cases/06-media-movement.md#ft-exp-18)、[离库后换版](../cases/06-media-movement.md#ft-inb-15)、[出入库容量](../cases/05-pool-media.md#ft-stat-03)|[第三盘出库](../cases/06-media-movement.md#ft-exp-19)需要双驱和独占 I/E|
+|维护重启后找不到设备|[滚动重启](../cases/02-library-lifecycle.md#ha-start-01)、[路径晚到](../cases/02-library-lifecycle.md#ha-start-02)、[目录晚到](../cases/02-library-lifecycle.md#ha-start-03)|两座独立库再查[单库不可达](../cases/02-library-lifecycle.md#ha-start-04)和[已交还库](../cases/02-library-lifecycle.md#ha-start-05)|
 
 ## 操作附录
 
@@ -731,3 +759,17 @@ tv notify delete "$CID" --generation "$GEN" --abandon-unacknowledged
 |异常与隔离|先用 T0/T2 回放两端真实 status、sense、ASC/ASCQ 和 residual，核异常分类与重试边界。实带保留实际发生的原始响应及授权故障时间线|禁止制造介质损伤、篡改固件或缩短机械超时。单库隔离须先证明健康侧链路不受影响，否则只做模拟分支|
 
 计划逐项标注可用资源。正常双写要求每池至少一个合规写卷。单侧换卷另需该池备用卷。历史召回须预置与写卷不同的同版数据卷。交还隔离还需另一库独立池及独占测试卷。条件不足只阻塞对应轮次。双库吞吐分别建立两侧同条件独立基线，实际快慢以测量为准。
+
+<a id="range-write-card"></a>
+
+## 原生并发区间写入
+
+此卡适用于 [Range 写入用例](../cases/07-archive-read.md#ft-range-01)。按 [接口合同](https://github.com/JayTsu-sh/tape-vault/blob/06c3477d13eefbbcf81c53338b34d0ad64e45202/docs/design/range-write.md) 选择支持 `concurrent-v1` 的目标写驱节点，开启独立 FDB 和模拟设备。普通 S3 GET Range 和整文件 PUT 不复用此接口。
+
+|顺序|操作和需要保存的证据|
+|---|---|
+|准备|用原生 PUT 身份建立根目录新文件的原意图，保存操作 UUID、条件、总字节和整文件 SHA-256。以原件生成逐段 SHA-256 与左闭右开计划，段数 1～8、无间隙且覆盖总长。用于冷续传的非尾段需满足记录对齐|
+|建会话|GET /v1/fdb/range-uploads/{serial} 验证能力。POST 同一路径及编码后的 pool 和 path，使用 x-tapers-fdb-write、x-tapers-range-mode: concurrent-v1、Content-Length: 0 和 Base64URL 无填充 JSON 的 x-tapers-range-plan。保存返回的 session 或原任务结果|
+|发段|同节点并发 PUT，保持原条件及模式，携带 x-tapers-range-session、Content-Length 和 Content-Range: bytes start-endInclusive/total。endInclusive 是计划 end 减一。逐段记录响应与实际接收顺序，202 received 不等于持久|
+|查证|携原身份、模式和会话查询状态。仅 retry_allowed=true 允许同一段重传。会话消失时查原 /v1/fdb/uploads/{serial} 和 /v1/fdb/upload-receipts/{serial}。DELETE 停止供数，等待已发令的原尝试结清|
+|接管及读回|合法接任者以同一原身份和原计划创建新会话，仅依据服务端核证的 durable_prefix 跳过相应完整区间。最终用已发布版本独立 GET，比对字节长度和 SHA-256。没有前驱排空或完整介质证据时保留未决并停止发段|

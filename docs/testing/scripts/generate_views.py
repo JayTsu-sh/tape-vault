@@ -127,9 +127,10 @@ def execution_views(cs):
         params = '、'.join(c.branches_at(t))
         prefix = (pts+' · ' if pts!='无' else '') + (params+' · ' if params else '')
         extra = c.fields.get(t+' 附加能力')
-        return ('另需'+extra+' · ' if extra else '')+prefix+c.evidence(t)
+        window = c.fields.get('实带窗口','') if t=='T4' else ''
+        return ('另需'+extra+' · ' if extra else '')+prefix+c.evidence(t)+window+c.fields.get('环境影响','')
     groups = {key:[c for c in cs if c.scope==key] for key in SCOPES}
-    intro = ['[G0 冒烟](smoke.md) · [功能快速全覆盖](functional-quick.md) · [功能完整回归](functional.md) · [可靠性专项](reliability.md) · [性能与长稳](performance.md)',
+    intro = ['[客户业务验收](business-acceptance.md) · [底层协议回归](protocol-regression.md)', '[G0 冒烟](smoke.md) · [功能快速全覆盖](functional-quick.md) · [功能完整回归](functional.md) · [可靠性专项](reliability.md) · [性能与长稳](performance.md)',
              '按最高必要环境互斥分组。每个编号只计一次，组内所有必要层均须分别取证。只按单层排期请查[分层候选](environments.md)。']
     for key,label in SCOPES.items():
         group = groups[key]
@@ -176,6 +177,58 @@ def execution_views(cs):
     return result
 
 
+DIMENSIONS = {
+    '数据校验': 'INV-01、02、03、05、11，核版本、内容、发布、介质及索引证明',
+    '故障未知态': '有故障时点、连续观测或 INV-10，核原操作和迟到结果',
+    '正向闭环': 'FT-E2E 系列和正文显式标记的连续业务，沿用同一批数据到最终复读',
+    '物理互斥': 'INV-04、06、07，核执行权、归属及位置',
+    '边界拒绝': '边界、输入安全、异常属性或 INV-12，核拒绝后无越权副作用',
+    '性能监控': '性能、长稳属性或 F19、F20 条款，核诊断、吞吐与资源趋势',
+}
+
+
+def dimensions(c):
+    result = set(c.fields.get('评审维度', '').split())
+    if c.id.startswith('FT-E2E-'):
+        result.add('正向闭环')
+    inv = set(c.inv)
+    if inv & {'INV-01','INV-02','INV-03','INV-05','INV-11'}:
+        result.add('数据校验')
+    if c.fault or 'INV-10' in inv:
+        result.add('故障未知态')
+    if inv & {'INV-04','INV-06','INV-07'}:
+        result.add('物理互斥')
+    if {'边界','输入安全','异常'}.intersection(c.topics) or 'INV-12' in inv:
+        result.add('边界拒绝')
+    if {'性能','长稳'}.intersection(c.topics) or any(r.startswith(('F19-', 'F20-')) for r in c.req):
+        result.add('性能监控')
+    return result
+
+
+def design_view(cs):
+    groups = {name: [] for name in (*DIMENSIONS, '待人工复核')}
+    for c in cs:
+        for name in dimensions(c) or {'待人工复核'}:
+            if name in groups:
+                groups[name].append(c)
+    rules = dict(DIMENSIONS, 待人工复核='已有属性不足以推断维度，保留在业务目录中')
+    intro = counts(cs) + '。按正文属性归类并合并显式评审维度。同一场景可多次出现，分组数量不可相加。标签仅供审查，不改变优先级、选测集合或验收状态。'
+    stats = table('维度|推导依据与检查重点|场景|含实带', (
+        (name, rules[name], str(len(group)), str(sum('T4' in c.levels for c in group)))
+        for name, group in groups.items()))
+    sections = [intro, stats, '各列按必要层列出。跨层编号在对应列重复出现，先完成可前置部分，再按正文补实带证据。']
+    for name, group in groups.items():
+        if not group:
+            continue
+        domains = defaultdict(list)
+        for c in group:
+            domains[c.path].append(c)
+        sections.append('## '+name+'\n\n'+table('业务领域|软件 T0～T2|模拟 T3|实带 T4', (
+            (read(p).splitlines()[0][2:], *('、'.join(c.link for c in cases if levels.intersection(c.levels)) or '—'
+             for levels in ({'T0','T1','T2'}, {'T3'}, {'T4'}))) for p,cases in domains.items())))
+    return page('六维评审索引', '\n\n'.join(sections))
+
+
 def views(cs):
     out = {}
     def summary(group):
@@ -187,6 +240,14 @@ def views(cs):
         (f'[{read(p).splitlines()[0][2:]}](../cases/{p.name})',
          str(sum(c.path==p for c in cs)),str(sum(c.path==p and 'T4' in c.levels for c in cs)))
         for p in paths))
+    protocol = [c for c in cs if c.path.name in {'21-scsi-protocol.md','22-ltfs-validation.md'}]
+    protocol_ids = {c.id for c in protocol}
+    business = [c for c in cs if c.id not in protocol_ids]
+    out['business-acceptance'] = page('客户业务验收', counts(business) +
+        '。按业务、故障和性能范围选择，非一次提测的必跑清单。另见[底层协议回归](protocol-regression.md)。\n\n'+summary(business))
+    out['protocol-regression'] = page('底层协议回归', counts(protocol) +
+        '。按实际验证层执行，设计条目不代表已自动化。另见[自动化映射](automation.md)。\n\n'+summary(protocol))
+    out['design-dimensions'] = design_view(cs)
     out['catalog'] = page(f'领域目录 · {len(cs)} 个主编号', index+'\n\n'+summary(cs))
     quick_ids = Quick(cs).cases()
     for key,label in [('functional','功能'),('reliability','可靠性'),('performance','性能')]:

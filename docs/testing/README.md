@@ -2,7 +2,17 @@
 
 从[产品规格](specs/functional-specification.md)（[HTML](specs/functional-specification.html)）选择需求，查[验收条件与对应场景](views/coverage.md)，再从[业务目录](views/catalog.md)进入唯一正文。设计覆盖最终交付目标。版本是否具备执行条件、缺陷和实测结论只进入计划及报告。
 
+从[六维评审索引](views/design-dimensions.md)按客户业务、数据校验、设备安全、未知结果、接口边界和运维需要查用例。各维度按软件、模拟、实带分列，跨层场景点同一编号查看分层判据。评审时可先看[发布可见性](cases/07-archive-read.md#ft-vis-01)、[在读解绑](cases/05-pool-media.md#ft-safe-01)、[超时重提](cases/16-task-recovery.md#ft-retry-01)及[元数据查询](cases/19-performance.md#ft-meta-02)。
+
+## 主线增量入口
+
+以下既有增量的代码基线为 [06c3477](https://github.com/JayTsu-sh/tape-vault/tree/06c3477d13eefbbcf81c53338b34d0ad64e45202)。[Range 写入](cases/07-archive-read.md#ft-range-01) 先用隔离 FDB 和模拟设备验证，冷续传按能力范围取证。[S3 原操作](cases/08-s3.md#ft-s3-32)、[发现与纳管](cases/02-library-lifecycle.md#ft-onb-19)、[交还](cases/02-library-lifecycle.md#ft-hof-19)、[设备故障](cases/06-media-movement.md#ha-chg-20)和[写入专项](cases/19-performance.md#perf-x-20)按各层分别选测。已有软件采样和现场记录均须核版本及证据适用性。
+
 ## 先选测试范围
+
+按角色可直接查[客户业务验收](views/business-acceptance.md)和[底层协议回归](views/protocol-regression.md)。两表合并即全量目录。协议检查仍参与需求追溯，自动化是否落地见[自动化映射](views/automation.md)。
+
+首次使用、扩容、单驱双副本、出入库及维护恢复见[客户连续业务验收](operations/hardware.md#customer-journeys)。[同卷读者退出](cases/13-scheduling.md#ft-seq-05)按 [#182](https://github.com/JayTsu-sh/tape-vault/pull/182) 合入后的等待记录核验。
 
 跨模块验收可从 [CLI 连续业务矩阵](operations/hardware.md#workflow-matrix)进入，沿同一批资源完成 EE 双向交接、跨入口修改、历史副本和介质回收，按各阶段关联原始用例与证据。
 

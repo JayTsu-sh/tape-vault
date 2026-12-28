@@ -110,6 +110,11 @@ def plan(cs, args):
             branches = '<br>'+'、'.join(params) if params else ''
             barrier = c.fields.get(point+' 屏障')
             timing_note = f'{point}<br>{barrier}' if barrier else point
+            notice = c.fields.get('环境影响','')
+            if args.tier == 'T4':
+                notice += c.fields.get('实带窗口','')
+            if notice:
+                branches += '<br>'+notice
             selected.append(f'|{c.link}|{c.title}{branches}|{timing_note}|{c.risk} · {c.topology}|{cost}|{c.evidence(args.tier)}|{later}|')
     if not quick and args.req and not selected and not skipped:
         raise ValueError('指定范围没有匹配项')

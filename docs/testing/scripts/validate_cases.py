@@ -3,7 +3,7 @@ import re
 from collections import Counter
 from catalog import ROOT, LEVELS, POINTS, TOPO, read, catalog, requirements, rows, mappings
 from generate_plan import costs
-from generate_views import views, missing
+from generate_views import views, missing, DIMENSIONS
 from render_spec_html import DST, render
 
 
@@ -16,7 +16,7 @@ WINDOWS = {
 
 
 # These combinations require the operation/topology even when their title is observational.
-MEDIA_MOVE_CASES = {'HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02'}
+MEDIA_MOVE_CASES = {'HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02', 'HA-READ-10', 'PERF-X-08', 'FT-S3-04', 'FT-IDX-03', 'FT-IO-06', 'FT-LTFS-01'}
 DUAL_DRIVE_FAULT_CASES = {'HA-COM-02', 'HA-VIP-05'}
 
 
@@ -30,16 +30,19 @@ def check_case(c):
     if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-', 'HA-CROSS-', 'FT-CROSS-03')):
         if c.topology != '跨物理库' or 'T4' not in c.levels or 'F13-004' not in c.req:
             errors.append('双库用例须绑定跨物理库拓扑、T4 实带和 F13-004')
+    if set(f.get('评审维度','').split()) - DIMENSIONS.keys():
+        errors.append('未知评审维度')
     if c.id in WINDOWS:
         points, physical = WINDOWS[c.id]
         if (c.points != points or c.levels != ['T2','T3','T4']
                 or any(c.points_at(t) != points for t in ('T2','T3'))
                 or c.points_at('T4') != physical):
             errors.append('故障窗口与约定的分层范围不符')
+    if c.id in WINDOWS or any(k.endswith(' 屏障') or k in ('注入前状态','命中证据') for k in f):
         if any(not f.get(k,'').strip() for k in ('注入前状态','命中证据')):
             errors.append('缺注入前状态或命中证据')
         barriers = {k.removesuffix(' 屏障') for k,v in f.items() if k.endswith(' 屏障') and v.strip()}
-        if barriers != set(points):
+        if barriers != set(c.points):
             errors.append('故障时点和注入屏障不匹配')
     for value, options in [(c.gate,'G0 G1 G2 G3'.split()),(c.risk,'R0 R1 R2 R3 R4'.split()),
                            (c.priority,'P0 P1 P2 P3'.split()),(c.auto,['人工','半自动','自动']),

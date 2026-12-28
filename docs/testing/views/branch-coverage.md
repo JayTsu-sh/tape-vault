@@ -2,7 +2,7 @@
 
 [测试入口](../README.md) · [设计规范](../test-design.md) · 自动生成，请修改对应来源。
 
-主场景 624 个，必要层组合 1139 个。已显式列名的 31 个主场景共 122 个参数分支。明确 M 时点 200 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
+主场景 749 个，必要层组合 1437 个。已显式列名的 40 个主场景共 156 个参数分支。明确 M 时点 227 个（按编号与时点去重）。未拆分的步骤不推算为单分支。层、参数、时点不作笛卡尔积，实际轮次按环境与计划登记。
 
 |编号|业务|必要层|时点|逐项判定的参数分支|
 |---|---|---|---|---|
@@ -13,6 +13,7 @@
 |[HA-ONB-01](../cases/02-library-lifecycle.md#ha-onb-01)|受理节点退出后跨节点查询|T1 T4|M1|见步骤|
 |[HA-ONB-03](../cases/02-library-lifecycle.md#ha-onb-03)|意图已落盘时执行服务中断|T2|M1|见步骤|
 |[HA-ONB-04](../cases/02-library-lifecycle.md#ha-onb-04)|纳管响应丢失后找回原结果|T1 T4|M6|见步骤|
+|[HA-HOF-11](../cases/02-library-lifecycle.md#ha-hof-11)|已封存交还轮接任只读核实原证明|T2 T4|M7|见步骤|
 |[HA-LOG-01](../cases/03-logical-library.md#ha-log-01)|资源修订竞争与应答丢失|T2|M6|见步骤|
 |[HA-LOG-02](../cases/03-logical-library.md#ha-log-02)|受理后划拨者退出|T1 T2|M1|见步骤|
 |[HA-LOG-03](../cases/03-logical-library.md#ha-log-03)|解绑准入与新预约竞争|T1 T2|M2|见步骤|
@@ -24,38 +25,38 @@
 |[HA-DRV-07](../cases/04-drive-changer.md#ha-drv-07)|旧 Owner 恢复|T2 T4|M7|见步骤|
 |[HA-CHG-13](../cases/04-drive-changer.md#ha-chg-13)|装载与归槽的分阶段恢复|T2 T4|M1 M2 M6 M7|见步骤|
 |[FT-POOL-10](../cases/05-pool-media.md#ft-pool-10)|介质过滤与容量告警策略边界|T0 T1|无|介质过滤与取消<br>告警开关<br>-1<br>0<br>32767<br>32768<br>非法介质与混合提交|
-|[HA-ASG-01](../cases/05-pool-media.md#ha-asg-01)|分配磁带到存储池 · 受理后尚未执行|T2 T4|M1|见步骤|
+|[HA-ASG-01](../cases/05-pool-media.md#ha-asg-01)|分配磁带到存储池 · 受理后尚未执行|T2|M1|见步骤|
 |[HA-ASG-02](../cases/05-pool-media.md#ha-asg-02)|分配磁带到存储池 · 设备命令在途时执行权切换|T2 T4|M3|见步骤|
 |[HA-ASG-03](../cases/05-pool-media.md#ha-asg-03)|分配磁带到存储池 · 设备已执行但结果未确认|T2 T4|M4|见步骤|
 |[HA-ASG-04](../cases/05-pool-media.md#ha-asg-04)|分配磁带到存储池 · 物理结果已确认但业务尚未发布|T2 T4|M5|见步骤|
-|[HA-ASG-05](../cases/05-pool-media.md#ha-asg-05)|分配磁带到存储池 · 业务已发布但客户端未收到结果|T2 T4|M6|见步骤|
+|[HA-ASG-05](../cases/05-pool-media.md#ha-asg-05)|分配磁带到存储池 · 业务已发布但客户端未收到结果|T2|M6|见步骤|
 |[HA-ASG-06](../cases/05-pool-media.md#ha-asg-06)|分配磁带到存储池 · 旧执行者恢复|T2 T4|M7|见步骤|
 |[HA-ASG-07](../cases/05-pool-media.md#ha-asg-07)|入池已预约未发令时切换执行权|T1 T2 T4|M2|见步骤|
-|[HA-FMT-01](../cases/05-pool-media.md#ha-fmt-01)|磁带初始化与 FORMAT · 受理后尚未执行|T2 T4|M1|见步骤|
+|[HA-FMT-01](../cases/05-pool-media.md#ha-fmt-01)|磁带初始化与 FORMAT · 受理后尚未执行|T2|M1|见步骤|
 |[HA-FMT-02](../cases/05-pool-media.md#ha-fmt-02)|磁带初始化与 FORMAT · 设备命令在途时执行权切换|T2 T3 T4|M3|见步骤|
 |[HA-FMT-03](../cases/05-pool-media.md#ha-fmt-03)|磁带初始化与 FORMAT · 设备已执行但结果未确认|T2 T3 T4|M4|见步骤|
 |[HA-FMT-04](../cases/05-pool-media.md#ha-fmt-04)|磁带初始化与 FORMAT · 物理结果已确认但业务尚未发布|T2 T4|M5|见步骤|
-|[HA-FMT-05](../cases/05-pool-media.md#ha-fmt-05)|磁带初始化与 FORMAT · 业务已发布但客户端未收到结果|T2 T4|M6|见步骤|
+|[HA-FMT-05](../cases/05-pool-media.md#ha-fmt-05)|磁带初始化与 FORMAT · 业务已发布但客户端未收到结果|T2|M6|见步骤|
 |[HA-FMT-06](../cases/05-pool-media.md#ha-fmt-06)|磁带初始化与 FORMAT · 旧执行者恢复|T2 T4|M7|见步骤|
 |[HA-FMT-07](../cases/05-pool-media.md#ha-fmt-07)|FORMAT 发出后执行进程崩溃|T2 T4|M3|见步骤|
 |[HA-FMT-08](../cases/05-pool-media.md#ha-fmt-08)|暂停跨任期与迟到返回|T2 T4|M3 M7|见步骤|
 |[HA-FMT-09](../cases/05-pool-media.md#ha-fmt-09)|控制网络隔离但 FC 可达|T2 T4|M3|见步骤|
 |[HA-FMT-10](../cases/05-pool-media.md#ha-fmt-10)|格式化切换期间独立驱动连续读|T2 T4|M3|见步骤|
 |[HA-FMT-11](../cases/05-pool-media.md#ha-fmt-11)|初始化已预约未发令时切换执行权|T2 T4|M2|见步骤|
-|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10)|共享 I/E 批次提交未知后继续原队列|T1 T2|M5|见步骤|
+|[HA-IE-10](../cases/06-media-movement.md#ha-ie-10)|共享 I/E 批次提交未知后继续原队列|T1 T2|M6|见步骤|
 |[FT-IEFLOW-03](../cases/06-media-movement.md#ft-ieflow-03)|物理库共享槽总量边界|T0 T1|无|0 槽<br>256 槽<br>257 槽|
-|[HA-EXP-01](../cases/06-media-movement.md#ha-exp-01)|独占 I/E 出库 · 受理后尚未执行|T2 T4|M1|见步骤|
+|[HA-EXP-01](../cases/06-media-movement.md#ha-exp-01)|独占 I/E 出库 · 受理后尚未执行|T2|M1|见步骤|
 |[HA-EXP-02](../cases/06-media-movement.md#ha-exp-02)|独占 I/E 出库 · 设备命令在途时执行权切换|T2 T4|M3|见步骤|
 |[HA-EXP-03](../cases/06-media-movement.md#ha-exp-03)|独占 I/E 出库 · 设备已执行但结果未确认|T2 T4|M4|见步骤|
 |[HA-EXP-04](../cases/06-media-movement.md#ha-exp-04)|独占 I/E 出库 · 物理结果已确认但业务尚未发布|T2 T4|M5|见步骤|
-|[HA-EXP-05](../cases/06-media-movement.md#ha-exp-05)|独占 I/E 出库 · 业务已发布但客户端未收到结果|T2 T4|M6|见步骤|
+|[HA-EXP-05](../cases/06-media-movement.md#ha-exp-05)|独占 I/E 出库 · 业务已发布但客户端未收到结果|T2|M6|见步骤|
 |[HA-EXP-06](../cases/06-media-movement.md#ha-exp-06)|独占 I/E 出库 · 旧执行者恢复|T2 T4|M7|见步骤|
 |[HA-EXP-07](../cases/06-media-movement.md#ha-exp-07)|出库已预约未发令时切换执行权|T2 T4|M2|见步骤|
-|[HA-INB-01](../cases/06-media-movement.md#ha-inb-01)|独占 I/E 原卷入库 · 受理后尚未执行|T2 T4|M1|见步骤|
+|[HA-INB-01](../cases/06-media-movement.md#ha-inb-01)|独占 I/E 原卷入库 · 受理后尚未执行|T2|M1|见步骤|
 |[HA-INB-02](../cases/06-media-movement.md#ha-inb-02)|独占 I/E 原卷入库 · 设备命令在途时执行权切换|T2 T4|M3|见步骤|
 |[HA-INB-03](../cases/06-media-movement.md#ha-inb-03)|独占 I/E 原卷入库 · 设备已执行但结果未确认|T2 T4|M4|见步骤|
 |[HA-INB-04](../cases/06-media-movement.md#ha-inb-04)|独占 I/E 原卷入库 · 物理结果已确认但业务尚未发布|T2 T4|M5|见步骤|
-|[HA-INB-05](../cases/06-media-movement.md#ha-inb-05)|独占 I/E 原卷入库 · 业务已发布但客户端未收到结果|T2 T4|M6|见步骤|
+|[HA-INB-05](../cases/06-media-movement.md#ha-inb-05)|独占 I/E 原卷入库 · 业务已发布但客户端未收到结果|T2|M6|见步骤|
 |[HA-INB-06](../cases/06-media-movement.md#ha-inb-06)|独占 I/E 原卷入库 · 旧执行者恢复|T2 T4|M7|见步骤|
 |[HA-INB-07](../cases/06-media-movement.md#ha-inb-07)|入库已预约未发令时切换执行权|T2 T4|M2|见步骤|
 |[HA-IE-01](../cases/06-media-movement.md#ha-ie-01)|共享 I/E · 预约后失权|T2 T4|M2|见步骤|
@@ -67,6 +68,9 @@
 |[FT-SLOT-01](../cases/06-media-movement.md#ft-slot-01)|末页地址报告截断|T0 T1|无|在线刷新截断<br>离线登记截断|
 |[FT-SLOT-02](../cases/06-media-movement.md#ft-slot-02)|同一 I/E 地址跨页重复|T0 T1|无|同地址同条码<br>同地址异条码|
 |[HA-SLOT-03](../cases/06-media-movement.md#ha-slot-03)|布局提交前盘点代次已变|T1 T2|M5|见步骤|
+|[HA-CHG-20](../cases/06-media-movement.md#ha-chg-20)|搬带中 88h 主机超时的原节点复核|T2 T4|M3 M4|见步骤|
+|[FT-EXP-14](../cases/06-media-movement.md#ft-exp-14)|归档或读取期间出库另一盘空闲磁带|T3 T4|无|同池写<br>同池读<br>跨池写<br>跨池读|
+|[HA-EXP-08](../cases/06-media-movement.md#ha-exp-08)|出库在途遇到文件访问与执行权切换|T2 T3 T4|M3|见步骤|
 |[HA-PUT-01](../cases/07-archive-read.md#ha-put-01)|预约已提交但尚未发令|T2 T3|M2|见步骤|
 |[HA-PUT-02](../cases/07-archive-read.md#ha-put-02)|部分正文落带后失权|T2 T3|M3|见步骤|
 |[HA-PUT-03](../cases/07-archive-read.md#ha-put-03)|正文结束但持久性未知|T2 T3 T4|M4|见步骤|
@@ -87,7 +91,7 @@
 |[HA-READ-19](../cases/07-archive-read.md#ha-read-19)|原版本冷读的分阶段恢复|T2 T3 T4|M1 M2 M4 M7|见步骤|
 |[HA-REN-02](../cases/07-archive-read.md#ha-ren-02)|子树改名的分阶段恢复|T2|M1 M2 M5 M6 M7|见步骤|
 |[HA-WRITE-01](../cases/07-archive-read.md#ha-write-01)|接收请求时崩溃|T2 T3|M1|见步骤|
-|[HA-WRITE-06](../cases/07-archive-read.md#ha-write-06)|LTFS Index 提交后 FDB 未发布|T2 T3|M5|见步骤|
+|[HA-WRITE-06](../cases/07-archive-read.md#ha-write-06)|同步索引旧路径的 S4 完成而 FDB 未发布|T2 T3|M5|见步骤|
 |[HA-WRITE-07](../cases/07-archive-read.md#ha-write-07)|发布后丢失应答的原操作核验|T2 T3|M6|见步骤|
 |[HA-WRITE-08](../cases/07-archive-read.md#ha-write-08)|客户端确认成功后断电|T2 T3 T4|M7|见步骤|
 |[HA-WRITE-09](../cases/07-archive-read.md#ha-write-09)|Owner 网络隔离但 FC 正常|T2 T3 T4|M3|见步骤|
@@ -101,6 +105,12 @@
 |[HA-WRITE-19](../cases/07-archive-read.md#ha-write-19)|覆盖后查询首次上传回执|T2 T3|M6|见步骤|
 |[HA-WRITE-20](../cases/07-archive-read.md#ha-write-20)|并发上传期间写执行者切换|T2 T3|M3|见步骤|
 |[FT-FILE-10](../cases/07-archive-read.md#ft-file-10)|同一改名任务的并发清单捕获与旧游标恢复|T1 T2|M7|见步骤|
+|[HA-RANGE-01](../cases/07-archive-read.md#ha-range-01)|段断流前后不同的重传资格|T2 T3|M1 M3|见步骤|
+|[HA-RANGE-02](../cases/07-archive-read.md#ha-range-02)|冷接管只续写已证前缀之后的区间|T2 T3|M4 M7|见步骤|
+|[HA-RANGE-03](../cases/07-archive-read.md#ha-range-03)|缺冷续传证据时保持冻结|T2 T3|M4 M7|见步骤|
+|[HA-RANGE-04](../cases/07-archive-read.md#ha-range-04)|会话取消、到期与最终提交竞争|T2 T3|M2 M5 M6|见步骤|
+|[HA-WRITE-22](../cases/07-archive-read.md#ha-write-22)|分页成员写组的封存与原组回执|T2 T3|M5 M7|见步骤|
+|[HA-WRITE-23](../cases/07-archive-read.md#ha-write-23)|未封存原组只读复核与独立任务推进|T2 T3|M3 M4 M7|见步骤|
 |[FT-S3-27](../cases/08-s3.md#ft-s3-27)|桶路由补录、退役与列举上限|T1|无|路由补录<br>退役<br>4096 桶<br>4097 桶|
 |[HA-READ-14](../cases/08-s3.md#ha-read-14)|执行端切换后按原 ETag 复核 Range 边界|T2 T3 T4|M3|见步骤|
 |[FT-S3-31](../cases/08-s3.md#ft-s3-31)|双后继提前发送前缀与末帧保护|T2|M3|见步骤|
@@ -117,7 +127,14 @@
 |[HA-HTTP-06](../cases/08-s3.md#ha-http-06)|RenameObject 成功响应丢失|T1 T2|M6|见步骤|
 |[HA-STREAM-01](../cases/08-s3.md#ha-stream-01)|末帧交付前客户端断开|T2 T3|M3|见步骤|
 |[HA-STREAM-02](../cases/08-s3.md#ha-stream-02)|末块已读但结果丢失|T2 T3|M4|见步骤|
-|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|普通 S3 PUT 结果未知后的原操作核实与条件重提交|T2 T3 T4|M1 M2 M3 M4 M5 M6 M7|见步骤|
+|[HA-S3-02](../cases/08-s3.md#ha-s3-02)|无显式操作号的 S3 PUT 结果未知后的原操作核实与条件重提交|T2 T3 T4|M1 M2 M3 M4 M5 M6 M7|见步骤|
+|[HA-S3-03](../cases/08-s3.md#ha-s3-03)|带操作号 PUT 的未决及响应丢失恢复|T2 T3 T4|M4 M6|见步骤|
+|[FT-S3-36](../cases/08-s3.md#ft-s3-36)|桶管理请求不得创建、删除或重配存储池|T1 T3|无|建桶<br>删桶<br>ACL<br>policy<br>versioning<br>notification|
+|[FT-S3-37](../cases/08-s3.md#ft-s3-37)|批量删除、对象 ACL 和标签请求保护原对象|T1 T3|无|批量删除<br>写 ACL<br>写标签<br>删除标签|
+|[FT-S3-38](../cases/08-s3.md#ft-s3-38)|带 ACL、标签或服务端加密要求的上传必须拒绝|T0 T1 T3|无|ACL<br>标签<br>服务端加密|
+|[FT-S3-39](../cases/08-s3.md#ft-s3-39)|STANDARD 与不支持存储类别的对照|T0 T3|无|默认<br>STANDARD<br>GLACIER<br>自定义|
+|[FT-S3-40](../cases/08-s3.md#ft-s3-40)|常用 SDK 默认上传与兼容配置对照|T3|无|默认低于分段阈值<br>默认超过分段阈值<br>兼容单次 PUT|
+|[FT-S3-41](../cases/08-s3.md#ft-s3-41)|匿名 S3 对 Authorization 字段的处理|T3|无|匿名<br>带签名形式字段<br>签名形式字段但缺整件摘要|
 |[FT-CACHE-03](../cases/09-fuse.md#ft-cache-03)|只读挂载与不可写缓存根|T2|无|只读挂载<br>缓存根不可写|
 |[HA-MOUNT-02](../cases/09-fuse.md#ha-mount-02)|flush 受理时断网|T2 T3|M1|见步骤|
 |[HA-MOUNT-03](../cases/09-fuse.md#ha-mount-03)|fsync 等待时执行端失权|T2 T3 T4|M3|见步骤|
@@ -131,6 +148,8 @@
 |[HA-IDX-02](../cases/10-ltfs.md#ha-idx-02)|双区写完但屏障结果未知|T2 T4|M4|见步骤|
 |[HA-IDX-03](../cases/10-ltfs.md#ha-idx-03)|整库多卷同步中取消与失权|T2 T4|M3|见步骤|
 |[HA-IDX-04](../cases/10-ltfs.md#ha-idx-04)|显式磁带同步的分阶段恢复|T2 T4|M1 M2 M5 M6 M7|见步骤|
+|[HA-IDX-05](../cases/10-ltfs.md#ha-idx-05)|多批归档后索引追平期间连续重启|T2 T3 T4|M5|见步骤|
+|[FT-REP-05](../cases/11-replication.md#ft-rep-05)|同库单驱双副本串行归档与两侧读回（2+1 盘）|T1 T3 T4|无|原生归档<br>S3 归档|
 |[HA-WRITE-13](../cases/11-replication.md#ha-write-13)|多副本发布门槛|T2 T3|M3|见步骤|
 |[HA-REP-01](../cases/11-replication.md#ha-rep-01)|快成员已持久而慢成员失权|T2 T3|M3|见步骤|
 |[HA-REP-02](../cases/11-replication.md#ha-rep-02)|成员回执未知与取消竞争|T2 T3|M4|见步骤|
@@ -143,6 +162,9 @@
 |[FT-DUAL-02](../cases/11-replication.md#ft-dual-02)|单文件一次归档至两库并按 A、B 独立读回|T1 T2 T3 T4|无|同节点<br>异节点|
 |[FT-DUAL-06](../cases/11-replication.md#ft-dual-06)|双库改名与删除的目录及引用保护|T1 T3 T4|无|改名<br>删除|
 |[HA-CROSS-04](../cases/11-replication.md#ha-cross-04)|双库成员失权与父发布前后切换|T2 T3 T4|M3 M4 M5 M6|见步骤|
+|[HA-SREP-01](../cases/11-replication.md#ha-srep-01)|单驱首份落带后服务中断，恢复第二份归档|T2 T3|M5|见步骤|
+|[HA-SREP-02](../cases/11-replication.md#ha-srep-02)|第二份副本写入期间驱动执行权切换|T2 T3 T4|M3|见步骤|
+|[HA-CROSS-06](../cases/11-replication.md#ha-cross-06)|一库自动换卷时另一库成员失权|T2 T3 T4|M3|见步骤|
 |[FT-REC-09](../cases/12-capacity-reclaim.md#ft-rec-09)|长索引历史与跨域引用阻止销毁|T1 T2 T4|无|完整长链<br>断链<br>未核旧引用<br>异域引用<br>预算不足|
 |[HA-REC-01](../cases/12-capacity-reclaim.md#ha-rec-01)|目的持久后迁移回执丢失|T2 T4|M4|见步骤|
 |[HA-REC-02](../cases/12-capacity-reclaim.md#ha-rec-02)|最终初始化前切换|T2 T4|M2|见步骤|
@@ -153,6 +175,8 @@
 |[HA-HIST-02](../cases/12-capacity-reclaim.md#ha-hist-02)|退休源引用前跨域增加引用|T1 T2|M5|见步骤|
 |[HA-CHILD-01](../cases/12-capacity-reclaim.md#ha-child-01)|子上传已提交未收到响应|T1 T2|M6|见步骤|
 |[HA-CHILD-02](../cases/12-capacity-reclaim.md#ha-child-02)|两个执行者竞争第三个后继|T1 T2|M7|见步骤|
+|[HA-CAP-01](../cases/12-capacity-reclaim.md#ha-cap-01)|自动换卷预约后执行者失权|T2 T3 T4|M2|见步骤|
+|[HA-CAP-02](../cases/12-capacity-reclaim.md#ha-cap-02)|写满后备用卷装载失败|T2 T3|M3|见步骤|
 |[FT-SEQ-03](../cases/13-scheduling.md#ft-seq-03)|单驱等待期间 B 客户端退出|T1 T2 T3 T4|无|正常完成<br>主动取消<br>TCP 断开<br>进程退出|
 |[FT-SEQ-04](../cases/13-scheduling.md#ft-seq-04)|A 写入提交与 B 退出跨越卸载决策点|T2 T3 T4|M2 M3|见步骤|
 |[FT-IO-09](../cases/13-scheduling.md#ft-io-09)|队首准入后的单次收集与 8/16 候选排序|T2 T4|无|8 候选<br>9 候选<br>16 候选<br>17 候选<br>延迟预算两侧<br>正常连续读|
@@ -161,6 +185,7 @@
 |[HA-QUEUE-02](../cases/13-scheduling.md#ha-queue-02)|卸载已完成但位置回执丢失|T2 T3|M4|见步骤|
 |[HA-QUEUE-03](../cases/13-scheduling.md#ha-queue-03)|队列准入提交后通知丢失|T1 T2|M6|见步骤|
 |[HA-QUEUE-04](../cases/13-scheduling.md#ha-queue-04)|重启后迟到唤醒与新一轮释放|T2 T3|M7|见步骤|
+|[HA-MPOOL-01](../cases/13-scheduling.md#ha-mpool-01)|双驱多池排队期间单驱故障降级|T2 T3 T4|M3|见步骤|
 |[HA-VIP-14](../cases/14-ha-fencing.md#ha-vip-14)|旧 Holder 恢复|T2 T3|M7|见步骤|
 |[HA-PR-18](../cases/14-ha-fencing.md#ha-pr-18)|交还应答丢失|T2 T4|M6|见步骤|
 |[HA-CASCADE-01](../cases/14-ha-fencing.md#ha-cascade-01)|第二次接管期间第一任恢复|T2 T3|M7|见步骤|
@@ -182,6 +207,7 @@
 |[HA-TASK-02](../cases/16-task-recovery.md#ha-task-02)|同库管理任务双向互斥与跨库并行|T1 T2|连续观测|rescan→rescan<br>rescan→reclaim<br>rescan→unassign<br>rescan→set<br>reclaim→rescan<br>reclaim→reclaim<br>reclaim→unassign<br>reclaim→set<br>unassign→rescan<br>unassign→reclaim<br>unassign→unassign<br>unassign→set<br>set→rescan<br>set→reclaim<br>set→unassign<br>set→set|
 |[HA-LOCK-01](../cases/16-task-recovery.md#ha-lock-01)|同库持锁执行端崩溃时竞争|T1 T2|M3|见步骤|
 |[HA-LOCK-02](../cases/16-task-recovery.md#ha-lock-02)|旧释放回调与后继占用竞争|T1 T2|M7|见步骤|
+|[FT-TASK-04](../cases/16-task-recovery.md#ft-task-04)|双驱回收在途取消与子任务结清|T2 T3 T4|无|源读在途<br>目标写在途<br>部分已迁移<br>子提交回执迟到<br>父任务已成功|
 |[FT-EVT-05](../cases/17-observability.md#ft-evt-05)|注入幂等与业务通知原子提交|T1|无|8192 字节<br>8193 字节<br>原样重放<br>同 ID 异参<br>零 UUID<br>未知类型<br>非对象<br>真实事件写失败|
 |[HA-WATCH-01](../cases/17-observability.md#ha-watch-01)|消费者积压后断流|T1 T2|M6|见步骤|
 |[HA-WATCH-03](../cases/17-observability.md#ha-watch-03)|重连后旧批迟到 ACK|T1 T2|M7|见步骤|
