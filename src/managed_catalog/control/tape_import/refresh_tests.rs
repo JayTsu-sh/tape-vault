@@ -8537,6 +8537,65 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap()
                         .unwrap();
                     let binding = selected.layout_binding().unwrap();
+                    let original_chunk = binding.fixture_chunk_key(0);
+                    let old = c.db.create_trx().unwrap();
+                    assert!(old.get(&original_chunk, false).await.unwrap().is_none());
+                    let old_version = old.get_read_version().await.unwrap();
+                    drop(old);
+                    assert!(
+                        matches!(c.fixture_materialize_typed_layouts(leader, route, epoch, reservation, 1, true).await, Err(CatalogError::Client(error)) if error.code() == 1021),
+                        "first original layout member must commit before lost reply"
+                    );
+                    let mut pinned = c.db.create_trx().unwrap();
+                    pinned.set_read_version(old_version);
+                    assert!(pinned.get(&original_chunk, false).await.unwrap().is_none());
+                    assert!(
+                        matches!(lookup::resolve_read_path_at(&pinned, namespace, lookup::path_components(&paths[0]).unwrap(), false).await.unwrap(), Some(ResolvedPath::File { id, .. }) if id == leader.file_id)
+                    );
+                    drop(pinned);
+                    assert!(
+                        c.db.create_trx()
+                            .unwrap()
+                            .get(&original_chunk, false)
+                            .await
+                            .unwrap()
+                            .is_some()
+                    );
+                    c.fixture_materialize_typed_layouts(
+                        leader,
+                        route,
+                        epoch,
+                        reservation,
+                        1,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                    c.fixture_activate_directory_overlay(leader, route, epoch, reservation, false)
+                        .await
+                        .unwrap();
+                    let layout_seal = c.fixture_directory_typed_layout_seal_key(leader, 0);
+                    let next_seal = c.fixture_directory_typed_layout_seal_key(leader, 1);
+                    assert!(
+                        c.fixture_materialize_typed_layouts(
+                            leader,
+                            route,
+                            epoch + 1,
+                            reservation,
+                            2,
+                            false
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert!(
+                        c.db.create_trx()
+                            .unwrap()
+                            .get(&next_seal, false)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
                     let (cold_metadata, loaded) = restarted
                         .admit_loaded_object_read(&serial, &paths[0], route, None, &[], |_| true)
                         .await
@@ -8548,6 +8607,20 @@ async fn run_body_execution(case: BodyCase) {
                     else {
                         panic!("missing published cold read target");
                     };
+                    // Only the canonical layout now exists. The original
+                    // directory identity and terminal marker are still typed.
+                    assert_eq!(
+                        body_layouts::binding_at(
+                            &c.db.create_trx().unwrap(),
+                            namespace,
+                            leader.file_id,
+                            cold_head.copy_id
+                        )
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                        Some(binding)
+                    );
                     restarted
                         .require_cold_read_layout(namespace, leader.file_id, &cold_head)
                         .await
@@ -8638,6 +8711,8 @@ async fn run_body_execution(case: BodyCase) {
                         (page, false),
                         (marker, true),
                         (digest_page, false),
+                        (layout_seal.clone(), true),
+                        (original_chunk.clone(), false),
                     ] {
                         let tr = c.db.create_trx().unwrap();
                         let raw = tr.get(&key, false).await.unwrap().unwrap().to_vec();
@@ -8649,6 +8724,28 @@ async fn run_body_execution(case: BodyCase) {
                             tr.set(&key, &changed);
                         }
                         tr.commit().await.unwrap();
+                        if key == layout_seal || key == original_chunk {
+                            assert!(
+                                c.fixture_materialize_typed_layouts(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    2,
+                                    false
+                                )
+                                .await
+                                .is_err()
+                            );
+                            assert!(
+                                c.db.create_trx()
+                                    .unwrap()
+                                    .get(&next_seal, false)
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                            );
+                        }
                         assert!(
                             restarted
                                 .resolve_active_metadata_for_route(&serial, &paths[0], route)
@@ -8703,6 +8800,33 @@ async fn run_body_execution(case: BodyCase) {
                             .await
                             .unwrap(),
                         Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    c.fixture_materialize_typed_layouts(
+                        leader,
+                        route,
+                        epoch,
+                        reservation,
+                        2,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(
+                        c.db.create_trx()
+                            .unwrap()
+                            .get(&next_seal, false)
+                            .await
+                            .unwrap()
+                            .is_some()
+                    );
+                    assert_eq!(
+                        c.list_active_children_for_route(&serial, &root_path, None, 100, route)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .items
+                            .len(),
+                        member_count
                     );
                     let mut changed_request = leader.request();
                     changed_request.expected_size += 1;

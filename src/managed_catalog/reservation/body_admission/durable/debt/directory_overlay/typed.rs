@@ -1,8 +1,57 @@
-//! Test-only typed discovery records for a complete staged directory group.
+//! Test-only typed discovery and immutable layout materialization for a sealed group.
 use super::*;
 use crate::managed_catalog::target_reference::PagedTargetReference;
 
 const DOMAIN: &[u8] = b"tape-rs/deferred-directory-typed-stage/1";
+const LAYOUT_DOMAIN: &[u8] = b"tape-rs/deferred-directory-typed-layout-member/1";
+
+fn layout_prefix(leader: &ActiveFileIntent) -> Vec<u8> {
+    [prefix(leader).as_slice(), b"l"].concat()
+}
+
+fn layout_key(leader: &ActiveFileIntent, ordinal: usize) -> Vec<u8> {
+    [
+        layout_prefix(leader).as_slice(),
+        &(ordinal as u16).to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn layout_value(leader: &ActiveFileIntent, plan: &Plan, ordinal: usize) -> Vec<u8> {
+    let payload = [
+        Sha256::digest(&plan.root).as_slice(),
+        Sha256::digest(&plan.pages[ordinal]).as_slice(),
+    ]
+    .concat();
+    seal(LAYOUT_DOMAIN, &layout_key(leader, ordinal), &payload)
+}
+
+/// The original group remains visible through its typed locators. A sealed
+/// prefix identifies exactly which members now have all four canonical layout
+/// rows; no unsealed canonical row may take their place.
+async fn layout_progress_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+    plan: &Plan,
+) -> Result<usize> {
+    let rows = read_page(
+        tr,
+        &layout_prefix(leader),
+        None,
+        plan.pages.len() + 1,
+        false,
+    )
+    .await?;
+    if rows.next.is_some() || rows.items.len() > plan.pages.len() {
+        return Err(CatalogError::Corrupt("分页原布局物化成员数不同"));
+    }
+    for (ordinal, (key, value)) in rows.items.iter().enumerate() {
+        if *key != layout_key(leader, ordinal) || *value != layout_value(leader, plan, ordinal) {
+            return Err(CatalogError::Corrupt("分页原布局物化封印不同"));
+        }
+    }
+    Ok(rows.items.len())
+}
 
 fn state_key(leader: &ActiveFileIntent) -> Vec<u8> {
     [prefix(leader).as_slice(), b"t"].concat()
@@ -25,6 +74,8 @@ fn state_value(leader: &ActiveFileIntent, root: &[u8], phase: Phase) -> Vec<u8> 
 pub(super) struct References {
     plan: Plan,
     phase: Phase,
+    layout_progress: usize,
+    // Existing typed locators plus any exactly materialized layout rows.
     pub(super) rows: Vec<Rows>,
 }
 
@@ -66,6 +117,13 @@ pub(super) async fn existing_at(
     members: &[(DurableBodyEvidence, IndexDebt)],
 ) -> Result<Option<References>> {
     let Some(raw) = tr.get(&state_key(leader), false).await? else {
+        if !read_page(tr, &layout_prefix(leader), None, 1, false)
+            .await?
+            .items
+            .is_empty()
+        {
+            return Err(CatalogError::Corrupt("分页原布局物化缺少定位登记"));
+        }
         return Ok(None);
     };
     let staged = Plan::staged_at(tr, leader)
@@ -90,7 +148,15 @@ pub(super) async fn existing_at(
     // Typed readers have no shadow materializer; any such rows are conflicting
     // evidence even after the marker.
     materialization::require_no_orphan_at(tr, leader).await?;
-    let rows = expected_rows(leader, members, &staged)?;
+    let layout_progress = layout_progress_at(tr, leader, &staged).await?;
+    if phase != Phase::Published && layout_progress != 0 {
+        return Err(CatalogError::Corrupt("分页原布局物化缺少原可见标记"));
+    }
+    let mut rows = expected_rows(leader, members, &staged)?;
+    for (ordinal, (proof, debt)) in members[..layout_progress].iter().enumerate() {
+        let source = DeferredBodySource::from_evidence(proof, debt)?;
+        rows[ordinal].extend(body_layouts::fixture_deferred_layout_rows(&source)?);
+    }
     let peers = rows.iter().flatten().collect::<Vec<_>>();
     for batch in peers.chunks(8) {
         let mut pending = Vec::with_capacity(batch.len());
@@ -108,6 +174,7 @@ pub(super) async fn existing_at(
     Ok(Some(References {
         plan: staged,
         phase,
+        layout_progress,
         rows,
     }))
 }
@@ -129,13 +196,94 @@ impl References {
 }
 
 pub(super) async fn require_untyped_at(tr: &Transaction, leader: &ActiveFileIntent) -> Result<()> {
-    if tr.get(&state_key(leader), false).await?.is_some() {
+    if tr.get(&state_key(leader), false).await?.is_some()
+        || !read_page(tr, &layout_prefix(leader), None, 1, false)
+            .await?
+            .items
+            .is_empty()
+    {
         return Err(CatalogError::Incomplete);
     }
     Ok(())
 }
 
 impl ManagedCatalog {
+    pub(in crate::managed_catalog) fn fixture_directory_typed_layout_seal_key(
+        &self,
+        leader: &ActiveFileIntent,
+        ordinal: usize,
+    ) -> Vec<u8> {
+        layout_key(leader, ordinal)
+    }
+
+    /// Install the exact canonical layout rows of one additional published
+    /// member and its original seal in the same transaction. Directory edges,
+    /// receipts, terminal and original reservations remain typed until their
+    /// separate settlement/compatibility contract is available.
+    pub(in crate::managed_catalog) async fn fixture_materialize_typed_layouts(
+        &self,
+        leader: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: crate::scsi::reservation::ReservationKey,
+        count: usize,
+        lose_reply: bool,
+    ) -> Result<()> {
+        if count == 0 || count > super::super::super::super::MAX_PAGED_GROUP_FILES {
+            return Err(CatalogError::Invalid("分页原布局物化成员数超限"));
+        }
+        for ordinal in 0..count {
+            self.db
+                .run(|tr, _| async move {
+                    tr.set_option(foundationdb::options::TransactionOption::Timeout(4000))?;
+                    tr.set_option(foundationdb::options::TransactionOption::RetryLimit(3))?;
+                    let result = async {
+                        // Reuse the full original publication validation, including
+                        // current writer, exact claims and previously sealed rows.
+                        let plan = prepare_at(&tr, leader, route, epoch, reservation).await?;
+                        if count > plan.pages.len() {
+                            return Err(CatalogError::Invalid("分页原布局物化成员数超限"));
+                        }
+                        let members = load_ordered_group(&tr, leader)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        let references = existing_at(&tr, leader, &members)
+                            .await?
+                            .ok_or(CatalogError::Incomplete)?;
+                        references.require_plan(&plan)?;
+                        if references.phase != Phase::Published {
+                            return Err(CatalogError::Incomplete);
+                        }
+                        if ordinal < references.layout_progress {
+                            return Ok(());
+                        }
+                        if ordinal != references.layout_progress {
+                            return Err(CatalogError::Corrupt("分页原布局物化成员次序不同"));
+                        }
+                        let (proof, debt) = &members[ordinal];
+                        let source = DeferredBodySource::from_evidence(proof, debt)?;
+                        for (key, value) in body_layouts::fixture_deferred_layout_rows(&source)? {
+                            tr.set(&key, &value);
+                        }
+                        tr.set(
+                            &layout_key(leader, ordinal),
+                            &layout_value(leader, &plan, ordinal),
+                        );
+                        Ok(())
+                    }
+                    .await;
+                    requests::retry_result(result)
+                })
+                .await??;
+        }
+        if lose_reply {
+            return Err(CatalogError::Client(foundationdb::FdbError::from_code(
+                1021,
+            )));
+        }
+        Ok(())
+    }
+
     /// No live canonical rows; stage the bounded complete locator set in one
     /// transaction after all original member pages are durable.
     pub(in crate::managed_catalog) async fn fixture_stage_directory_references(
@@ -287,6 +435,7 @@ async fn verify_member_at(
     plan: &Plan,
     ordinal: usize,
     references: &Rows,
+    layout_materialized: bool,
     window: RequestWindow,
 ) -> Result<ReadMember> {
     let original = &proof.admission.original;
@@ -344,7 +493,11 @@ async fn verify_member_at(
     let binding = body_layouts::deferred_layout_at(
         tr,
         &source,
-        body_layouts::DeferredLayoutAction::CheckStage,
+        if layout_materialized {
+            body_layouts::DeferredLayoutAction::Require
+        } else {
+            body_layouts::DeferredLayoutAction::CheckStage
+        },
     )
     .await?;
     let digests = body_layouts::load_deferred_digests_at(tr, &binding).await?;
@@ -358,25 +511,30 @@ async fn verify_member_at(
     if encode_page(leader, ordinal, &rows)? != plan.pages[ordinal] {
         return Err(CatalogError::Corrupt("分页成员原始目录页内容不同"));
     }
-    for (key, _) in &rows {
+    let chunk_key = binding.fixture_chunk_key(0);
+    let mut layout_chunk = None;
+    for (key, captured) in &rows {
         let expected = references
             .iter()
             .find(|(reference_key, _)| reference_key == key)
             .map(|(_, raw)| raw.as_slice());
-        if tr.get(key, false).await?.as_deref() != expected {
+        let actual = tr.get(key, false).await?;
+        if actual.as_deref() != expected {
             return Err(CatalogError::Corrupt("分页成员原目录键冲突"));
+        }
+        if *key == chunk_key {
+            layout_chunk = Some(if layout_materialized {
+                actual.ok_or(CatalogError::Incomplete)?.to_vec()
+            } else {
+                captured.clone()
+            });
         }
     }
     let (expected_binding, layout) = CopyLayoutBinding::from_deferred(&source)?;
     if expected_binding != binding {
         return Err(CatalogError::Corrupt("分页正文布局绑定不同"));
     }
-    let chunk_key = binding.fixture_chunk_key(0);
-    let layout_chunk = rows
-        .into_iter()
-        .find(|(key, _)| *key == chunk_key)
-        .map(|(_, value)| value)
-        .ok_or(CatalogError::Incomplete)?;
+    let layout_chunk = layout_chunk.ok_or(CatalogError::Incomplete)?;
     let object_metadata = object_metadata::read_at(tr, ns, receipt.metadata_digest).await?;
     Ok(ReadMember {
         binding,
@@ -467,6 +625,7 @@ async fn read_group_inner(
                 &plan,
                 ordinal,
                 &references.rows[ordinal],
+                ordinal < references.layout_progress,
                 window,
             ));
         }

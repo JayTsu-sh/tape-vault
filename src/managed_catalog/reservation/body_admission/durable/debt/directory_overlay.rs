@@ -1,7 +1,8 @@
 //! Isolated experiment: immutable new-file mutations under one visibility marker.
-//! Projected rows only exist in an uncommitted reader transaction. No public
-//! service entry, live canonical writes, implicit parents, overwrite or replicas.
-//! Post-marker materialization is confined to a versioned shadow key space.
+//! Projected rows only exist in an uncommitted reader transaction. Typed
+//! test readers also discover the original group through existing locators.
+//! Post-marker layout materialization can install exact canonical layout rows;
+//! other canonical rows remain confined to the separate shadow experiment.
 use super::*;
 mod materialization;
 pub(in crate::managed_catalog) mod typed;
