@@ -19,6 +19,7 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     session: std::cell::Cell<u64>,
     mutations_allowed: std::cell::Cell<bool>,
     recovery_barrier_allowed: std::cell::Cell<bool>,
+    recovery_record_allowed: std::cell::Cell<Option<(usize, [u8; 32])>>,
     failed: std::cell::Cell<bool>,
 }
 
@@ -43,6 +44,7 @@ impl<'a> SharedCheckpointTransport<'a> {
             session: std::cell::Cell::new(session),
             mutations_allowed: std::cell::Cell::new(false),
             recovery_barrier_allowed: std::cell::Cell::new(false),
+            recovery_record_allowed: std::cell::Cell::new(None),
             failed: std::cell::Cell::new(false),
         };
         transport.check()?;
@@ -70,7 +72,25 @@ impl<'a> SharedCheckpointTransport<'a> {
     /// verification. No new index command is authorized by this permission.
     pub(in crate::managed_catalog) fn permit_recovery_body_barrier(&self) -> TapeResult<()> {
         self.check()?;
-        if self.mutations_allowed.get() || self.recovery_barrier_allowed.replace(true) {
+        if self.mutations_allowed.get()
+            || self.recovery_record_allowed.get().is_some()
+            || self.recovery_barrier_allowed.replace(true)
+        {
+            self.failed.set(true);
+            return Err(Self::lost());
+        }
+        Ok(())
+    }
+
+    pub(super) fn permit_recovery_record(&self, size: usize, sha: [u8; 32]) -> TapeResult<()> {
+        self.check()?;
+        if self.mutations_allowed.get()
+            || self.recovery_barrier_allowed.get()
+            || self
+                .recovery_record_allowed
+                .replace(Some((size, sha)))
+                .is_some()
+        {
             self.failed.set(true);
             return Err(Self::lost());
         }
@@ -96,7 +116,13 @@ impl<'a> SharedCheckpointTransport<'a> {
             && !self.mutations_allowed.get()
             && cdb == crate::scsi::cdb::write_filemarks(0)
             && self.recovery_barrier_allowed.replace(false);
-        if (mutation && !self.mutations_allowed.get() && !original_barrier)
+        let original_record = op == WRITE_6
+            && !self.mutations_allowed.get()
+            && self
+                .recovery_record_allowed
+                .get()
+                .is_some_and(|(size, _)| cdb == crate::scsi::cdb::write_6(false, size as u32));
+        if (mutation && !self.mutations_allowed.get() && !original_barrier && !original_record)
             || (!mutation
                 && !matches!(
                     op,
@@ -179,6 +205,12 @@ impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
         cdb: &[u8],
         timeout: u32,
     ) -> TapeResult<crate::scsi::device::ScsiResult> {
+        if self.recovery_record_allowed.get().is_some()
+            && cdb.first() == Some(&crate::scsi::cdb::opcode::WRITE_6)
+        {
+            self.failed.set(true);
+            return Err(Self::lost());
+        }
         self.invoke(cdb, || self.device.execute_no_data(cdb, timeout))
     }
     fn execute_read(
@@ -187,6 +219,12 @@ impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
         bytes: &mut [u8],
         timeout: u32,
     ) -> TapeResult<crate::scsi::device::ScsiResult> {
+        if self.recovery_record_allowed.get().is_some()
+            && cdb.first() == Some(&crate::scsi::cdb::opcode::WRITE_6)
+        {
+            self.failed.set(true);
+            return Err(Self::lost());
+        }
         self.invoke(cdb, || self.device.execute_read(cdb, bytes, timeout))
     }
     fn execute_write(
@@ -195,7 +233,19 @@ impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
         bytes: &[u8],
         timeout: u32,
     ) -> TapeResult<crate::scsi::device::ScsiResult> {
-        self.invoke(cdb, || self.device.execute_write(cdb, bytes, timeout))
+        let allowed = self.recovery_record_allowed.get();
+        if let Some((size, sha)) = allowed {
+            if bytes.len() != size
+                || <[u8; 32]>::from(Sha256::digest(bytes)) != sha
+                || cdb != crate::scsi::cdb::write_6(false, size as u32)
+            {
+                self.failed.set(true);
+                return Err(Self::lost());
+            }
+        }
+        let result = self.invoke(cdb, || self.device.execute_write(cdb, bytes, timeout));
+        self.recovery_record_allowed.set(None);
+        result
     }
     fn identity(&self) -> &str {
         self.device.identity()

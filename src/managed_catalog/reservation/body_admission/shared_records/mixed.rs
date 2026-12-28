@@ -399,6 +399,14 @@ async fn require_no_execution_at(
         .await?
         .is_some()
         || tr.get(&shared.phase_key(b"body/"), false).await?.is_some()
+        || tr
+            .get(&shared.phase_key(b"suffix-issued/"), false)
+            .await?
+            .is_some()
+        || !read_page(tr, &shared.phase_key(b"suffix-history/"), None, 1, false)
+            .await?
+            .items
+            .is_empty()
     {
         return Err(CatalogError::PoolBusy);
     }
@@ -1550,6 +1558,34 @@ async fn unregistered_source_at(
         return Err(CatalogError::PoolBusy);
     }
     deferred_debt::Debt::require_absent_at(tr, &mixed.shared).await?;
+    if let Some(raw) = tr
+        .get(&mixed.shared.phase_key(b"suffix-issued/"), false)
+        .await?
+    {
+        let (issued_epoch, issued_key, _) = suffix_issue_decode(&mixed, &issue, &raw)?;
+        if issued_epoch > epoch
+            || (issued_epoch == epoch && issued_key != key)
+            || tr
+                .get(&suffix_history_key(&mixed, issued_epoch), false)
+                .await?
+                .as_deref()
+                != Some(raw.as_ref())
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+    } else if !read_page(
+        tr,
+        &mixed.shared.phase_key(b"suffix-history/"),
+        None,
+        1,
+        false,
+    )
+    .await?
+    .items
+    .is_empty()
+    {
+        return Err(CatalogError::Corrupt("混合原后缀尝试没有活动发令证明"));
+    }
     Ok((mixed, issue))
 }
 
@@ -1755,5 +1791,225 @@ impl ManagedCatalog {
             .map_err(tape)?;
         witness.check().map_err(tape)?;
         Ok(result)
+    }
+}
+
+fn suffix_history_key(original: &MixedReservation, epoch: u64) -> Vec<u8> {
+    let mut key = original.shared.phase_key(b"suffix-history/");
+    key.extend_from_slice(&epoch.to_be_bytes());
+    key
+}
+
+/// Original-only suffix issue. One attempt's authority is bound to the
+/// observed physical record boundary, writer round and PR. An unsuccessful
+/// attempt may be superseded only by a newer writer after cold verification.
+fn suffix_issue_value(
+    original: &MixedReservation,
+    issue: &[u8],
+    epoch: u64,
+    key: crate::scsi::reservation::ReservationKey,
+    end: u64,
+) -> Vec<u8> {
+    let mut raw = [
+        b"MSR1".as_slice(),
+        &original.shared.fingerprint(),
+        Sha256::digest(issue).as_slice(),
+        &epoch.to_be_bytes(),
+        &key.0.to_be_bytes(),
+        &end.to_be_bytes(),
+    ]
+    .concat();
+    let seal = Sha256::new()
+        .chain_update(b"tape-rs/mixed-suffix-issue/1")
+        .chain_update(original.shared.phase_key(b"suffix-issued/"))
+        .chain_update(&raw)
+        .finalize();
+    raw.extend_from_slice(&seal);
+    raw
+}
+
+fn suffix_issue_decode(
+    original: &MixedReservation,
+    issue: &[u8],
+    raw: &[u8],
+) -> Result<(u64, crate::scsi::reservation::ReservationKey, u64)> {
+    let corrupt = || CatalogError::Corrupt("混合原后缀发令证明不同");
+    if raw.len() != 124 {
+        return Err(corrupt());
+    }
+    let epoch = u64::from_be_bytes(raw[68..76].try_into().expect("length"));
+    let key = crate::scsi::reservation::ReservationKey(u64::from_be_bytes(
+        raw[76..84].try_into().expect("length"),
+    ));
+    let end = u64::from_be_bytes(raw[84..92].try_into().expect("length"));
+    if end < original.shared.plan().start_block()
+        || end >= original.shared.plan().end_block()
+        || suffix_issue_value(original, issue, epoch, key, end) != raw
+    {
+        return Err(corrupt());
+    }
+    Ok((epoch, key, end))
+}
+
+impl ManagedCatalog {
+    /// Resume only an exact original physical record suffix. The caller
+    /// retains the bounded missing record bytes; no server-side durable
+    /// body is created. Fresh physical verification precedes every issue.
+    pub(crate) async fn resume_partial_mixed_shared_group(
+        &self,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: crate::scsi::reservation::ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        suffix: &[&[u8]],
+    ) -> TapeResult<Vec<PublishOutcome>> {
+        // The partial suffix adapter currently requires a positive medium
+        // mutation witness across the cold inspection and each remaining
+        // WRITE. Other guarded checkpoint transports may use different
+        // physical evidence, which needs independent suffix qualification.
+        if !device.supports_single_medium_mutation() || device.medium_change_token().is_none() {
+            return Err(TapeError::ReadIntegrity("混合后缀恢复缺少正向介质变化证明"));
+        }
+        let tape = |e: CatalogError| TapeError::Catalog(e.to_string());
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let (original, issue) =
+            unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                .await
+                .map_err(tape)?;
+        drop(tr);
+        let transport = super::deferred_checkpoint::SharedCheckpointTransport::new(device)?;
+        let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
+        let (prior, bodies, start) = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (fresh, saved_issue) =
+                unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if saved_issue != issue
+                || fresh.shared.fingerprint() != original.shared.fingerprint()
+                || fresh.ordinary.published != original.ordinary.published
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原后缀来源改变"));
+            }
+            let (base, prior, bodies, end, source, view) = fresh
+                .ordinary
+                .recovery_prefix_at(&tr, &mut mounted)
+                .await?
+                .into_parts();
+            if base != fresh.shared.plan().index()
+                || end != fresh.shared.plan().start_block()
+                || source != fresh.ordinary.published.source_proof()
+                || view != fresh.ordinary.published.after_view()
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原普通前沿不同"));
+            }
+            (prior, bodies, fresh.ordinary.admissions[0].start_block)
+        };
+        let (mut witness, end) = mounted.verify_partial_mixed_body(
+            original.shared.plan(),
+            original.shared.proof(),
+            &prior,
+            start,
+            &bodies,
+            suffix,
+        )?;
+        let issue_key = original.shared.phase_key(b"suffix-issued/");
+        let attempt = suffix_issue_value(&original, &issue, epoch, key, end);
+        {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (fresh, saved_issue) =
+                unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if saved_issue != issue
+                || fresh.shared.fingerprint() != original.shared.fingerprint()
+                || fresh.ordinary.published != original.ordinary.published
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原后缀发令来源改变"));
+            }
+            if let Some(old) = tr
+                .get(&issue_key, false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(tape)?
+            {
+                let (old_epoch, _, old_end) =
+                    suffix_issue_decode(&original, &issue, &old).map_err(tape)?;
+                if old_epoch >= epoch || old_end > end {
+                    return Err(TapeError::ReadIntegrity("混合恢复原后缀尝试需新执行者复核"));
+                }
+            }
+            let history = suffix_history_key(&original, epoch);
+            if tr
+                .get(&history, false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(tape)?
+                .is_some()
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原后缀历史已经存在"));
+            }
+            witness.check(&transport)?;
+            tr.set(&history, &attempt);
+            tr.set(&issue_key, &attempt);
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+        }
+        let records = original.shared.proof().records();
+        let offset = (end - original.shared.plan().start_block()) as usize;
+        for (bytes, &(size, digest)) in suffix.iter().zip(&records[offset..]) {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(tape)?;
+            let (fresh, saved_issue) =
+                unregistered_source_at(&tr, namespace, volume, group, route, epoch, key)
+                    .await
+                    .map_err(tape)?;
+            if saved_issue != issue
+                || fresh.shared.fingerprint() != original.shared.fingerprint()
+                || fresh.ordinary.published != original.ordinary.published
+                || tr
+                    .get(&issue_key, false)
+                    .await
+                    .map_err(CatalogError::from)
+                    .map_err(tape)?
+                    .as_deref()
+                    != Some(attempt.as_slice())
+            {
+                return Err(TapeError::ReadIntegrity("混合恢复原后缀执行来源改变"));
+            }
+            witness.check(&transport)?;
+            transport.permit_recovery_record(size, digest)?;
+            mounted.write_recovered_mixed_record(&mut witness, bytes)?;
+        }
+        // Reopen under the same live owner and re-read the actual exact full
+        // original body. Reuse the one original WFM0/registration/publication
+        // path; never publish from a successful suffix WRITE alone.
+        drop(mounted);
+        drop(transport);
+        self.recover_unregistered_mixed_shared_group(
+            namespace, volume, group, route, epoch, key, device,
+        )
+        .await
     }
 }

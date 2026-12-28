@@ -5813,7 +5813,7 @@ impl<'a> LtfsVolume<'a> {
         proof: &crate::managed_catalog::shared_records::SharedRecordProof,
         eod: u64,
     ) -> Result<SharedBodyEnd> {
-        self.verify_combined_checkpoint_body(plan, proof, eod, None, None)
+        self.verify_combined_checkpoint_body(plan, proof, eod, None, None, None)
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -5825,7 +5825,7 @@ impl<'a> LtfsVolume<'a> {
         start: u64,
         ordinary: &[(Extent, [u8; 32])],
     ) -> Result<SharedBodyEnd> {
-        self.verify_combined_checkpoint_body(plan, proof, eod, Some((start, ordinary)), None)
+        self.verify_combined_checkpoint_body(plan, proof, eod, Some((start, ordinary)), None, None)
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -5836,6 +5836,7 @@ impl<'a> LtfsVolume<'a> {
         eod: u64,
         prefix: Option<(u64, &[(Extent, [u8; 32])])>,
         recovered_hashes: Option<&mut Vec<(Md5, Sha256)>>,
+        suffix: Option<&[&[u8]]>,
     ) -> Result<SharedBodyEnd> {
         let reservation = self.shared_recovery_reservation()?;
         let guard = self.deferred_shared_issue_guard()?;
@@ -5850,7 +5851,8 @@ impl<'a> LtfsVolume<'a> {
             || self.label.data_partition != plan.index().location.partition
             || self.block_size as usize != crate::tape::commands::BATCH_RECORD_BYTES
             || self.recovery.dp.eod != eod
-            || eod < plan.end_block()
+            || (suffix.is_none() && eod < plan.end_block())
+            || (suffix.is_some() && (eod < plan.start_block() || eod >= plan.end_block()))
         {
             return Err(TapeError::ReadIntegrity("共享接管物理卷或卷尾不同"));
         }
@@ -5902,10 +5904,28 @@ impl<'a> LtfsVolume<'a> {
         let mut member_md5 = recovered_hashes
             .as_ref()
             .map(|_| vec![Md5::new(); plan.members().len()]);
+        let present = if let Some(suffix) = suffix {
+            let present = (eod - plan.start_block()) as usize;
+            if proof.records().len().checked_sub(present) != Some(suffix.len()) {
+                return Err(TapeError::ReadIntegrity("混合共享恢复缺失记录数量不同"));
+            }
+            present
+        } else {
+            proof.records().len()
+        };
         for (offset, (size, digest)) in proof.records().iter().enumerate() {
-            let bytes = &mut buffer.as_mut_slice()[..*size];
-            drive.deferred_read_record(bytes)?;
-            drive.deferred_position(1, plan.start_block() + offset as u64 + 1)?;
+            let bytes = if offset < present {
+                let bytes = &mut buffer.as_mut_slice()[..*size];
+                drive.deferred_read_record(bytes)?;
+                drive.deferred_position(1, plan.start_block() + offset as u64 + 1)?;
+                &*bytes
+            } else {
+                let bytes = suffix.expect("partial suffix")[offset - present];
+                if bytes.len() != *size {
+                    return Err(TapeError::ReadIntegrity("混合共享恢复缺失记录长度不同"));
+                }
+                bytes
+            };
             if <[u8; 32]>::from(Sha256::digest(&*bytes)) != *digest {
                 return Err(TapeError::ReadIntegrity("共享接管原正文记录摘要不同"));
             }
@@ -5966,6 +5986,93 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn verify_partial_mixed_body(
+        &self,
+        plan: &crate::managed_catalog::shared_records::SharedRecordPlan,
+        proof: &crate::managed_catalog::shared_records::SharedRecordProof,
+        prior: &LtfsIndex,
+        start: u64,
+        ordinary: &[(Extent, [u8; 32])],
+        suffix: &[&[u8]],
+    ) -> Result<(SharedBodyEnd, u64)> {
+        let physical = crate::managed_catalog::ActiveIndexIdentity::from(
+            self.verified_deferred_recovery_index_construct()?,
+        );
+        let last = self
+            .recovery
+            .dp
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("混合恢复缺少原 DP"))?;
+        if physical != plan.index()
+            || self.dirty
+            || self.deferred_recovery.is_some()
+            || self.recovery.dp.tail != recovery::TailKind::UnindexedData
+            || self.recovery.restricted_reason().is_some()
+            || !self.recovery.chain_ok
+            || self.recovery.ip_ahead()
+            || !self.index.unknown_elements.is_empty()
+            || self
+                .index
+                .volume_lock_state
+                .as_deref()
+                .is_some_and(|v| v != "unlocked")
+            || last.end_block.checked_add(1) != Some(start)
+            || prior.volume_uuid != self.index.volume_uuid
+            || prior.generation != self.index.generation
+            || prior.self_location != self.index.self_location
+            || prior
+                .highest_file_uid
+                .checked_add(plan.members().len() as u64)
+                .is_none()
+        {
+            return Err(TapeError::ReadIntegrity("混合恢复部分正文原索引不同"));
+        }
+        for member in plan.members() {
+            let path = member
+                .intent()
+                .ltfs_path()
+                .map_err(|e| TapeError::Catalog(e.to_string()))?;
+            let (parent, _) = path
+                .rsplit_once('/')
+                .ok_or(TapeError::ReadIntegrity("混合共享原父目录缺失"))?;
+            if self.index.find_directory(parent).is_none() || prior.find_file(&path).is_some() {
+                return Err(TapeError::ReadIntegrity("混合共享原目标不同"));
+            }
+        }
+        let end = self.p1_write_head;
+        let witness = self.verify_combined_checkpoint_body(
+            plan,
+            proof,
+            end,
+            Some((start, ordinary)),
+            None,
+            Some(suffix),
+        )?;
+        Ok((witness, end))
+    }
+
+    #[cfg(all(feature = "fdb", test))]
+    pub(crate) fn write_recovered_mixed_record(
+        &self,
+        witness: &mut SharedBodyEnd,
+        bytes: &[u8],
+    ) -> Result<()> {
+        witness.check(self.device)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, witness.reservation)?;
+        self.drive.deferred_position(1, witness.end_block)?;
+        witness.check(self.device)?;
+        self.drive.deferred_write_record(bytes)?;
+        witness.advance(self.device, crate::scsi::cdb::opcode::WRITE_6)?;
+        witness.end_block = witness
+            .end_block
+            .checked_add(1)
+            .ok_or(TapeError::ReadIntegrity("混合恢复卷尾溢出"))?;
+        self.drive.deferred_position(1, witness.end_block)?;
+        witness.check(self.device)
+    }
+
     /// Rebuild only the original unregistered working directory from its
     /// sealed issue time and verified physical hashes. The caller must renew
     /// FDB authority before allowing the original WFM0 on its strict transport.
@@ -6021,6 +6128,7 @@ impl<'a> LtfsVolume<'a> {
             plan.end_block(),
             Some((start, ordinary)),
             Some(&mut hashes),
+            None,
         )?;
         if hashes.len() != plan.members().len() {
             return Err(TapeError::ReadIntegrity("混合共享恢复原成员摘要缺失"));
@@ -6165,8 +6273,14 @@ impl<'a> LtfsVolume<'a> {
         if ip_data {
             return Err(TapeError::ReadIntegrity("共享接管目录包含 IP 正文"));
         }
-        let witness =
-            self.verify_combined_checkpoint_body(plan, proof, plan.end_block(), prefix, None)?;
+        let witness = self.verify_combined_checkpoint_body(
+            plan,
+            proof,
+            plan.end_block(),
+            prefix,
+            None,
+            None,
+        )?;
         witness.check(self.device)?;
         self.working = working;
         self.writable = true;
