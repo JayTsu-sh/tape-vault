@@ -47,7 +47,8 @@ fn plan_version(plan: &DeferredCheckpointDescription) -> u8 {
 }
 
 fn require_plan(prefix: &PagedPrefixProof, plan: &DeferredCheckpointDescription) -> Result<()> {
-    if prefix.group_count < 2
+    if (prefix.group_count < 2 && !prefix.has_shared)
+        || prefix.group_count == 0
         || prefix.files == 0
         || plan.source_proof != prefix.source_proof
         || plan.after_view != prefix.after
@@ -376,7 +377,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_sha
     else {
         return Ok(false);
     };
-    if !prefix.has_shared || prefix.group_count < 2 {
+    if !prefix.has_shared || prefix.group_count == 0 {
         return Err(bad());
     }
     require_retired_position_at(tr, &prefix, ordinal).await?;
@@ -428,7 +429,11 @@ pub(super) async fn require_history_at(
     expected: &active_volume::DeferredCheckpointHistory,
 ) -> Result<bool> {
     let (prefix, position) = paged::checkpoint_prefix_for_member_at(tr, original).await?;
-    if position != 0 || prefix.first_leader != *original || prefix.group_count < 2 {
+    if position != 0
+        || prefix.first_leader != *original
+        || (prefix.group_count < 2 && !prefix.has_shared)
+        || prefix.group_count == 0
+    {
         return Err(bad());
     }
     let issued = issued_at(tr, &prefix).await?.ok_or_else(bad)?;
@@ -532,21 +537,34 @@ impl ManagedCatalog {
                 history.operation,
                 super::super::super::SUBTYPE,
             );
-            let raw = tr
+            let leader = if let Some(raw) = tr
                 .get(&original_key, false)
                 .await
                 .map_err(CatalogError::from)
                 .map_err(catalog)?
-                .ok_or_else(|| catalog(bad()))?;
-            let evidence = DurableBodyEvidence::decode_for_key(
-                history.namespace,
-                base.volume_uuid,
-                history.request_epoch,
-                history.operation,
-                &raw,
-            )
-            .map_err(catalog)?;
-            let leader = &evidence.admission.original;
+            {
+                DurableBodyEvidence::decode_for_key(
+                    history.namespace,
+                    base.volume_uuid,
+                    history.request_epoch,
+                    history.operation,
+                    &raw,
+                )
+                .map_err(catalog)?
+                .admission
+                .original
+            } else {
+                super::super::super::super::shared_records::load_original_member_identity_at(
+                    &tr,
+                    history.namespace,
+                    base.volume_uuid,
+                    history.request_epoch,
+                    history.operation,
+                )
+                .await
+                .map_err(catalog)?
+            };
+            let leader = &leader;
             let (prefix, ordinal) = paged::checkpoint_prefix_for_member_at(&tr, leader)
                 .await
                 .map_err(catalog)?;

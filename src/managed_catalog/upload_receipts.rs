@@ -315,6 +315,7 @@ impl ManagedCatalog {
         let version = match requests::reservation_terminal_result(&terminal, &intent.fingerprint())?
         {
             PublishOutcome::AlreadyApplied(version) => version,
+            PublishOutcome::AttemptDiscarded => return Ok(UploadReceiptOutcome::Unconfirmed),
             result => return Ok(UploadReceiptOutcome::Rejected(result)),
         };
         let key = record_key(namespace, intent.request_epoch, intent.operation_id);

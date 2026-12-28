@@ -435,7 +435,32 @@ pub(super) async fn require_optional_history_at(
         history.operation,
         super::super::SUBTYPE,
     );
-    let proof = tr.get(&key, false).await?.ok_or_else(bad)?;
+    let Some(proof) = tr.get(&key, false).await? else {
+        // A common checkpoint can be anchored by the exact first shared
+        // original, whose durable proof is stored in SRD rather than typed Q.
+        if !valid_plan_encoding(raw)
+            || !matches!(raw.get(32), Some(&COMMON_VERSION | &COMMON_DP_ONLY_VERSION))
+        {
+            return Err(bad());
+        }
+        let leader = super::super::super::shared_records::load_original_member_identity_at(
+            tr,
+            history.namespace,
+            history.index.volume_uuid,
+            history.request_epoch,
+            history.operation,
+        )
+        .await?;
+        if leader.volume_scan_id != history.scan
+            || leader.volume_generation != history.index.generation
+        {
+            return Err(bad());
+        }
+        if !Box::pin(scalable::require_history_at(tr, &leader, raw, history)).await? {
+            return Err(bad());
+        }
+        return Ok(true);
+    };
     let original = DurableBodyEvidence::decode_for_key(
         history.namespace,
         history.index.volume_uuid,

@@ -1874,6 +1874,8 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     max_attributes_bytes: usize,
     mut rolling: Option<&mut RollingDeferredInput<'_>>,
     prior: Option<&crate::managed_catalog::PublishedDeferredGroup>,
+    paged_selected: bool,
+    queue_shared: Option<bool>,
     armed: impl FnOnce(),
 ) -> Result<(
     ActiveIndexIdentity,
@@ -1884,9 +1886,7 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .first()
         .ok_or_else(|| TapeError::Catalog("延迟正文组为空".into()))?
         .intent;
-    let paged = prior.is_some_and(|proof| proof.is_paged())
-        || uploads.len()
-            == crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
+    let paged = paged_selected || prior.is_some_and(|proof| proof.is_paged());
     if (uploads.len() > DEFERRED_GROUP_FILE_LIMIT && !paged)
         || uploads
             .iter()
@@ -1899,13 +1899,10 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     let cap = write_batch_cap_mib();
     if paged
-        && (prior.is_some_and(|proof| {
-            !proof.is_paged()
-                || proof.group_count() == 0
-                || uploads.len()
-                    > crate::managed_catalog::DeferredManifestFormat::PagedRegistration
-                        .group_file_limit()
-        }) || rolling.is_some()
+        && (uploads.len()
+            > crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit()
+            || prior.is_some_and(|proof| !proof.is_paged() || proof.group_count() == 0)
+            || rolling.is_some()
             || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
             || uploads.iter().any(|upload| {
                 let intent = &upload.intent;
@@ -2099,10 +2096,18 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     for upload in uploads {
         upload.source.require_live()?;
     }
+    let queue_shared = queue_shared.filter(|_| paged);
     let reserved = if let Some(prior) = prior.filter(|prior| prior.is_paged()) {
-        Box::pin(catalog.reserve_next_paged_deferred_group(&admissions, prior)).await
+        Box::pin(catalog.reserve_next_paged_deferred_group_queueable(
+            &admissions,
+            prior,
+            queue_shared,
+        ))
+        .await
     } else {
-        catalog.reserve_active_deferred_group(&admissions).await
+        catalog
+            .reserve_active_deferred_group_queueable(&admissions, queue_shared)
+            .await
     };
     reserved.map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
     armed();
@@ -2437,6 +2442,8 @@ pub(crate) async fn fixture_rolling_direct(
         8 << 20,
         Some(&mut next),
         None,
+        false,
+        None,
         || {
             futures_executor::block_on(async {
                 assert_eq!(
@@ -2645,6 +2652,8 @@ pub(crate) async fn fixture_mixed_range_group(
         8 << 20,
         Some(&mut next),
         None,
+        false,
+        None,
         || {},
     ))
     .await
@@ -2726,6 +2735,8 @@ pub(crate) async fn fixture_stream_commit(
         &uploads,
         8 << 20,
         None,
+        None,
+        false,
         None,
         || {},
     ))

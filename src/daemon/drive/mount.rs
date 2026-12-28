@@ -51,6 +51,8 @@ impl ActiveDrive {
             mount.defer();
             self.suspended = Some(mount);
         }
+        #[cfg(feature = "fdb")]
+        self.clear_write_qualification();
         self.session = None;
         self.read_session = None;
         self.recalled_label = None;

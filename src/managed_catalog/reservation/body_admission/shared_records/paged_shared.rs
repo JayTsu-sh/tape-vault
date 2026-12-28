@@ -123,10 +123,80 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn load_pendin
     Ok(pending)
 }
 
+/// A compact identity read for the authenticated MMR leaf. Full logical
+/// publication and retirement checks must be left to the caller to avoid
+/// recursive checkpoint proof loading.
+pub(in crate::managed_catalog::reservation::body_admission) async fn load_original_identity_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    group: Uuid,
+) -> Result<DeferredSharedReservation> {
+    let active_key = [
+        volume_prefix_for(namespace, volume).as_slice(),
+        group.as_bytes(),
+    ]
+    .concat();
+    let historical_key = shared_phase_key(namespace, volume, group, b"settled-original/");
+    let (active, historical) = futures_util::try_join!(
+        async { Ok::<_, CatalogError>(tr.get(&active_key, false).await?) },
+        async { Ok::<_, CatalogError>(tr.get(&historical_key, false).await?) },
+    )?;
+    let raw = match (active, historical) {
+        (Some(raw), None) | (None, Some(raw)) => raw,
+        _ => return Err(CatalogError::Corrupt("分页共享原身份重复或缺失")),
+    };
+    let pending = DeferredSharedReservation::decode(&raw)?;
+    let plan = pending.plan();
+    if plan.group() != group
+        || plan.index().volume_uuid != volume
+        || plan.members()[0].intent().namespace != namespace
+    {
+        return Err(CatalogError::Corrupt("分页共享原身份不同"));
+    }
+    Ok(pending)
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn load_original_member_identity_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    volume: Uuid,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<ActiveFileIntent> {
+    let raw = tr
+        .get(
+            &deferred_publish::source_key(namespace, volume, epoch, operation),
+            false,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    if raw.len() != 52 || !raw.starts_with(b"SDS1") {
+        return Err(CatalogError::Corrupt("分页共享原发布身份不同"));
+    }
+    let pending = load_original_identity_at(tr, namespace, volume, uuid_from(&raw[4..20])?).await?;
+    let member = pending
+        .plan()
+        .members()
+        .iter()
+        .find(|member| {
+            let intent = member.intent();
+            intent.request_epoch == epoch && intent.operation_id == operation
+        })
+        .ok_or(CatalogError::Incomplete)?;
+    Ok(member.intent().clone())
+}
+
 use crate::ltfs::volume::DeferredSharedIssueGuard;
 use durable::debt::frontier::paged;
 fn catalog(error: CatalogError) -> TapeError {
     TapeError::Catalog(error.to_string())
+}
+pub(super) async fn require_initial_paged_attempt_at(
+    tr: &Transaction,
+    pending: &DeferredSharedReservation,
+) -> Result<bool> {
+    paged::require_initial_shared_at(tr, pending).await
 }
 async fn require_attempt_at(tr: &Transaction, pending: &DeferredSharedReservation) -> Result<()> {
     let plan = pending.plan();
@@ -164,6 +234,22 @@ impl ManagedCatalog {
         prior: &PublishedDeferredGroup,
         packed: &PackedSharedRecords,
         guard: &DeferredSharedIssueGuard<'_>,
+    ) -> TapeResult<()> {
+        Box::pin(
+            self.reserve_paged_shared_records_queueable_with_guard(
+                volume, prior, packed, guard, false,
+            ),
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_paged_shared_records_queueable_with_guard(
+        &self,
+        volume: &LtfsVolume<'_>,
+        prior: &PublishedDeferredGroup,
+        packed: &PackedSharedRecords,
+        guard: &DeferredSharedIssueGuard<'_>,
+        queueable: bool,
     ) -> TapeResult<()> {
         volume.require_shared_mixed_baseline(prior, guard)?;
         let pending = DeferredSharedReservation::new(packed).map_err(catalog)?;
@@ -274,6 +360,17 @@ impl ManagedCatalog {
             .map_err(catalog)?
         {
             return Err(catalog(CatalogError::PoolBusy));
+        }
+        if queueable {
+            Box::pin(volume_write_binding::qualify_open_paged_route_at(
+                &tr,
+                plan.route,
+                first,
+                plan.reservation(),
+                true,
+            ))
+            .await
+            .map_err(catalog)?;
         }
         guard.check()?;
         tr.commit()

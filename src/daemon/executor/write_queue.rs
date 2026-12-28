@@ -457,7 +457,6 @@ impl DirectBody {
         !reader.eof
             && reader.block.len as u64 == size
             && !reader.block.continues
-            && reader.block.aligned.is_none()
             && self.require_live().is_ok()
     }
 
@@ -718,9 +717,10 @@ impl SharedInputGrant {
             }
             sources.push(body);
         }
-        // No allocation of another private record: eligibility guarantees
-        // one complete uncoalesced record. PackedSharedRecords::fill passes
-        // final member slices directly to the existing DirectReader.
+        // No allocation of another private record: eligibility guarantees one
+        // complete verified short record. A fragmented input may already own
+        // a bounded aligned buffer; open() exposes only its original bytes.
+        // PackedSharedRecords::fill transfers them to the charged final slices.
         let readers = sources
             .into_iter()
             .map(DirectBody::open)
@@ -1095,7 +1095,7 @@ impl<'a> RollingWriteQueue<'a> {
         });
     }
 
-    /// Preview exactly one complete ready 17-member typed cohort. The
+    /// Preview a bounded compatible typed prefix, without waiting for followers. The
     /// bounded receive prefix is left untouched until metadata/resource
     /// preflight passes. No body is primed or consumed here.
     #[cfg(feature = "fdb")]
@@ -1105,24 +1105,26 @@ impl<'a> RollingWriteQueue<'a> {
         slots: u64,
         eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> Option<Vec<ActiveFileRequest>> {
-        fn ready(request: &ActiveFileRequest, body: &WriteBody, arrival: WriteArrival) -> bool {
+        fn eligible_body(
+            request: &ActiveFileRequest,
+            body: &WriteBody,
+            arrival: WriteArrival,
+        ) -> bool {
             independent(request, arrival)
-                && arrival.parent_plan_free
                 && crate::daemon::media_write::paged_fixed_request_selected(request)
-                && matches!(body, WriteBody::Stream(body)
-                    if body._window.as_ref().is_some_and(|window| window.state.lanes == 0))
-                && body.ready_for(request.expected_size)
+                && matches!(body, WriteBody::Stream(body) if body._window.is_some())
         }
         let [first] = writes else {
             return None;
         };
-        let limit =
-            crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit();
-        if self.policy.max_files < limit
-            || slots < limit as u64
-            || !self.state.yielded.is_empty()
-            || !ready(&first.request, &first.body, first.queue)
+        let limit = crate::managed_catalog::DeferredManifestFormat::PagedRegistration
+            .group_file_limit()
+            .min(self.policy.max_files.max(1))
+            .min(usize::try_from(slots).unwrap_or(usize::MAX));
+        if limit == 0
+            || !eligible_body(&first.request, &first.body, first.queue)
             || !eligible(&first.request)
+            || first.request.expected_size > crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES
         {
             return None;
         }
@@ -1130,33 +1132,42 @@ impl<'a> RollingWriteQueue<'a> {
         let mut seen = vec![&first.request];
         let mut total = first.request.expected_size;
         let mut oldest = first.queue.at;
-        for message in self.state.prefix.iter().take(limit - 1) {
-            let (request, body, arrival) = as_candidate(message, self.drive)?;
-            if !ready(request, body, arrival)
+        // The leader already owns the next execution slot, so it can prime
+        // a streaming source as usual. Do not wait for any follower.
+        let followers = if self.state.yielded.is_empty() {
+            limit - 1
+        } else {
+            0
+        };
+        for message in self.state.prefix.iter().take(followers) {
+            let Some((request, body, arrival)) = as_candidate(message, self.drive) else {
+                break;
+            };
+            if !eligible_body(request, body, arrival)
+                || !body.ready_for(request.expected_size)
+                || body.needs_more_range_input(request.expected_size)
                 || !eligible(request)
                 || request.parent != first.request.parent
                 || !compatible_requests(&seen, request)
             {
-                return None;
+                break;
             }
-            total = total.checked_add(request.expected_size)?;
+            let Some(next_total) = total.checked_add(request.expected_size) else {
+                break;
+            };
             oldest = oldest.min(arrival.at);
-            if total
-                > self
-                    .policy
-                    .max_bytes
-                    .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
+            if oldest.elapsed() >= self.policy.max_wait
+                || next_total
+                    > self
+                        .policy
+                        .max_bytes
+                        .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
             {
-                return None;
+                break;
             }
+            total = next_total;
             seen.push(request);
         }
-        if seen.len() != limit || oldest.elapsed() >= self.policy.max_wait {
-            return None;
-        }
-        // Every member satisfies the fixed-batch minimum and is therefore
-        // large; an incompatible or protected small arrival in the prefix
-        // would have prevented selection rather than being jumped.
         Some(seen.into_iter().cloned().collect())
     }
 
@@ -1168,7 +1179,11 @@ impl<'a> RollingWriteQueue<'a> {
         expected: &[ActiveFileRequest],
         eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> bool {
-        if self.preview_ready_paged(writes, slots, eligible).as_deref() != Some(expected) {
+        if expected.is_empty()
+            || !self
+                .preview_ready_paged(writes, slots, eligible)
+                .is_some_and(|actual| actual.starts_with(expected))
+        {
             return false;
         }
         for _ in 1..expected.len() {
@@ -1182,8 +1197,9 @@ impl<'a> RollingWriteQueue<'a> {
         true
     }
 
-    /// A ready prefix may be packed as one terminal shared group. Never
-    /// wait for input or cross a control request, protected arrival, or
+    /// A ready prefix may be packed as one shared group. A qualified paged
+    /// session can also start or append a lone verified short record.
+    /// Never wait for input or cross a control request, protected arrival, or
     /// incompatible parent/target. The queue is unchanged if no physical
     /// record is saved or the final allocation cannot be charged.
     #[cfg(feature = "fdb")]
@@ -1192,6 +1208,7 @@ impl<'a> RollingWriteQueue<'a> {
         writes: &mut Vec<QueuedWrite>,
         slots: u64,
         byte_limit: u64,
+        allow_short_singleton: bool,
         eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> Option<SharedInputGrant> {
         fn ready(request: &ActiveFileRequest, body: &WriteBody, arrival: WriteArrival) -> bool {
@@ -1211,7 +1228,7 @@ impl<'a> RollingWriteQueue<'a> {
             .max_files
             .min(crate::managed_catalog::MAX_DEFERRED_GROUP_FILES)
             .min(usize::try_from(slots).unwrap_or(usize::MAX));
-        if limit < 2
+        if limit < if allow_short_singleton { 1 } else { 2 }
             || !self.state.yielded.is_empty()
             || !ready(&first.request, &first.body, first.queue)
             || !eligible(&first.request)
@@ -1248,9 +1265,13 @@ impl<'a> RollingWriteQueue<'a> {
             total = bytes;
             oldest = earliest;
         }
-        let count = seen.len();
+        let mut count = seen.len();
         if total.div_ceil(RECORD as u64) >= count as u64 {
-            return None;
+            if !allow_short_singleton {
+                return None;
+            }
+            count = 1;
+            total = first.request.expected_size;
         }
         let grant = SharedInputGrant::acquire(total)?;
         for _ in 1..count {
@@ -1455,7 +1476,7 @@ mod tests {
 
     #[cfg(feature = "fdb")]
     #[test]
-    fn shared_ready_requires_verified_eof_and_original_uncoalesced_frames() {
+    fn shared_ready_requires_verified_eof() {
         let (body, sender) = WriteBody::try_stream().unwrap();
         let WriteBody::Stream(body) = body else {
             unreachable!()
@@ -1542,15 +1563,26 @@ mod tests {
         let mut writes = vec![first];
         let mut state = AdaptiveQueue::default();
         let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
-        assert!(rolling.preview_ready_paged(&writes, 17, |_| true).is_none());
+        assert_eq!(
+            rolling.preview_ready_paged(&writes, 17, |_| true),
+            Some(expected[..16].to_vec())
+        );
         assert_eq!(rolling.state.prefix.len(), 16);
+        assert_eq!(
+            rolling.preview_ready_paged(&writes, 1, |_| true),
+            Some(expected[..1].to_vec())
+        );
         supply(&senders[16]);
-        assert!(rolling.preview_ready_paged(&writes, 16, |_| true).is_none());
+        assert_eq!(
+            rolling.preview_ready_paged(&writes, 16, |_| true),
+            Some(expected[..16].to_vec())
+        );
         let last = expected[16].operation_id;
         assert!(
             rolling
                 .preview_ready_paged(&writes, 17, |r| r.operation_id != last)
-                .is_none()
+                .as_deref()
+                == Some(&expected[..16])
         );
         assert_eq!(rolling.state.prefix.len(), 16);
         assert_eq!(
@@ -1590,13 +1622,17 @@ mod tests {
         let mut writes = vec![first];
         let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
         let grant = rolling
-            .take_ready_shared(&mut writes, 3, u64::MAX, |_| true)
+            .take_ready_shared(&mut writes, 3, u64::MAX, false, |_| true)
             .expect("two ready short files save a record");
-        assert_eq!(writes.len(), 2);
+        assert_eq!(writes.len(), 3);
         assert_eq!(grant.credit.num_permits(), 1);
         drop(grant);
-        let third = queued_request(state.pop_front().unwrap()).unwrap();
+        let third = writes.pop().unwrap();
         assert_eq!(third.request.operation_id, third_id);
+        assert!(
+            state.pop_front().is_some(),
+            "bounded group must retain fourth candidate"
+        );
         let WriteBody::Stream(body) = third.body else {
             unreachable!()
         };

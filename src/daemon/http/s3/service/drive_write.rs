@@ -119,7 +119,7 @@ pub(super) async fn dispatch_loaded_put(
     let recalled = if !forwarded
         && s.recalls.contains(serial)
         && second.is_none()
-        && primary.is_none_or(|primary| primary.1.pending)
+        && primary.is_none_or(|primary| primary.1.pending && primary.1.paged_continuation.is_none())
     {
         let avoid_node = primary.map(|selected| selected.1.owner.claim.node);
         let selected = tokio::time::timeout(

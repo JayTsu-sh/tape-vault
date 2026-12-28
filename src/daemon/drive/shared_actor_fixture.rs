@@ -16,9 +16,11 @@ pub(crate) async fn fixture_queued_shared_actor(
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     barcode: &str,
+    format_time: String,
     retain_metadata: bool,
     mixed: bool,
     hetero: bool,
+    initial_short: bool,
 ) {
     use crate::scsi::cdb::opcode;
     use crate::scsi::onboarding_test_fixture::LogicalObject;
@@ -55,6 +57,26 @@ pub(crate) async fn fixture_queued_shared_actor(
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();
     let route = control.route;
+    // This evidence exists only in the isolated fixture's FDB. Normal
+    // actor admission must consume it instead of manually assigning flags.
+    let evidence = crate::managed_catalog::PhysicalWriteEvidence {
+        report_sha256: "ab".repeat(32),
+        ltfs_report_sha256: Some("cd".repeat(32)),
+    };
+    let qualification = crate::managed_catalog::DriveWriteQualification {
+        scope: crate::managed_catalog::PhysicalWriteScope {
+            library_serial: serial.clone(),
+            drive_serial: owner.drive.clone(),
+            vendor: "SIM".into(),
+            product: "TAPE-RS DRIVE".into(),
+            firmware: "0001".into(),
+            volume_uuid: owner.volume,
+            format_time,
+            profile: crate::managed_catalog::WRITE_QUALIFICATION_PROFILE.into(),
+        },
+        paged_fixed: hetero.then_some(evidence.clone()),
+        shared_records: Some(evidence),
+    };
     let initial = catalog
         .observed_active_volume_index(&serial, owner.volume)
         .await
@@ -65,12 +87,29 @@ pub(crate) async fn fixture_queued_shared_actor(
     let mut shared = [vec![0x11; 412 << 10], vec![0x22; 150 << 10], vec![0x33; 99]];
     shared[1][100 << 10..].fill(0x44);
     let ordinary = vec![0x55; if hetero { 8 << 20 } else { 512 << 10 }];
-    let offset = if hetero { 17 } else { usize::from(mixed) };
+    let shared_first = hetero && !mixed;
+    assert!(!initial_short || shared_first);
+    let offset = if initial_short {
+        1
+    } else if hetero && !shared_first {
+        17
+    } else {
+        usize::from(mixed)
+    };
     let subsequent = vec![0x44; if hetero { 8 << 20 } else { 512 << 10 }];
-    let mut inputs = vec![&ordinary; offset];
+    let initial_record = vec![0x66; 89];
+    let mut inputs = if initial_short {
+        vec![&initial_record]
+    } else {
+        vec![&ordinary; offset]
+    };
     inputs.extend(shared.iter());
     if hetero {
         inputs.push(&subsequent);
+    }
+    let short = vec![0x77; 131];
+    if shared_first {
+        inputs.push(&short);
     }
     #[cfg(feature = "hardware-fault-tests")]
     crate::daemon::write_perf_fixture::start();
@@ -157,7 +196,16 @@ pub(crate) async fn fixture_queued_shared_actor(
             },
             reply,
         };
-        if hetero && ordinal >= offset {
+        if hetero
+            && ordinal
+                >= if initial_short {
+                    1
+                } else if shared_first {
+                    offset + 3
+                } else {
+                    offset
+                }
+        {
             next_arrivals.push(message);
         } else {
             send.send(message).unwrap();
@@ -169,6 +217,7 @@ pub(crate) async fn fixture_queued_shared_actor(
     let worker_owner = owner.clone();
     let worker_files = files.clone();
     let observed_library = library.clone();
+    let qualification_trace = trace.clone();
     let worker = std::thread::Builder::new()
         .name("shared-ready-actor".into())
         .stack_size(32 << 20)
@@ -179,6 +228,13 @@ pub(crate) async fn fixture_queued_shared_actor(
                 assert!(permit.renew(worker_owner.claim.round, phase, deadline));
             }
             let node = worker_owner.claim.node;
+            let qualification_device = library.drive_as(0, u32::from(node));
+            let qualification_fault_devices = [
+                library.drive_as(0, u32::from(node)),
+                library.drive_as(0, u32::from(node)),
+                library.drive_as(0, u32::from(node)),
+                library.drive_as(0, u32::from(node)),
+            ];
             let open = Arc::new(move || -> Result<Box<dyn ScsiTransport + Send>> {
                 Ok(Box::new(library.drive_as(0, u32::from(node))))
             });
@@ -189,18 +245,171 @@ pub(crate) async fn fixture_queued_shared_actor(
             active.writer = Some(epoch);
             active.owner = Some(worker_owner.clone());
             active.onboarding_confirmed = true;
-            active.shared_records_qualified = true;
-            active.paged_continuation_qualified = hetero;
-            Worker {
+            let worker = Worker {
                 control,
-                drive: worker_owner.drive,
+                drive: worker_owner.drive.clone(),
                 node,
                 files: worker_files,
                 events,
                 writable: true,
                 shared_ie: None,
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            if hetero {
+                // An absent qualification and stale firmware/format must
+                // leave the actual writer claim usable only for ordinary PUT.
+                let claim = |drive: &mut ActiveDrive| {
+                    runtime.block_on(worker.claim_writer(
+                        drive,
+                        &permit,
+                        worker_owner.claim.round,
+                        worker_owner.volume,
+                    ))
+                };
+                let before = qualification_trace.lock().unwrap().len();
+                assert_eq!(claim(&mut active).unwrap(), epoch);
+                assert!(!qualification_trace.lock().unwrap()[before..].contains(&opcode::INQUIRY));
+                assert!(
+                    !qualification_trace.lock().unwrap()[before..].contains(&opcode::LOCATE_16)
+                );
+                assert!(!active.paged_continuation_qualified && !active.shared_records_qualified);
+                for stale in [
+                    {
+                        let mut r = qualification.clone();
+                        r.scope.firmware = "0002".into();
+                        r
+                    },
+                    {
+                        let mut r = qualification.clone();
+                        r.scope.format_time = "different-format".into();
+                        r
+                    },
+                ] {
+                    runtime
+                        .block_on(
+                            worker
+                                .control
+                                .catalog
+                                .record_drive_write_qualification(&stale),
+                        )
+                        .unwrap();
+                    // A fresh guarded writer ownership boundary, with the same
+                    // physically retained PR in this isolated simulator.
+                    active.clear_write_qualification();
+                    assert_eq!(claim(&mut active).unwrap(), epoch);
+                    assert!(
+                        !active.paged_continuation_qualified && !active.shared_records_qualified
+                    );
+                }
+                // FDB evidence never authorizes a different volume or a writer
+                // whose actual PR has been lost.
+                assert!(
+                    runtime
+                        .block_on(worker.claim_writer(
+                            &mut active,
+                            &permit,
+                            worker_owner.claim.round,
+                            uuid::Uuid::new_v4()
+                        ))
+                        .is_err()
+                );
+                reservation::release_and_unregister(
+                    &qualification_device,
+                    worker_owner.claim.reservation(),
+                )
+                .unwrap();
+                assert!(matches!(claim(&mut active), Err(ReadError::Lost(_))));
+                assert!(matches!(
+                    reservation::fence(&qualification_device, worker_owner.claim.reservation())
+                        .unwrap(),
+                    FenceOutcome::Fenced { .. }
+                ));
+                active.clear_write_qualification();
+                let mut paged_only = qualification.clone();
+                paged_only.shared_records = None;
+                runtime
+                    .block_on(
+                        worker
+                            .control
+                            .catalog
+                            .record_drive_write_qualification(&paged_only),
+                    )
+                    .unwrap();
+                assert_eq!(claim(&mut active).unwrap(), epoch);
+                assert!(active.paged_continuation_qualified);
+                assert!(!active.shared_records_qualified);
+                active.clear_write_qualification();
+                runtime
+                    .block_on(
+                        worker
+                            .control
+                            .catalog
+                            .record_drive_write_qualification(&qualification),
+                    )
+                    .unwrap();
+                // Preemption and an unconfirmed LOCATE both end the original
+                // qualification observation before a later READ or PR query.
+                use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                for (fault_device, (sense_key, asc, ascq)) in qualification_fault_devices
+                    .into_iter()
+                    .zip([(6, 0x2a, 0x03), (0, 0, 0), (3, 0x11, 0), (4, 0x44, 0)])
+                {
+                    fault_device.inject(Fault {
+                        opcode: opcode::LOCATE_16,
+                        action: FaultAction::CheckCondition {
+                            sense_key,
+                            asc,
+                            ascq,
+                        },
+                        after: 0,
+                        remaining: 1,
+                    });
+                    let fault_trace = fault_device.fixture_command_log_handle();
+                    // Each injected operation exercises a separate simulated
+                    // local dispatcher. Sharing its Permission would also
+                    // revoke the successful fixture's guarded handle proof.
+                    let fault_permit = Arc::new(Permission::default());
+                    for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                        assert!(fault_permit.renew(worker_owner.claim.round, phase, deadline));
+                    }
+                    let fault_transport = GuardedTransport::new(
+                        Box::new(fault_device),
+                        fault_permit.clone(),
+                        worker_owner.claim.round,
+                    );
+                    let mut fault_active =
+                        Worker::fenced_drive(worker_owner.claim, None, fault_transport);
+                    fault_active.owner = Some(worker_owner.clone());
+                    fault_active.writer = Some(epoch);
+                    let result = runtime.block_on(worker.claim_writer(
+                        &mut fault_active,
+                        &fault_permit,
+                        worker_owner.claim.round,
+                        worker_owner.volume,
+                    ));
+                    assert!(
+                        matches!(result, Err(ReadError::Lost(_))),
+                        "sense={sense_key}/{asc}/{ascq} {result:?}"
+                    );
+                    assert_eq!(fault_trace.lock().unwrap().last(), Some(&opcode::LOCATE_16));
+                    assert!(
+                        !fault_active.paged_continuation_qualified
+                            && !fault_active.shared_records_qualified
+                    );
+                }
+                // The injected responses did not change simulated PR or media;
+                // the ordinary successful fixture uses its separate handle.
+                assert_eq!(claim(&mut active).unwrap(), epoch);
+            } else {
+                // Historical isolated terminal-shared protocol exercises.
+                // Production qualification requires continuous paged capability.
+                active.shared_records_qualified = true;
             }
-            .run(open, requests, ready, Some((permit, active)));
+            drop(runtime);
+            worker.run(open, requests, ready, Some((permit, active)));
         })
         .unwrap();
     initialized
@@ -222,6 +431,19 @@ pub(crate) async fn fixture_queued_shared_actor(
         };
         if hetero && ordinal == 0 {
             assert!(outcome.is_ok(), "{outcome:?}");
+            if shared_first {
+                let policy = catalog
+                    .active_pool_for_route(&serial, route, pool)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let selected = catalog
+                    .loaded_write_candidate(&serial, route, &owner.drive, &policy)
+                    .await
+                    .unwrap()
+                    .expect("shared first current exact route");
+                assert_eq!(selected.paged_continuation, Some(true));
+            }
             for mut message in next_arrivals.drain(..) {
                 if let ExecRequest::WriteLoadedDrive { queue, .. } = &mut message {
                     queue.at = Instant::now();
@@ -277,7 +499,10 @@ pub(crate) async fn fixture_queued_shared_actor(
         assert_eq!(
             commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
             if hetero {
-                4 * (offset + 1) + 2
+                4 * (if initial_short { 1 } else { offset + 1 })
+                    + 2
+                    + usize::from(shared_first)
+                    + usize::from(initial_short)
             } else {
                 2 + offset
             }
@@ -287,10 +512,25 @@ pub(crate) async fn fixture_queued_shared_actor(
                 .iter()
                 .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
                 .count(),
-            if hetero { 3 } else { 1 + offset }
+            if shared_first {
+                3 + usize::from(initial_short)
+            } else if hetero {
+                3
+            } else {
+                1 + offset
+            }
         );
         assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
-        if mixed || hetero {
+        let first_write = commands
+            .iter()
+            .position(|&op| op == opcode::WRITE_6)
+            .unwrap();
+        let last_write = commands
+            .iter()
+            .rposition(|&op| op == opcode::WRITE_6)
+            .unwrap();
+        assert!(!commands[first_write..=last_write].contains(&opcode::INQUIRY));
+        if (mixed || hetero) && !shared_first {
             let first_barrier = commands
                 .iter()
                 .position(|&op| op == opcode::WRITE_FILEMARKS_6)
@@ -310,15 +550,34 @@ pub(crate) async fn fixture_queued_shared_actor(
     let cartridge = observed_library.cartridge(barcode).unwrap();
     let actual = &cartridge.partitions[1].objects[before_body..];
     {
-        let shared_start = if hetero { 16 * offset } else { offset };
-        assert_eq!(actual.len(), shared_start + 2 + if hetero { 16 } else { 0 });
-        for record in &actual[..shared_start] {
-            assert_eq!(*record, LogicalObject::Record(vec![0x55; 512 << 10]));
+        let shared_start = if initial_short {
+            1
+        } else if hetero {
+            16 * offset
+        } else {
+            offset
+        };
+        assert_eq!(
+            actual.len(),
+            shared_start + 2 + if hetero { 16 } else { 0 } + usize::from(shared_first)
+        );
+        if initial_short {
+            assert_eq!(actual[0], LogicalObject::Record(initial_record.clone()));
+        } else {
+            for record in &actual[..shared_start] {
+                assert_eq!(*record, LogicalObject::Record(vec![0x55; 512 << 10]));
+            }
         }
         if hetero {
-            for record in &actual[shared_start + 2..] {
+            for record in &actual[shared_start + 2..shared_start + 18] {
                 assert_eq!(*record, LogicalObject::Record(vec![0x44; 512 << 10]));
             }
+        }
+        if shared_first {
+            assert_eq!(
+                actual.last().unwrap(),
+                &LogicalObject::Record(short.clone())
+            );
         }
         let LogicalObject::Record(first) = &actual[shared_start] else {
             panic!("first shared record")

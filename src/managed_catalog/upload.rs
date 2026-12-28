@@ -15,6 +15,50 @@ pub struct ActiveUploadSpec {
 }
 
 impl ManagedCatalog {
+    /// Advisory queue eligibility for a fully received real short record.
+    /// Reprove the current root and absence of a private S3 parent plan on
+    /// every original/retry. The later reserve still authenticates the intent.
+    pub(crate) async fn independent_short_root_upload(
+        &self,
+        route: ActiveLibraryRoute,
+        request: &ActiveFileRequest,
+    ) -> Result<bool> {
+        use crate::tape::commands::BATCH_RECORD_BYTES;
+        if request.expected_version.is_some()
+            || request.parent_path != b"/"
+            || request.expected_size == 0
+            || request.expected_size >= BATCH_RECORD_BYTES as u64
+            || !matches!(request.expected_digest, ContentDigest::Sha256(_))
+        {
+            return Ok(false);
+        }
+        request.validate()?;
+        let pool = request.pool_id.ok_or(CatalogError::Incomplete)?;
+        let tr = self.db.create_trx()?;
+        let namespace =
+            routing::require_expected_active_namespace(&tr, &request.library_serial, Some(route))
+                .await?;
+        if namespace != request.namespace {
+            return Err(CatalogError::OwnerFenced);
+        }
+        let root = pool_catalog_path(pool, b"/")?;
+        let parent = lookup::resolve_active_path_at_mode(
+            &tr,
+            namespace,
+            lookup::path_components(&root)?,
+            false,
+        )
+        .await?;
+        if !matches!(parent, Some(ResolvedPath::Directory { id, .. }) if id == request.parent) {
+            return Ok(false);
+        }
+        Ok(
+            s3_upload::parents::get_at(&tr, namespace, request.operation_id)
+                .await?
+                .is_none(),
+        )
+    }
+
     /// Preflight only: admission must check this gate again in its transaction.
     pub async fn check_active_pool_gate(
         &self,
@@ -74,7 +118,17 @@ impl ManagedCatalog {
                 return Err(CatalogError::MediaUnavailable);
             }
         }
-        logical_upload_at(&tr, namespace, serial, path, &catalog_path, barcode, spec).await
+        logical_upload_at(
+            &tr,
+            namespace,
+            serial,
+            path,
+            &catalog_path,
+            barcode,
+            spec,
+            false,
+        )
+        .await
     }
 
     pub async fn prepare_active_upload(
@@ -192,6 +246,7 @@ pub(super) async fn prepare_upload_at(
         &catalog_path,
         Some(barcode),
         spec,
+        true,
     )
     .await?;
     Ok(ActiveFileIntent {
@@ -248,6 +303,7 @@ async fn logical_upload_at(
     catalog_path: &[u8],
     barcode: Option<&str>,
     spec: &ActiveUploadSpec,
+    physical_rebase: bool,
 ) -> Result<ActiveFileRequest> {
     let components = lookup::path_components(catalog_path)?;
     let Some((&name, parents)) = components.split_last() else {
@@ -330,7 +386,27 @@ async fn logical_upload_at(
     for kind in *b"0IP" {
         let mut key = requests::epoch_prefix(kind, namespace, window.accepting);
         key.extend_from_slice(spec.operation_id.as_bytes());
-        if tr.get(&key, false).await?.is_some() {
+        if let Some(raw) = tr.get(&key, false).await? {
+            if kind == b'P' && raw.first() == Some(&4) {
+                let match_exact =
+                    requests::reservation_terminal_result(&raw, &request.fingerprint())?
+                        == PublishOutcome::AttemptDiscarded;
+                // The actor first chooses a physical barcode and then restores
+                // the caller's saved logical barcode constraint (possibly none).
+                // Recheck the exact original fingerprint at Q reservation.
+                let match_unbound = if !match_exact && physical_rebase && request.barcode.is_some()
+                {
+                    let mut unbound = request.clone();
+                    unbound.barcode = None;
+                    requests::reservation_terminal_result(&raw, &unbound.fingerprint())?
+                        == PublishOutcome::AttemptDiscarded
+                } else {
+                    false
+                };
+                if match_exact || match_unbound {
+                    continue;
+                }
+            }
             return Err(CatalogError::Invalid(
                 "请求已使用，请查询并重试保存的原请求",
             ));

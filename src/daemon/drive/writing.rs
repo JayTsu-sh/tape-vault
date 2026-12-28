@@ -625,6 +625,13 @@ impl Worker {
             .bind_volume_writer(&control.serial, control.route, owner)
             .await
             .map_err(|error| ReadError::Busy(error.to_string()))?;
+        #[cfg(feature = "fdb")]
+        {
+            let owner = owner.clone();
+            self.refresh_write_qualification(active, &owner, epoch, None)
+                .await
+                .map_err(|error| ReadError::Lost(error.to_string()))?;
+        }
         active.writer = Some(epoch);
         Ok(epoch)
     }
@@ -1269,6 +1276,29 @@ impl Worker {
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
         #[cfg(feature = "fdb")]
+        if !active.validate_write_qualification() {
+            self.clear_paged_route(active).await.map_err(lost)?;
+            // A known idle/read transition ends the previous physical write
+            // witness. Requalify only at the next fresh group boundary, never
+            // by repositioning an unindexed retained session.
+            if active.pending_deferred_volume.is_none()
+                && let Some((owner, epoch)) = active.owner.clone().zip(active.writer)
+            {
+                self.require_current_mount(active).await.map_err(lost)?;
+                let _activity = permit
+                    .begin_device_activity(active.claim.round)
+                    .map_err(lost)?;
+                reservation::verify_holder_without_ua_retry(
+                    &active.device,
+                    active.claim.reservation(),
+                )
+                .map_err(lost)?;
+                self.refresh_write_qualification(active, &owner, epoch, None)
+                    .await
+                    .map_err(lost)?;
+            }
+        }
+        #[cfg(feature = "fdb")]
         if active.paged_route_advertised
             && active.deferred_session.as_ref().is_none_or(|session| {
                 session
@@ -1354,9 +1384,24 @@ impl Worker {
         let admitted_count = file_count;
         let slots = policy.file_limit.saturating_sub(admitted_count);
         #[cfg(feature = "fdb")]
+        let mut paged_selected = false;
+        // Legacy explicit preconstructed cohorts are used by the fault and
+        // recovery fixtures only. The production actor selects one leader.
+        #[cfg(all(feature = "fdb", test))]
+        if rolling.is_none()
+            && writes.len()
+                == crate::managed_catalog::DeferredManifestFormat::PagedRegistration
+                    .group_file_limit()
+        {
+            paged_selected = true;
+        }
+        #[cfg(feature = "fdb")]
         if active.paged_continuation_qualified
-            && active.deferred_session.is_none()
-            && active.pending_deferred_volume.is_none()
+            && (active.pending_deferred_volume.is_none()
+                || active.deferred_session.as_ref().is_some_and(|session| {
+                    session.paged_next_ready()
+                        && session.matches_device(&active.device, active.claim.reservation())
+                }))
             && let Some(queue) = rolling.as_deref_mut()
         {
             let eligible = |request: &ActiveFileRequest| {
@@ -1376,19 +1421,29 @@ impl Worker {
                     .map_err(catalog)
                     .map_err(lost)?;
                 let max = usize::try_from(control.storage.index_bytes).unwrap_or(usize::MAX);
-                let bytes = captured.iter().try_fold(0usize, |sum, source| {
-                    let size = match &source.attributes {
-                        Some(attributes) => {
-                            serde_json::to_vec(&(&attributes.meta, &attributes.xattrs))
-                                .ok()?
-                                .len()
-                        }
-                        None => 0,
-                    };
-                    sum.checked_add(size)
-                });
-                if bytes.is_some_and(|size| size <= max) {
-                    queue.take_ready_paged(writes, slots, &requests, eligible);
+                let mut remaining = max;
+                let count = captured
+                    .iter()
+                    .take_while(|source| {
+                        let size = match &source.attributes {
+                            Some(attributes) => {
+                                match serde_json::to_vec(&(&attributes.meta, &attributes.xattrs)) {
+                                    Ok(bytes) => bytes.len(),
+                                    Err(_) => return false,
+                                }
+                            }
+                            None => 0,
+                        };
+                        let Some(next) = remaining.checked_sub(size) else {
+                            return false;
+                        };
+                        remaining = next;
+                        true
+                    })
+                    .count();
+                if count > 0 {
+                    paged_selected =
+                        queue.take_ready_paged(writes, slots, &requests[..count], eligible);
                 }
             }
         }
@@ -1424,15 +1479,27 @@ impl Worker {
                 }
                 _ => None,
             };
+            let allow_short_singleton = active.paged_continuation_qualified
+                && (active.pending_deferred_volume.is_none()
+                    || active
+                        .deferred_session
+                        .as_ref()
+                        .is_some_and(|session| session.is_paged()));
             budget.and_then(|(files, bytes)| {
                 rolling.as_deref_mut().and_then(|queue| {
-                    queue.take_ready_shared(writes, files, bytes, |request| {
-                        request
-                            .barcode
-                            .as_deref()
-                            .is_none_or(|requested| requested == barcode)
-                            && deferred_request_selected(request)
-                    })
+                    queue.take_ready_shared(
+                        writes,
+                        files,
+                        bytes,
+                        allow_short_singleton,
+                        |request| {
+                            request
+                                .barcode
+                                .as_deref()
+                                .is_none_or(|requested| requested == barcode)
+                                && deferred_request_selected(request)
+                        },
+                    )
                 })
             })
         } else {
@@ -1470,7 +1537,7 @@ impl Worker {
                                     && session.paged_next_ready()
                                     && request.expected_size > 0
                                     && (shared_grant.is_some()
-                                        || (uploads.is_empty()
+                                        || ((paged_selected || (rolling.is_none() && uploads.is_empty()))
                                             && crate::daemon::media_write::paged_fixed_request_selected(request)))
                                     && write.body.media_source().is_direct()
                             } else {
@@ -1551,6 +1618,8 @@ impl Worker {
             rolling,
             #[cfg(feature = "fdb")]
             shared_grant,
+            #[cfg(feature = "fdb")]
+            paged_selected,
         ))
         .await?;
         results.resize(
@@ -1600,12 +1669,30 @@ impl Worker {
         positions: &mut Vec<usize>,
         mut rolling: Option<&mut RollingWriteQueue<'_>>,
         shared_grant: Option<super::super::executor::write_queue::SharedInputGrant>,
+        paged_selected: bool,
     ) -> std::result::Result<Vec<u64>, ReadError> {
-        // Invalidate the previous route witness before taking over its retained
-        // session. An unsuccessful new attempt never advertises the old head.
-        self.clear_paged_route(active)
-            .await
-            .map_err(|error| ReadError::Lost(error.to_string()))?;
+        // Preserve the exact published advisory until the reservation atomically
+        // replaces it with the exact open group. The old proof cannot match
+        // any changed head. No authority is conferred by either hint.
+        let queue_shared = (active.paged_continuation_qualified
+            && (paged_selected
+                || (active.shared_records_qualified
+                    && shared_grant.is_some()
+                    && active.pending_deferred_volume.is_none()
+                    && active.deferred_session.is_none())
+                || active.deferred_session.as_ref().is_some_and(|session| {
+                    session.paged_next_ready()
+                        && session.matches_device(&active.device, active.claim.reservation())
+                })))
+        .then_some(active.shared_records_qualified);
+        if queue_shared.is_some() {
+            // Ensure even an unknown reserve result is covered by local cleanup.
+            active.paged_route_advertised = true;
+        } else {
+            self.clear_paged_route(active)
+                .await
+                .map_err(|error| ReadError::Lost(error.to_string()))?;
+        }
         // Only a newly verified and published write may renew this label proof.
         active.recalled_label = None;
         active.read_session = None;
@@ -1762,6 +1849,15 @@ impl Worker {
             if ActiveIndexIdentity::from(volume.committed_index_construct()) != head.index {
                 return Err(ReadError::Lost("已装卷的物理索引与 FDB 不一致".into()));
             }
+            #[cfg(feature = "fdb")]
+            if active
+                .write_qualification
+                .as_ref()
+                .and_then(|scope| scope.record.as_ref())
+                .is_some_and(|record| !record.matches_label(volume.label()))
+            {
+                return Err(ReadError::Lost("实际 LTFS 格式与物理写入资格不一致".into()));
+            }
             volume.set_reservation_guard(Some(key));
             let tape = TapeDrive::new(&checked);
             let data = crate::daemon::executor::monitor::capacity(&checked, 1).map_err(lost)?;
@@ -1835,7 +1931,9 @@ impl Worker {
             if let Some(grant) = shared_grant
                 && (!continuation || mixed_prior.is_some() || paged_prior.is_some())
                 && uploads.len() == writes.len()
-                && uploads.len() >= 2
+                && (uploads.len() >= 2
+                    || paged_prior.is_some()
+                    || (!continuation && active.paged_continuation_qualified))
                 && volume
                     .require_deferred_shared_execution_capability()
                     .is_ok()
@@ -1911,12 +2009,17 @@ impl Worker {
                             .bind_metadata(metadata)
                             .map_err(catalog_guard)?;
                         if let Some(prior) = paged_prior {
-                            Box::pin(control.catalog.reserve_paged_shared_records_with_guard(
-                                &volume,
-                                prior,
-                                &packed.packed,
-                                &issue_guard,
-                            ))
+                            Box::pin(
+                                control
+                                    .catalog
+                                    .reserve_paged_shared_records_queueable_with_guard(
+                                        &volume,
+                                        prior,
+                                        &packed.packed,
+                                        &issue_guard,
+                                        queue_shared == Some(true),
+                                    ),
+                            )
                             .await
                             .map_err(lost)?;
                         } else if let Some(prior) = mixed_prior {
@@ -1928,6 +2031,17 @@ impl Worker {
                             ))
                             .await
                             .map_err(lost)?;
+                        } else if active.paged_continuation_qualified {
+                            control
+                                .catalog
+                                .reserve_first_paged_shared_records_with_guard(
+                                    &mut volume,
+                                    &packed.packed,
+                                    &issue_guard,
+                                    queue_shared == Some(true),
+                                )
+                                .await
+                                .map_err(lost)?;
                         } else {
                             control
                                 .catalog
@@ -1990,10 +2104,12 @@ impl Worker {
                         if versions.len() != uploads.len() {
                             return Err(ReadError::Lost("共享正文原发布回执数量不同".into()));
                         }
-                        // This sealed terminal group cannot be extended using
-                        // an ordinary Frontier continuation. Keep it pending.
+                        // A paged shared first group retains the same exact
+                        // physical witness as a subsequent heterogeneous group.
                         active.pending_deferred_volume = Some(head.volume_id);
-                        active.deferred_session = if paged_prior.is_some() {
+                        active.deferred_session = if paged_prior.is_some()
+                            || (!continuation && active.paged_continuation_qualified)
+                        {
                             volume.into_deferred_session().map(|mut session| {
                                 session.mark_paged();
                                 Box::new(session)
@@ -2016,10 +2132,8 @@ impl Worker {
                     crate::daemon::media_write::DEFERRED_GROUP_FILE_LIMIT,
                 );
                 let can_roll = rolling.is_some()
+                    && !paged_selected
                     && !prior.as_ref().is_some_and(|proof| proof.is_paged())
-                    && uploads.len()
-                        != crate::managed_catalog::DeferredManifestFormat::PagedRegistration
-                            .group_file_limit()
                     && writes[0].request.parent_path.as_slice() == b"/"
                     && writes.iter().all(|write| write.queue.independent);
                 let mut next = |volume: &LtfsVolume<'_>,
@@ -2202,6 +2316,8 @@ impl Worker {
                             &mut next as &mut crate::daemon::media_write::RollingDeferredInput<'_>,
                         ),
                         prior.as_ref(),
+                        paged_selected,
+                        queue_shared,
                         || seen.borrow_mut().fill(true),
                     ))
                     .await
@@ -2272,6 +2388,36 @@ impl Worker {
             )
             .await;
         }
+        if result.is_ok() {
+            // The monitoring PR read may observe UNIT ATTENTION after the
+            // durable PUT. Advance only with the exact retained body witness;
+            // an arbitrary newer local epoch is not physical continuity.
+            if let Some(scope) = &mut active.write_qualification
+                && (active
+                    .deferred_session
+                    .as_ref()
+                    .is_some_and(|session| session.matches_device(&active.device, key))
+                    || active
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.matches_device(&active.device, key)))
+            {
+                scope.advance_known_group(&active.device);
+            }
+        } else if active.write_qualification.is_some() {
+            active.write_qualification = None;
+            active.paged_continuation_qualified = false;
+            active.shared_records_qualified = false;
+        }
+        if result.is_err()
+            && active.paged_route_advertised
+            && let Err(error) = self.clear_paged_route(active).await
+        {
+            log::debug!(
+                "写入失败后的分页路由撤销未确认 {}: {error}",
+                active.device.identity()
+            );
+        }
         if permit.allows(active.claim.round, Phase::Serving)
             && let Some(original) = route_original
             && let Some(witness) = active
@@ -2319,6 +2465,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     shared_recovery: bool,
     range_group: bool,
     route_qualified: bool,
+    automatic_members: Option<u8>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     alternate: Option<(DriveReadOwner, u64)>,
@@ -2363,10 +2510,64 @@ pub(crate) async fn fixture_paged_worker_cohort(
         .observed_active_volume_index(&serial, owner.volume)
         .await
         .unwrap();
+    if matches!(automatic_members, Some(253 | 254)) {
+        let label = read_label_only(&active.device).unwrap();
+        let evidence = crate::managed_catalog::PhysicalWriteEvidence {
+            report_sha256: "ab".repeat(32),
+            ltfs_report_sha256: Some("cd".repeat(32)),
+        };
+        catalog
+            .record_drive_write_qualification(&crate::managed_catalog::DriveWriteQualification {
+                scope: crate::managed_catalog::PhysicalWriteScope {
+                    library_serial: serial.clone(),
+                    drive_serial: owner.drive.clone(),
+                    vendor: "SIM".into(),
+                    product: "TAPE-RS DRIVE".into(),
+                    firmware: "0001".into(),
+                    volume_uuid: owner.volume,
+                    format_time: label.format_time,
+                    profile: crate::managed_catalog::WRITE_QUALIFICATION_PROFILE.into(),
+                },
+                paged_fixed: Some(evidence.clone()),
+                shared_records: Some(evidence),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .claim_writer(&mut active, &permit, owner.claim.round, owner.volume)
+                .await
+                .unwrap(),
+            epoch
+        );
+    }
+    if matches!(automatic_members, Some(0 | 253 | 254 | u8::MAX)) {
+        Box::pin(fixture_qualified_route_http(
+            worker,
+            active,
+            permit,
+            library,
+            owner,
+            epoch,
+            pool,
+            barcode,
+            base,
+            trace,
+            true,
+            automatic_members == Some(u8::MAX),
+            match automatic_members {
+                Some(253) => Some(false),
+                Some(254) => Some(true),
+                _ => None,
+            },
+        ))
+        .await;
+        return;
+    }
     let mut writes = Vec::new();
     let mut originals = Vec::new();
     let mut producers = Vec::new();
-    let member_count = if paged { 17u8 } else { 16u8 };
+    let member_count = automatic_members.unwrap_or(if paged { 17u8 } else { 16u8 });
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let header = STANDARD.encode(
         serde_json::to_vec(&serde_json::json!({"x-amz-meta-format": "typed-ready-original"}))
@@ -2389,7 +2590,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .await
             .unwrap();
         let request = intent.request();
-        if scheduled {
+        if scheduled && (automatic_members.is_none() || index == 0 && member_count > 1) {
             let metadata = crate::ltfs::volume::FileMetadata::replacement(if index == 0 {
                 vec![crate::ltfs::index::Xattr {
                     key: "tapers.s3.headers".into(),
@@ -2439,7 +2640,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             request: request.clone(),
             queue: WriteArrival {
                 independent: true,
-                parent_plan_free: scheduled,
+                parent_plan_free: scheduled && automatic_members.is_none(),
                 at: Instant::now(),
             },
             body,
@@ -2594,10 +2795,17 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .await
             .unwrap()
             .expect("published original must establish bounded predecessor eligibility");
-        assert_eq!(predecessor.files, 17);
-        assert_eq!(predecessor.bytes, 160 << 20);
+        assert_eq!(predecessor.files, u64::from(member_count));
+        let body_bytes = originals
+            .iter()
+            .map(|(_, size, _)| *size as u64)
+            .sum::<u64>();
+        assert_eq!(predecessor.bytes, body_bytes);
         assert_eq!(predecessor.base, base);
-        assert!(predecessor.end_block > 320 && predecessor.after_uid >= 17);
+        assert!(
+            predecessor.end_block > body_bytes / (512 << 10)
+                && predecessor.after_uid >= u64::from(member_count)
+        );
         assert_ne!(predecessor.source_proof, [0; 32]);
         assert_ne!(predecessor.after_view, [0; 32]);
         assert_ne!(predecessor.prefix, [0; 32]);
@@ -2662,6 +2870,9 @@ pub(crate) async fn fixture_paged_worker_cohort(
             barcode,
             base,
             trace.clone(),
+            false,
+            false,
+            None,
         ))
         .await;
         return;
@@ -2773,7 +2984,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             // The actual one-shot producer is interrupted before the outer
             // worker records a terminal fault. This models a crashed owner.
             let grant = rolling
-                .take_ready_shared(&mut small, 3, u64::MAX, |_| true)
+                .take_ready_shared(&mut small, 3, u64::MAX, false, |_| true)
                 .unwrap();
             let mut intents = Vec::new();
             for write in &small {
@@ -3863,7 +4074,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     for (request, size, byte) in originals {
         if scheduled
-            && (byte == 0
+            && ((byte == 0 && (automatic_members.is_none() || member_count > 1))
                 || (range_group && byte == later_byte)
                 || (shared_group && matches!(byte, 0x31..=0x33 | 0x55))
                 || (shared_group && range_group && byte == 0x61))
@@ -3913,6 +4124,9 @@ async fn fixture_qualified_route_http(
     barcode: &str,
     base: ActiveIndexIdentity,
     trace: Arc<std::sync::Mutex<Vec<u8>>>,
+    clean_start: bool,
+    concurrent: bool,
+    short_first: Option<bool>,
 ) {
     use axum::body::Body;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -3972,32 +4186,34 @@ async fn fixture_qualified_route_http(
         .unwrap(),
     );
     let bucket = super::super::http::s3::bucket_name(&serial, &pool.to_string());
-    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = polls.clone();
-    let short = bytes::Bytes::from(vec![0x71; 512 << 10]);
-    let short_sha = format!("{:x}", Sha256::digest(&short));
-    let short_len = short.len();
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        s3.call(
-            axum::http::Request::builder()
-                .method("PUT")
-                .uri(format!("/{bucket}/qualified-ineligible"))
-                .header("content-length", short_len)
-                .header("x-amz-content-sha256", short_sha)
-                .body(Body::from_stream(futures_util::stream::once(async move {
-                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok::<_, std::io::Error>(short)
-                })))
-                .unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(response.status(), 503);
-    assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(requests.try_recv().is_err());
+    if !clean_start {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = polls.clone();
+        let short = bytes::Bytes::from(vec![0x71; 512 << 10]);
+        let short_sha = format!("{:x}", Sha256::digest(&short));
+        let short_len = short.len();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            s3.call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/{bucket}/qualified-ineligible"))
+                    .header("content-length", short_len)
+                    .header("x-amz-content-sha256", short_sha)
+                    .body(Body::from_stream(futures_util::stream::once(async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<_, std::io::Error>(short)
+                    })))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(requests.try_recv().is_err());
+    }
     let data = bytes::Bytes::from(vec![0x7a; 8 << 20]);
     let sha = format!("{:x}", Sha256::digest(&data));
     let query = format!(
@@ -4015,6 +4231,10 @@ async fn fixture_qualified_route_http(
     )
     .unwrap();
     let start = trace.lock().unwrap().len();
+    let observed_library = library.clone();
+    let before_records = observed_library.cartridge(barcode).unwrap().partitions[1]
+        .objects
+        .len();
     let initiator = u32::from(owner.claim.node);
     let actor = std::thread::Builder::new()
         .name("qualified-paged-http".into())
@@ -4030,18 +4250,266 @@ async fn fixture_qualified_route_http(
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .unwrap();
-    let response = native
-        .call(
+    let uri = format!("/{bucket}/qualified-s3");
+    let make_native = |body| {
+        native.call(
             axum::http::Request::builder()
                 .method("PUT")
                 .uri(format!("/v1/fdb/files/{serial}?{query}"))
                 .header("content-length", data.len())
                 .header("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap())
-                .body(Body::from(data.clone()))
+                .body(body)
                 .unwrap(),
         )
-        .await
-        .unwrap();
+    };
+    let make_s3 = |body| {
+        s3.call(
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(&uri)
+                .header("content-length", data.len())
+                .header("x-amz-content-sha256", &sha)
+                .body(body)
+                .unwrap(),
+        )
+    };
+    if let Some(native_short) = short_first {
+        use crate::scsi::cdb::opcode;
+        use futures_util::StreamExt;
+        let short = bytes::Bytes::from(vec![0x71; 173]);
+        let short_sha = format!("{:x}", Sha256::digest(&short));
+        let short_query = format!(
+            "pool={pool}&path={}",
+            URL_SAFE_NO_PAD.encode("/qualified-short")
+        );
+        let short_uri = format!("/{bucket}/qualified-short");
+        let operation = uuid::Uuid::new_v4();
+        let original = if native_short {
+            let response = native.call(axum::http::Request::builder()
+                .method("POST").uri(format!("/v1/fdb/uploads/{serial}/prepare?{short_query}"))
+                .body(Body::from(serde_json::json!({"operation": operation, "size": short.len(), "previous": null, "barcode": barcode, "sha256": short_sha}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let prepared: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            prepared["metadata"].as_str().unwrap().to_owned()
+        } else {
+            // Fail before verified EOF with the same operation identity. The
+            // exact original must remain reusable by the public S3 path.
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri(&short_uri)
+                        .header("content-length", short.len())
+                        .header("x-amz-content-sha256", &short_sha)
+                        .header("x-tapers-operation", operation.to_string())
+                        .body(Body::from(short.slice(..1)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert!(!trace.lock().unwrap()[start..].contains(&opcode::WRITE_6));
+            response.headers()["x-tapers-fdb-write"]
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let polling = Arc::new(tokio::sync::Notify::new());
+        let first_gate = polling.clone();
+        let final_gate = release.clone();
+        // Force the real receive frame budget to coalesce the complete
+        // short record into its already charged owned transfer. Then hold the
+        // final bytes so dispatch cannot race verified EOF.
+        let first_frames = (0..128)
+            .map(|offset| Ok::<_, std::io::Error>(short.slice(offset..offset + 1)))
+            .collect::<Vec<_>>();
+        let rest = short.slice(128..);
+        let slow_body = Body::from_stream(futures_util::stream::iter(first_frames).chain(
+            futures_util::stream::once(async move {
+                first_gate.notify_one();
+                final_gate.notified().await;
+                Ok::<_, std::io::Error>(rest)
+            }),
+        ));
+        let mut upload = Box::pin(if native_short {
+            native.call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/fdb/files/{serial}?{short_query}"))
+                    .header("content-length", short.len())
+                    .header("x-tapers-fdb-write", &original)
+                    .body(slow_body)
+                    .unwrap(),
+            )
+        } else {
+            s3.call(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(&short_uri)
+                    .header("content-length", short.len())
+                    .header("x-amz-content-sha256", &short_sha)
+                    .header("x-tapers-operation", operation.to_string())
+                    .body(slow_body)
+                    .unwrap(),
+            )
+        });
+        tokio::select! {
+            response = &mut upload => panic!("short request finished before first frame: {:?}", response.unwrap().status()),
+            result = tokio::time::timeout(Duration::from_secs(30), polling.notified()) => result.unwrap(),
+        }
+        tokio::select! {
+            response = &mut upload => panic!("short request finished before EOF: {:?}", response.unwrap().status()),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+        }
+        assert!(!trace.lock().unwrap()[start..].contains(&opcode::WRITE_6));
+        release.notify_one();
+        let response = upload.await.unwrap();
+        let status = response.status();
+        if !native_short {
+            assert_eq!(
+                response.headers()["x-tapers-fdb-write"].to_str().unwrap(),
+                original
+            );
+        }
+        let detail = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, if native_short { 201 } else { 200 }, "{detail:?}");
+        let policy = catalog
+            .active_pool_for_route(&serial, route, pool)
+            .await
+            .unwrap()
+            .unwrap();
+        let candidate = catalog
+            .loaded_write_candidate(&serial, route, &owner.drive, &policy)
+            .await
+            .unwrap()
+            .expect("public short root preserves paged continuation");
+        assert!(candidate.pending);
+        assert_eq!(candidate.paged_continuation, Some(true));
+        let aligned = if native_short {
+            make_s3(Body::from(data.clone())).await.unwrap()
+        } else {
+            make_native(Body::from(data.clone())).await.unwrap()
+        };
+        let status = aligned.status();
+        let detail = axum::body::to_bytes(aligned.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(status, if native_short { 200 } else { 201 }, "{detail:?}");
+        assert_eq!(
+            catalog
+                .observed_active_volume_index(&serial, owner.volume)
+                .await
+                .unwrap(),
+            base
+        );
+        let commands = trace.lock().unwrap()[start..].to_vec();
+        assert_eq!(
+            commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+            5
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
+                .count(),
+            2
+        );
+        assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
+        let cartridge = observed_library.cartridge(barcode).unwrap();
+        let records = &cartridge.partitions[1].objects[before_records..];
+        assert_eq!(records.len(), 17);
+        assert_eq!(
+            records[0],
+            crate::scsi::onboarding_test_fixture::LogicalObject::Record(short.to_vec())
+        );
+        let aligned_uri = if native_short {
+            uri.clone()
+        } else {
+            format!("/{bucket}/qualified-native")
+        };
+        for (read_uri, expected) in [(&short_uri, &short), (&aligned_uri, &data)] {
+            let response = s3
+                .call(
+                    axum::http::Request::builder()
+                        .uri(read_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), expected.len())
+                    .await
+                    .unwrap(),
+                *expected
+            );
+        }
+        let (done, stopped) = mpsc::channel();
+        send.send(ExecRequest::Shutdown { done: Some(done) })
+            .unwrap();
+        stopped.recv_timeout(Duration::from_secs(120)).unwrap();
+        actor.join().unwrap();
+        return;
+    }
+    let (response, queued_s3) = if concurrent {
+        use crate::scsi::cdb::opcode;
+        use futures_util::StreamExt;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let first_part = data.slice(..4 << 20);
+        let second_part = data.slice(4 << 20..);
+        let mut first = Box::pin(make_native(Body::from_stream(
+            futures_util::stream::once(async move { Ok::<_, std::io::Error>(first_part) }).chain(
+                futures_util::stream::once(async move {
+                    gate.notified().await;
+                    Ok::<_, std::io::Error>(second_part)
+                }),
+            ),
+        )));
+        let wait_for_first_write = async {
+            while !trace.lock().unwrap()[start..].contains(&opcode::WRITE_6) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            response = &mut first => panic!("first PUT completed before input gate: {:?}", response.unwrap().status()),
+            result = tokio::time::timeout(Duration::from_secs(30), wait_for_first_write) => result.unwrap(),
+        }
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = polls.clone();
+        let second_data = data.clone();
+        let mut second = Box::pin(make_s3(Body::from_stream(futures_util::stream::once(
+            async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::io::Error>(second_data)
+            },
+        ))));
+        let wait_for_queue = async {
+            while polls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            response = &mut first => panic!("first PUT completed before input gate: {:?}", response.unwrap().status()),
+            response = &mut second => panic!("second PUT rejected before first completed: {:?}", response.unwrap().status()),
+            result = tokio::time::timeout(Duration::from_secs(20), wait_for_queue) => result.unwrap(),
+        }
+        assert!(!trace.lock().unwrap()[start..].contains(&opcode::WRITE_FILEMARKS_6));
+        release.notify_one();
+        let (first, second) = tokio::join!(first, second);
+        (first.unwrap(), Some(second.unwrap()))
+    } else {
+        (make_native(Body::from(data.clone())).await.unwrap(), None)
+    };
     let status = response.status();
     let detail = axum::body::to_bytes(response.into_body(), 8192)
         .await
@@ -4058,19 +4526,10 @@ async fn fixture_qualified_route_http(
         .unwrap()
         .expect("next exact qualified head");
     assert_eq!(selected.writer_epoch, Some(epoch));
-    let uri = format!("/{bucket}/qualified-s3");
-    let response = s3
-        .call(
-            axum::http::Request::builder()
-                .method("PUT")
-                .uri(&uri)
-                .header("content-length", data.len())
-                .header("x-amz-content-sha256", &sha)
-                .body(Body::from(data.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = match queued_s3 {
+        Some(response) => response,
+        None => make_s3(Body::from(data.clone())).await.unwrap(),
+    };
     let status = response.status();
     let detail = axum::body::to_bytes(response.into_body(), 8192)
         .await
@@ -4627,6 +5086,8 @@ async fn fixture_later_paged_fault(
         2 << 20,
         None,
         Some(&prior),
+        false,
+        None,
         || {},
     ))
     .await

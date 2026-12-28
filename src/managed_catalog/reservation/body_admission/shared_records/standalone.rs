@@ -128,6 +128,7 @@ async fn pending_at(
     }
     mixed::require_cold_scope_at(tr, &pending, route, epoch, key).await?;
     if !durable::debt::frontier::paged::require_current_shared_at(tr, &pending).await? {
+        pending.require_multiple_members()?;
         let rows = read_page(tr, &volume_prefix_for(namespace, volume), None, 2, false).await?;
         if rows.next.is_some()
             || !matches!(rows.items.as_slice(),[(saved,value)] if *saved==requested_key && value.as_slice()==raw.as_ref())
@@ -195,6 +196,156 @@ async fn require_paged_prefix_at(
         }
     }
     Ok(())
+}
+
+// The only pre-issue recovery allowed for an initial shared reservation.
+// Authenticate unchanged original Q, scope, metadata and all absent later
+// phases. Issued attempts are never eligible for retry by this path.
+async fn unissued_initial_at(
+    tr: &Transaction,
+    first: &ActiveFileIntent,
+    group: Uuid,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    key: ReservationKey,
+) -> Result<Option<(DeferredSharedReservation, SharedMetadata)>> {
+    let pending = load_paged_shared_at(tr, first, group, false).await?;
+    if pending.plan().members()[0].intent() != first
+        || !paged::require_initial_shared_at(tr, &pending).await?
+    {
+        return Err(corrupt());
+    }
+    mixed::require_cold_scope_at(tr, &pending, route, epoch, key).await?;
+    if tr
+        .get(&pending.phase_key(b"issued/"), false)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let rows = read_page(tr, &volume_prefix(first), None, 2, false).await?;
+    if rows.next.is_some()
+        || !matches!(rows.items.as_slice(), [(saved, raw)] if *saved == pending.0.key() && raw.as_slice() == pending.encode().as_slice())
+        || tr.get(&pending.phase_key(b"body/"), false).await?.is_some()
+        || tr
+            .get(&pending.phase_key(b"cancelled/"), false)
+            .await?
+            .is_some()
+    {
+        return Err(corrupt());
+    }
+    pending.0.require_original_claims(tr).await?;
+    require_body_only_at(tr, &pending).await?;
+    deferred_debt::Debt::require_absent_at(tr, &pending).await?;
+    let metadata = require_original_metadata_at(tr, &pending).await?;
+    for member in pending.plan().members() {
+        let intent = member.intent();
+        mixed::require_independent_member_at(tr, intent).await?;
+        let stub = receipt_stub(intent);
+        for key in [
+            op_key(intent.namespace, intent.request_epoch, intent.operation_id),
+            requests::intent_key(&stub),
+            active_batch::claim_key(&stub),
+        ] {
+            if tr.get(&key, false).await?.is_some() {
+                return Err(corrupt());
+            }
+        }
+    }
+    Ok(Some((pending, metadata)))
+}
+
+impl ManagedCatalog {
+    /// A lost reserve reply does not authorize a body write. Under the
+    /// current physical grant prove the original index and clean exact EOD,
+    /// then remove only the still-unissued original Q and paged seed. Leave
+    /// the request's client-visible operation identity retryable.
+    pub(in crate::managed_catalog::reservation::body_admission) async fn recover_unissued_initial_shared(
+        &self,
+        first: &ActiveFileIntent,
+        group: Uuid,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        key: ReservationKey,
+        device: &dyn ScsiTransport,
+    ) -> TapeResult<Option<ActiveIndexIdentity>> {
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let Some((original, _)) = unissued_initial_at(&tr, first, group, route, epoch, key)
+            .await
+            .map_err(tape)?
+        else {
+            return Ok(None);
+        };
+        drop(tr);
+        let transport = deferred_checkpoint::SharedCheckpointTransport::new(device)?;
+        let mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
+        let base = ActiveIndexIdentity::from(mounted.verified_deferred_recovery_index_construct()?);
+        if base != original.plan().index()
+            || mounted.recovery().dp.eod != original.plan().start_block()
+            || mounted.append_position() != original.plan().start_block()
+        {
+            return Err(TapeError::ReadIntegrity("未发令共享原组实际卷尾不同"));
+        }
+        transport.check()?;
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let Some((pending, metadata)) = unissued_initial_at(&tr, first, group, route, epoch, key)
+            .await
+            .map_err(tape)?
+        else {
+            return Err(tape(CatalogError::PoolBusy));
+        };
+        if pending.fingerprint() != original.fingerprint() {
+            return Err(tape(corrupt()));
+        }
+        paged::cancel_shared_first_at(&tr, &pending)
+            .await
+            .map_err(tape)?;
+        for member in pending.plan().members() {
+            let intent = member.intent();
+            let (_, permit) = matching_at(&tr, &receipt_stub(intent))
+                .await
+                .map_err(tape)?
+                .ok_or_else(|| tape(corrupt()))?;
+            maintenance::release(&tr, intent.namespace, permit)
+                .await
+                .map_err(tape)?
+                .apply(&tr);
+            // Retain the immutable request fingerprint in the existing
+            // operation key. Only a matching retry can consume it with new Q.
+            tr.set(
+                &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
+                &requests::retryable_upload_value(&cancellation_fingerprint(intent)),
+            );
+            super::super::super::clear(&tr, intent);
+        }
+        volume_write_binding::refund_unissued_shared_recovery_at(
+            &tr,
+            first,
+            epoch,
+            pending.plan().physical_bytes as u64,
+        )
+        .await
+        .map_err(tape)?;
+        metadata.clear_at(&tr, &pending);
+        tr.set(&pending.phase_key(b"cancelled/"), &pending.encode());
+        tr.clear(&pending.0.key());
+        transport.check()?;
+        tr.commit()
+            .await
+            .map_err(foundationdb::FdbError::from)
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        transport.check()?;
+        Ok(Some(base))
+    }
 }
 
 impl ManagedCatalog {
@@ -385,6 +536,26 @@ impl ManagedCatalog {
         let (proof, end) = self
             .append_standalone_body(volume, packed, verified_lane, || {})
             .await?;
+        let tr = self
+            .db
+            .create_trx()
+            .map_err(CatalogError::from)
+            .map_err(tape)?;
+        let paged = paged::require_initial_shared_at(&tr, &pending)
+            .await
+            .map_err(tape)?;
+        let after = if paged {
+            Some(
+                deferred_debt::Debt::load_at(&tr, &pending, &proof)
+                    .await
+                    .map_err(tape)?
+                    .after_view()
+                    .map_err(tape)?,
+            )
+        } else {
+            None
+        };
+        drop(tr);
         let first = pending.plan().members()[0].intent();
         let witness = PublicationWitness {
             route: pending.plan().route,
@@ -400,6 +571,13 @@ impl ManagedCatalog {
             .await
             .map_err(tape)?;
         witness.check().map_err(tape)?;
+        if let Some(after) = after {
+            volume.activate_first_paged_shared(
+                &end,
+                Sha256::digest(proof.encode()).into(),
+                after,
+            )?;
+        }
         Ok(outcomes)
     }
 
@@ -585,12 +763,18 @@ impl ManagedCatalog {
                 .await
                 .map_err(tape)? =>
             {
-                return Err(TapeError::Refused {
-                    reason: "分页共享原组需要完整前缀恢复".into(),
-                });
+                // Only an authenticated ordinal-zero shared reservation may
+                // recover without a preceding published prefix.
+                paged::require_initial_shared_at(&tr, &pending)
+                    .await
+                    .map_err(tape)?;
             }
             None => {}
         }
+        let initial_paged = paged_prefix.is_none()
+            && paged::require_initial_shared_at(&tr, &pending)
+                .await
+                .map_err(tape)?;
         drop(tr);
         let transport = deferred_checkpoint::SharedCheckpointTransport::new(device)?;
         let mut mounted = LtfsVolume::mount_for_deferred_recovery(&transport, key)?;
@@ -680,7 +864,14 @@ impl ManagedCatalog {
             }
             debt.store_at(&tr, &pending).await.map_err(tape)?;
             tr.set(&pending.phase_key(b"body/"), &proof.encode());
-            if paged_prefix.is_some() {
+            if initial_paged || paged_prefix.is_some() {
+                if initial_paged
+                    && !paged::require_initial_shared_at(&tr, &pending)
+                        .await
+                        .map_err(tape)?
+                {
+                    return Err(tape(corrupt()));
+                }
                 let first = pending.plan().members()[0].intent();
                 let group = PagedSharedGroup::load_at(&tr, first, pending.plan().group(), false)
                     .await

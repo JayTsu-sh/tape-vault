@@ -416,7 +416,7 @@ async fn load_seed(
         || (seed.ordinal == 0) != (seed.predecessor_source == [0; 32])
         || (seed.ordinal == 0) != (seed.prior_files == 0)
         || (seed.ordinal == 0) != (seed.prior_bytes == 0)
-        || (seed.ordinal == 0 && (seed.shared || seed.prior_shared))
+        || (seed.ordinal == 0 && seed.prior_shared)
         || seed
             .prior_files
             .checked_add(seed.members.len() as u64)
@@ -1101,23 +1101,40 @@ pub(in crate::managed_catalog) async fn qualified_route_at(
     let mut key = volume_prefix_for(namespace, base.volume_uuid);
     key.extend_from_slice(&qualified.request_epoch.to_be_bytes());
     key.extend_from_slice(qualified.operation.as_bytes());
-    let Some(raw) = tr.get(&key, false).await? else {
+    let original = if let Some(raw) = tr.get(&key, false).await? {
+        let admission = BodyAppendAdmission::decode(
+            &raw,
+            namespace,
+            qualified.request_epoch,
+            qualified.operation,
+        )?;
+        if !admission.paged_visibility
+            || admission.index != base
+            || admission.reservation != reservation
+            || admission.route != route
+        {
+            return Ok(false);
+        }
+        admission.original
+    } else if qualified.shared {
+        match super::super::super::super::shared_records::load_original_member_identity_at(
+            tr,
+            namespace,
+            base.volume_uuid,
+            qualified.request_epoch,
+            qualified.operation,
+        )
+        .await
+        {
+            Ok(original) => original,
+            Err(CatalogError::Incomplete) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    } else {
         return Ok(false);
     };
-    let admission = BodyAppendAdmission::decode(
-        &raw,
-        namespace,
-        qualified.request_epoch,
-        qualified.operation,
-    )?;
-    let original = &admission.original;
-    if !admission.paged_visibility
-        || original.library_serial != serial
-        || admission.index != base
-        || admission.reservation != reservation
-        || admission.route != route
-        || original.owner_epoch != epoch
-    {
+    let original = &original;
+    if original.library_serial != serial || original.owner_epoch != epoch {
         return Ok(false);
     }
     let Some(head) = load_head(tr, original).await? else {
@@ -1135,6 +1152,191 @@ pub(in crate::managed_catalog) async fn qualified_route_at(
         && proof.end == qualified.end
         && proof.group_count == qualified.groups
         && (!proof.has_shared || qualified.shared))
+}
+
+/// Advisory destination while one exact original owns the paged lane.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::managed_catalog) struct OpenPagedRoute {
+    request_epoch: u64,
+    operation: Uuid,
+    session: Uuid,
+    ordinal: u64,
+    seed: [u8; 32],
+    batch: Uuid,
+    shared_group: bool,
+    pub(in crate::managed_catalog) shared: bool,
+}
+
+pub(in crate::managed_catalog) async fn qualify_admitted_queue_at(
+    tr: &Transaction,
+    admission: &BodyAppendAdmission,
+    shared: bool,
+) -> Result<()> {
+    volume_write_binding::qualify_open_paged_route_at(
+        tr,
+        admission.route,
+        &admission.original,
+        admission.reservation,
+        shared,
+    )
+    .await
+}
+
+pub(in crate::managed_catalog) async fn qualify_open_route_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    route: ActiveLibraryRoute,
+    reservation: crate::scsi::reservation::ReservationKey,
+    shared: bool,
+) -> Result<OpenPagedRoute> {
+    let head = load_head(tr, original).await?.ok_or_else(corrupt)?;
+    if head.phase != Phase::Reserved {
+        return Err(CatalogError::Incomplete);
+    }
+    let seed = load_seed(tr, original, &head).await?;
+    let hint = OpenPagedRoute {
+        request_epoch: original.request_epoch,
+        operation: original.operation_id,
+        session: head.session,
+        ordinal: head.ordinal,
+        seed: head.seed,
+        batch: seed.batch,
+        shared_group: seed.shared,
+        shared,
+    };
+    let (_, base) =
+        active_volume::observed_at(tr, &original.library_serial, original.volume_id).await?;
+    if !open_route_at(
+        tr,
+        &original.library_serial,
+        route,
+        original.owner_epoch,
+        base,
+        reservation,
+        &hint,
+    )
+    .await?
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    Ok(hint)
+}
+
+pub(in crate::managed_catalog) async fn open_route_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    base: ActiveIndexIdentity,
+    reservation: crate::scsi::reservation::ReservationKey,
+    hint: &OpenPagedRoute,
+) -> Result<bool> {
+    use super::super::super::super::shared_records::DeferredSharedReservation;
+    let namespace = route.route.namespace;
+    if active_volume::recovery_active(tr, base.volume_uuid).await? {
+        return Ok(false);
+    }
+    let mut key = volume_prefix_for(namespace, base.volume_uuid);
+    let (original, bound_scope, member_digest) = if hint.shared_group {
+        key.extend_from_slice(hint.batch.as_bytes());
+        let Some(raw) = tr.get(&key, false).await? else {
+            return Ok(false);
+        };
+        let pending = DeferredSharedReservation::decode(&raw)?;
+        let plan = pending.plan();
+        let original = plan.members()[0].intent().clone();
+        if !hint.shared
+            || plan.index() != base
+            || plan.reservation() != reservation
+            || plan.route != route
+        {
+            return Ok(false);
+        }
+        let scope = scope_for_parts(
+            &original,
+            plan.route,
+            plan.index(),
+            plan.partition(),
+            crate::tape::commands::BATCH_RECORD_BYTES as u32,
+            plan.reservation(),
+        );
+        (original, scope, pending.fingerprint())
+    } else {
+        key.extend_from_slice(&hint.request_epoch.to_be_bytes());
+        key.extend_from_slice(hint.operation.as_bytes());
+        let Some(raw) = tr.get(&key, false).await? else {
+            return Ok(false);
+        };
+        let admission =
+            BodyAppendAdmission::decode(&raw, namespace, hint.request_epoch, hint.operation)?;
+        if !admission.paged_visibility
+            || admission.index != base
+            || admission.route != route
+            || admission.reservation != reservation
+        {
+            return Ok(false);
+        }
+        let scope = scope_for(&admission);
+        (admission.original, scope, digest(&raw))
+    };
+    if original.library_serial != serial
+        || original.owner_epoch != epoch
+        || original.volume_id != base.volume_uuid
+        || original.namespace != namespace
+        || original.request_epoch != hint.request_epoch
+        || original.operation_id != hint.operation
+    {
+        return Ok(false);
+    }
+    let Some(head) = load_head(tr, &original).await? else {
+        return Ok(false);
+    };
+    if head.session != hint.session || head.ordinal != hint.ordinal || head.seed != hint.seed {
+        return Ok(false);
+    }
+    let seed = load_seed(tr, &original, &head).await?;
+    if seed.scope != bound_scope
+        || seed.batch != hint.batch
+        || seed.shared != hint.shared_group
+        || seed.members.first().is_none_or(|member| {
+            member.epoch != hint.request_epoch
+                || member.operation != hint.operation
+                || member.admission != member_digest
+        })
+        || (seed.prior_shared && !hint.shared)
+    {
+        return Ok(false);
+    }
+    let root = if head.ordinal == 0 {
+        original.clone()
+    } else {
+        let root_head = group_head_at(tr, &original, &head, 0).await?;
+        let root_seed = load_seed(tr, &original, &root_head).await?;
+        if root_seed.shared {
+            super::super::super::super::shared_records::load_paged_shared_at(
+                tr,
+                &original,
+                root_seed.batch,
+                false,
+            )
+            .await?
+            .plan()
+            .members()[0]
+                .intent()
+                .clone()
+        } else {
+            read_admission(tr, &original, &root_seed.members[0])
+                .await?
+                .original
+        }
+    };
+    checkpoint::require_no_unregistered_checkpoint_at(tr, &root).await?;
+    if root != original {
+        checkpoint::require_no_unregistered_checkpoint_at(tr, &original).await?;
+    }
+    volume_write_binding::require_execution_at(tr, namespace, original.volume_id, epoch).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1377,6 +1579,33 @@ async fn historical_admission(
     }
     Ok(proof.admission)
 }
+async fn published_seed_leader(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+    head: &Head,
+    seed: &OriginalGroup,
+) -> Result<(ActiveFileIntent, ActiveIndexIdentity)> {
+    let member = &seed.members[0];
+    if seed.shared {
+        let pending = super::super::super::super::shared_records::load_original_identity_at(
+            tr,
+            original.namespace,
+            original.volume_id,
+            seed.batch,
+        )
+        .await?;
+        require_shared_seed(seed, head, &pending)?;
+        return Ok((
+            pending.plan().members()[0].intent().clone(),
+            pending.plan().index(),
+        ));
+    }
+    let admission = historical_admission(tr, original, member).await?;
+    if seed.scope != scope_for(&admission) || seed.batch != admission.batch {
+        return Err(corrupt());
+    }
+    Ok((admission.original, admission.index))
+}
 async fn require_claims_at(tr: &Transaction, member: &ActiveFileIntent) -> Result<()> {
     let receipt = receipt_stub(member);
     let reverse = super::super::super::super::super::volume_key(member);
@@ -1466,7 +1695,8 @@ async fn snapshot_with_head(
         load_seed(tr, original, &first),
         load_seed(tr, original, latest)
     )?;
-    let first_admission = historical_admission(tr, original, &first_seed.members[0]).await?;
+    let (first_leader, first_base) =
+        published_seed_leader(tr, original, &first, &first_seed).await?;
     let last = archived_group_phase_at(tr, original, latest, &last_seed).await?;
     if first.ordinal != latest.ordinal {
         let first_group = archived_group_phase_at(tr, original, &first, &first_seed).await?;
@@ -1475,8 +1705,6 @@ async fn snapshot_with_head(
     require_paged_chain(std::slice::from_ref(&last))?;
     let (files, bytes) = last_seed.totals()?;
     if first_seed.scope != last_seed.scope
-        || first_seed.scope != scope_for(&first_admission)
-        || first_seed.batch != first_admission.batch
         || first_seed.prior_files != 0
         || first_seed.prior_bytes != 0
     {
@@ -1488,13 +1716,13 @@ async fn snapshot_with_head(
         membership_root: membership_root(latest)?,
         start: first_seed.start,
         scope: first_seed.scope,
-        first_leader: first_admission.original,
+        first_leader,
         group_count: published_count(latest)?,
         files,
         bytes,
         source_proof: source,
         prefix,
-        base: first_admission.index,
+        base: first_base,
         end: last.end,
         after: last.after,
         after_uid: last.after_uid,
@@ -1789,6 +2017,20 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn fixture_dam
     *last ^= 1;
     tr.set(&key, &raw);
 }
+pub(in crate::managed_catalog::reservation::body_admission) async fn require_initial_shared_at(
+    tr: &Transaction,
+    pending: &super::super::super::super::shared_records::DeferredSharedReservation,
+) -> Result<bool> {
+    if !require_current_shared_at(tr, pending).await? {
+        return Ok(false);
+    }
+    let first = pending.plan().members()[0].intent();
+    let head = load_head(tr, first).await?.ok_or_else(corrupt)?;
+    if head.ordinal != 0 {
+        return Err(corrupt());
+    }
+    Ok(true)
+}
 pub(in crate::managed_catalog::reservation::body_admission) async fn require_current_shared_at(
     tr: &Transaction,
     pending: &super::super::super::super::shared_records::DeferredSharedReservation,
@@ -1811,18 +2053,16 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn prepare_sha
     let seed = load_seed(tr, first, &head).await?;
     require_shared_seed(&seed, &head, group.pending())?;
     let summary = Group::capture_shared(group)?;
-    let prior = group_head_at(
-        tr,
-        first,
-        &head,
-        head.ordinal.checked_sub(1).ok_or_else(corrupt)?,
-    )
-    .await?;
-    let prior_seed = load_seed(tr, first, &prior).await?;
-    require_paged_chain(&[
-        archived_group_phase_at(tr, first, &prior, &prior_seed).await?,
-        summary.clone(),
-    ])?;
+    if head.ordinal == 0 {
+        require_paged_chain(std::slice::from_ref(&summary))?;
+    } else {
+        let prior = group_head_at(tr, first, &head, head.ordinal - 1).await?;
+        let prior_seed = load_seed(tr, first, &prior).await?;
+        require_paged_chain(&[
+            archived_group_phase_at(tr, first, &prior, &prior_seed).await?,
+            summary.clone(),
+        ])?;
+    }
     let key = phase_key(first, &head, b'b');
     let value = body_value(&key, &summary);
     if head.phase != Phase::Reserved
@@ -1871,6 +2111,71 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn prepare_sha
     rows.extend([(key, value), (hkey, hvalue)]);
     Ok(rows)
 }
+/// Remove only an ordinal-zero reservation with no registered/published
+/// group or MMR leaf. The caller separately forbids a physical issue and
+/// releases all original member claims in this same transaction.
+pub(in crate::managed_catalog::reservation::body_admission) async fn cancel_shared_first_at(
+    tr: &Transaction,
+    pending: &super::super::super::super::shared_records::DeferredSharedReservation,
+) -> Result<()> {
+    if !require_initial_shared_at(tr, pending).await? {
+        return Err(corrupt());
+    }
+    let first = pending.plan().members()[0].intent();
+    let head = load_head(tr, first).await?.ok_or_else(corrupt)?;
+    let seed = load_seed(tr, first, &head).await?;
+    checkpoint::require_no_unregistered_checkpoint_at(tr, first).await?;
+    if head.phase != Phase::Reserved
+        || !head.peaks.is_empty()
+        || tr
+            .get(&archive_key(first, head.session), false)
+            .await?
+            .is_some()
+        || tr
+            .get(&phase_key(first, &head, b'b'), false)
+            .await?
+            .is_some()
+        || tr
+            .get(&phase_key(first, &head, b'p'), false)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::PoolBusy);
+    }
+    for (position, member) in seed.members.iter().enumerate() {
+        let key = point_key(first, member);
+        let raw = tr.get(&key, false).await?.ok_or_else(corrupt)?;
+        if decode::<MemberPoint>(&key, &raw)? != point(&head, position, member) {
+            return Err(corrupt());
+        }
+        tr.clear(&key);
+    }
+    tr.clear(&phase_key(first, &head, b'r'));
+    tr.clear(&head_key(first));
+    Ok(())
+}
+
+pub(in crate::managed_catalog::reservation::body_admission) async fn reserve_shared_first_at(
+    tr: &Transaction,
+    pending: &super::super::super::super::shared_records::DeferredSharedReservation,
+) -> Result<()> {
+    let first = pending.plan().members()[0].intent();
+    if load_head(tr, first).await?.is_some() {
+        return Err(CatalogError::PoolBusy);
+    }
+    let seed = shared_seed(
+        pending,
+        pending.plan().group(),
+        0,
+        [0; 32],
+        [0; 32],
+        0,
+        0,
+        false,
+    )?;
+    install_seed(tr, first, seed, Vec::new(), &[]).await
+}
+
 pub(in crate::managed_catalog::reservation::body_admission) async fn reserve_shared_next_at(
     tr: &Transaction,
     pending: &super::super::super::super::shared_records::DeferredSharedReservation,
@@ -1973,6 +2278,40 @@ async fn head_for_member(
         return Err(corrupt());
     }
     Ok((head, point))
+}
+
+/// Classify the exact first original. A first shared group can itself be
+/// pending, in which case its original must be recovered before any checkpoint.
+pub(in crate::managed_catalog::reservation::body_admission) async fn initial_shared_group_at(
+    tr: &Transaction,
+    leader: &ActiveFileIntent,
+) -> Result<Option<(Uuid, bool)>> {
+    if load_point(tr, leader).await?.is_none() {
+        return Ok(None);
+    }
+    let (head, point) = head_for_member(tr, leader).await?;
+    if point.ordinal != 0 || point.position != 0 {
+        return Ok(None);
+    }
+    let first = group_head_at(tr, leader, &head, 0).await?;
+    let seed = load_seed(tr, leader, &first).await?;
+    if !seed.shared {
+        return Ok(None);
+    }
+    let pending = !matches!(first.phase, Phase::Published { .. });
+    if pending {
+        let original = super::super::super::super::shared_records::load_paged_shared_at(
+            tr, leader, seed.batch, false,
+        )
+        .await?;
+        require_shared_seed(&seed, &first, &original)?;
+        if original.plan().members()[0].intent() != leader {
+            return Err(corrupt());
+        }
+    } else if published_seed_leader(tr, leader, &first, &seed).await?.0 != *leader {
+        return Err(corrupt());
+    }
+    Ok(Some((seed.batch, pending)))
 }
 
 /// Active, wholly published prefix. No earlier original is retired merely
@@ -2479,10 +2818,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn pending_fir
     }
     let first = group_head_at(tr, original, &head, 0).await?;
     let seed = load_seed(tr, original, &first).await?;
-    let leader = historical_admission(tr, original, &seed.members[0])
-        .await?
-        .original;
-    Ok(leader)
+    Ok(published_seed_leader(tr, original, &first, &seed).await?.0)
 }
 
 pub(in crate::managed_catalog::reservation::body_admission) async fn occupied_at(

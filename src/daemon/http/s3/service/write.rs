@@ -871,7 +871,7 @@ pub(super) async fn put(
     });
     let checksum = input.headers.checksum;
     let saved = std::mem::take(&mut input.headers.saved);
-    let pump = input.pump(sender);
+    let mut pump = Some(input.pump(sender));
     let _turn = match &nested {
         Some((prefix, _, (path, _))) if path != parent => Some(
             tokio::time::timeout_at(deadline, prefix.turn.lock())
@@ -1000,15 +1000,24 @@ pub(super) async fn put(
         }
     };
     let original_wire = http::upload::encode_intent(&request).map_err(invalid)?;
+    let independent = original.is_none() && parent.is_empty();
+    let short = length > 0 && length < crate::tape::commands::BATCH_RECORD_BYTES as u64;
+    // The replay branch did not execute logical_upload_at again. Check the
+    // exact request's current root and private parent plan before allowing a
+    // shared physical record, even for a recovered original operation.
+    let shared_short = independent
+        && short
+        && s.catalog
+            .independent_short_root_upload(route, &request)
+            .await
+            .map_err(catalog_error)?;
     let arrival = crate::daemon::executor::write_queue::WriteArrival {
-        independent: original.is_none() && parent.is_empty(),
-        // A fresh server-created operation has passed logical_upload_at,
-        // which checks any implicit-parent plan against the complete spec.
-        // A matching nonempty plan cannot describe this root-only request.
-        parent_plan_free: original.is_none()
-            && parent.is_empty()
-            && request.parent_path == b"/"
-            && request.operation_id == operation,
+        independent,
+        parent_plan_free: if short {
+            shared_short
+        } else {
+            independent && request.parent_path == b"/" && request.operation_id == operation
+        },
         at: arrived,
     };
     let library = owner.context.clone();
@@ -1018,6 +1027,25 @@ pub(super) async fn put(
         "{}:{}:{}",
         namespace, request.request_epoch, request.operation_id
     );
+    if shared_short {
+        // The single short record and verified EOF fit the original two-slot
+        // intake window. Do not occupy the drive waiting for a slow HTTP body
+        // or dispatch it before the queue can prove the final record.
+        let receive = pump.take().expect("pending short intake");
+        let input = tokio::time::timeout_at(deadline, receive)
+            .await
+            .unwrap_or_else(|_| Err(S3Error::new(408, "RequestTimeout", "上传正文超时")));
+        if let Err(error) = input {
+            return Ok(upload_failure_response(
+                Err(error),
+                &ReadError::Failed("短记录正文未完整接收".into()),
+                "写带前已拒绝",
+                &original_status,
+                original_wire,
+            ));
+        }
+        owner.check(s, serial).await?;
+    }
     let (round, epoch) = (owner.drive.claim.round, owner.epoch);
     let mut writer = tokio::task::spawn_blocking(move || {
         admission.run(|| {
@@ -1031,13 +1059,17 @@ pub(super) async fn put(
             })
         })
     });
-    let (input, result) = tokio::select! {
+    let (input, result) = if let Some(pump) = pump {
+        tokio::select! {
             biased;
             input = tokio::time::timeout_at(deadline, pump) => {
                 let input = input.unwrap_or_else(|_| Err(S3Error::new(408, "RequestTimeout", "上传正文超时")));
                 (input, writer.await)
             }
             result = &mut writer => (Err(unavailable("写驱提前结束接收")), result),
+        }
+    } else {
+        (Ok(()), writer.await)
     };
     let result = match result {
         Ok(result) => result,

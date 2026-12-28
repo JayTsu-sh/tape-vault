@@ -396,7 +396,11 @@ async fn write_local(
     }
     let arrival = WriteArrival {
         independent: intent.expected_version.is_none() && intent.parent_path == b"/",
-        parent_plan_free: false,
+        parent_plan_free: !range_only
+            && catalog
+                .independent_short_root_upload(route, &intent)
+                .await
+                .map_err(|error| busy(&error))?,
         at: std::time::Instant::now(),
     };
     if let Some(admitted) = admitted {
@@ -411,7 +415,14 @@ async fn write_local(
     let mut transfer = Some(Box::pin(http::upload::receive_stream(
         body, sender, size, digest, timeout,
     )));
-    if range_only {
+    if arrival.parent_plan_free {
+        // A single real short record and its verified EOF fit the existing
+        // bounded direct window (two slots). Keep slow intake outside the
+        // drive actor so shared selection cannot race the producer's EOF.
+        if let Some(intake) = transfer.take() {
+            intake.await?;
+        }
+    } else if range_only {
         // A later range must not occupy the drive actor while the earliest
         // record is missing. Prime the same direct buffer off the actor;
         // its subsequent prime is idempotent and no bytes are copied here.

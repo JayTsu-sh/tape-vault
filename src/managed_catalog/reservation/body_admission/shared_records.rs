@@ -30,7 +30,8 @@ pub(in crate::managed_catalog) use deferred_publish::{
     confirmed_shared_receipt_at, shared_source_at,
 };
 pub(in crate::managed_catalog::reservation::body_admission) use paged_shared::{
-    PagedSharedGroup, SharedGroupSummary, load_pending_at as load_paged_shared_at,
+    PagedSharedGroup, SharedGroupSummary, load_original_identity_at,
+    load_original_member_identity_at, load_pending_at as load_paged_shared_at,
 };
 use std::io::Read;
 
@@ -700,8 +701,23 @@ impl DeferredSharedReservation {
     }
 
     fn validate(pending: PendingSharedRecords, metadata: [u8; 32]) -> Result<Self> {
-        if pending
-            .plan
+        // A qualified paged session can start or append one exact short record
+        // when no second compatible input is ready. All standalone and legacy
+        // mixed producers independently require multiple nonempty members.
+        let short_singleton = matches!(pending.plan.members.as_slice(), [member]
+            if member.intent().expected_size > 0
+            && member.intent().expected_size < BATCH_RECORD_BYTES as u64
+            && pending.plan.tail == SharedTail::Short);
+        let reservation = Self(pending, metadata);
+        if !short_singleton {
+            reservation.require_multiple_members()?;
+        }
+        Ok(reservation)
+    }
+
+    fn require_multiple_members(&self) -> Result<()> {
+        if self
+            .plan()
             .members
             .iter()
             .filter(|member| member.intent().expected_size > 0)
@@ -710,7 +726,7 @@ impl DeferredSharedReservation {
         {
             return Err(CatalogError::Invalid("延迟共享记录需要至少两个非空成员"));
         }
-        Ok(Self(pending, metadata))
+        Ok(())
     }
 
     pub(in crate::managed_catalog::reservation::body_admission) fn encode(&self) -> Vec<u8> {
@@ -877,6 +893,7 @@ pub(crate) struct PendingSharedRecovery {
 /// range. This is recovery discovery only, and carries no command authority.
 /// A legacy SRR1 row, mixed envelope or incomplete phase cannot be mistaken
 /// for the ordinary body append protocol.
+
 pub(super) async fn classify_pending_at(
     tr: &Transaction,
     serial: &str,
@@ -909,6 +926,7 @@ pub(super) async fn classify_pending_at(
         return Err(corrupt());
     }
     volume_write_binding::require_execution_at(tr, namespace, volume, writer_epoch).await?;
+    pending.require_multiple_members()?;
     let mixed = rows.items.len() > 1;
     let issue = tr.get(&pending.phase_key(b"issued/"), false).await?;
     if mixed {
@@ -1140,7 +1158,7 @@ impl ManagedCatalog {
             proof: packed.record_proof(),
         };
         let value = pending.encode();
-        self.reserve_shared_records_inner(&pending, &value, &[], None)
+        self.reserve_shared_records_inner(&pending, &value, &[], None, false, false)
             .await
     }
 
@@ -1169,14 +1187,43 @@ impl ManagedCatalog {
         guard.check()
     }
 
+    pub(crate) async fn reserve_first_paged_shared_records_with_guard(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        guard: &crate::ltfs::volume::DeferredSharedIssueGuard<'_>,
+        queueable: bool,
+    ) -> TapeResult<()> {
+        volume.require_shared_clean_baseline(guard)?;
+        self.reserve_initial_shared_records(volume, packed, true, queueable)
+            .await?;
+        guard.check()
+    }
+
     pub(crate) async fn reserve_deferred_shared_records(
         &self,
         volume: &mut LtfsVolume<'_>,
         packed: &PackedSharedRecords,
     ) -> TapeResult<()> {
+        self.reserve_initial_shared_records(volume, packed, false, false)
+            .await
+    }
+
+    async fn reserve_initial_shared_records(
+        &self,
+        volume: &mut LtfsVolume<'_>,
+        packed: &PackedSharedRecords,
+        paged: bool,
+        queueable: bool,
+    ) -> TapeResult<()> {
         volume.require_deferred_shared_execution_capability()?;
         let pending = DeferredSharedReservation::new(packed)
             .map_err(|error| TapeError::Catalog(error.to_string()))?;
+        if !paged {
+            pending
+                .require_multiple_members()
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+        }
         let start = volume.body_append_start()?;
         let plan = pending.plan();
         if start.block_size as usize != BATCH_RECORD_BYTES
@@ -1210,6 +1257,8 @@ impl ManagedCatalog {
                 pending.phase_key(b"body/"),
             ],
             Some(&packed.metadata),
+            paged,
+            queueable,
         )
         .await
         .map_err(|error| TapeError::Catalog(error.to_string()))
@@ -1277,7 +1326,10 @@ impl ManagedCatalog {
         )
         .await?;
         volume_write_binding::require_body_reservation_at(tr, first, plan.reservation).await?;
-        require_no_live_frontier_at(tr, first.namespace, first.volume_id).await?;
+        if !paged_shared::require_initial_paged_attempt_at(tr, pending).await? {
+            pending.require_multiple_members()?;
+            require_no_live_frontier_at(tr, first.namespace, first.volume_id).await?;
+        }
         Self::verify_reserved_append_tail_at(
             tr,
             &first.library_serial,
@@ -1334,6 +1386,9 @@ impl ManagedCatalog {
             || tr.get(&pending.phase_key(b"body/"), false).await?.is_some()
         {
             return Err(CatalogError::PoolBusy);
+        }
+        if paged_shared::require_initial_paged_attempt_at(&tr, &pending).await? {
+            durable::debt::frontier::paged::cancel_shared_first_at(&tr, &pending).await?;
         }
         for member in pending.plan().members() {
             let intent = member.intent();
@@ -1528,6 +1583,18 @@ impl ManagedCatalog {
             proof.debt = debt.fingerprint();
             debt.store_at(&tr, &pending).await.map_err(catalog)?;
             tr.set(&body, &proof.encode());
+            if paged_shared::require_initial_paged_attempt_at(&tr, &pending)
+                .await
+                .map_err(catalog)?
+            {
+                let first = pending.plan().members()[0].intent();
+                let group = PagedSharedGroup::load_at(&tr, first, pending.plan().group(), false)
+                    .await
+                    .map_err(catalog)?;
+                durable::debt::frontier::paged::prepare_shared_registered_at(&tr, &group)
+                    .await
+                    .map_err(catalog)?;
+            }
             volume.require_mixed_shared_body_witness(&end)?;
             tr.commit()
                 .await
@@ -1593,6 +1660,8 @@ impl ManagedCatalog {
         value: &[u8],
         blocked_keys: &[Vec<u8>],
         metadata: Option<&SharedMetadata>,
+        paged: bool,
+        queueable: bool,
     ) -> Result<()> {
         let plan = pending.plan();
         let first = plan.members[0].intent();
@@ -1687,6 +1756,21 @@ impl ManagedCatalog {
             return Err(CatalogError::PoolBusy);
         }
         let pool = first.pool_id.ok_or(CatalogError::Incomplete)?;
+        if paged {
+            let raw = tr
+                .get(&control::pool_key(first.namespace, pool), false)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            let policy = control::decode_pool(pool, &raw)?;
+            let count =
+                active_volume::file_count_at(&tr, &first.library_serial, first.volume_id).await?;
+            if count
+                .checked_add(plan.members().len() as u64)
+                .is_none_or(|count| count > policy.file_limit)
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
         control::fs_node_tasks::require_pool_writable_in(&tr, first.namespace, pool, true).await?;
         for member in plan.members() {
             let intent = member.intent();
@@ -1734,6 +1818,20 @@ impl ManagedCatalog {
         }
         tr.set(&key, value);
         pending.require_original_claims(&tr).await?;
+        if paged {
+            let deferred = deferred.as_ref().ok_or(CatalogError::Incomplete)?;
+            durable::debt::frontier::paged::reserve_shared_first_at(&tr, deferred).await?;
+            if queueable {
+                Box::pin(volume_write_binding::qualify_open_paged_route_at(
+                    &tr,
+                    plan.route,
+                    first,
+                    plan.reservation(),
+                    true,
+                ))
+                .await?;
+            }
+        }
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(())
     }

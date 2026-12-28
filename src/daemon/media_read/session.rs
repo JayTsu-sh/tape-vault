@@ -222,6 +222,14 @@ impl MountedReadLabel {
         })
     }
 
+    pub(crate) fn witnessed_label(
+        &self,
+        device: &dyn ScsiTransport,
+        volume: Uuid,
+    ) -> Option<&LtfsLabel> {
+        self.matches(device, volume).then_some(&self.label)
+    }
+
     fn matches(&self, device: &dyn ScsiTransport, volume: Uuid) -> bool {
         self.label.volume_uuid == volume
             && self.device == device.identity()
