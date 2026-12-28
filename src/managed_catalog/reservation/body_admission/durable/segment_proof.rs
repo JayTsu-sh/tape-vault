@@ -539,14 +539,24 @@ struct RecordingReader<'a, R> {
     failed: &'a AtomicBool,
 }
 
-impl<R: Read> Read for RecordingReader<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let stopped = || std::io::Error::other("分段证明写入失败");
+impl<R: Read> RecordingReader<'_, R> {
+    fn check_worker(&self) -> std::io::Result<()> {
         if self.failed.load(Ordering::Acquire) {
-            return Err(stopped());
+            return Err(std::io::Error::other("分段证明写入失败"));
         }
-        let max = buffer.len().min((RECORD - self.offset % RECORD) as usize);
-        let n = self.source.read(&mut buffer[..max])?;
+        Ok(())
+    }
+
+    fn observe_primed(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.check_worker()?;
+        if self.offset != 0 || data.is_empty() || data.len() as u64 != self.size.min(RECORD) {
+            return Err(std::io::Error::other("延迟正文首记录与原长度不同"));
+        }
+        self.source.observe(data)?;
+        self.record_read(data.len())
+    }
+
+    fn record_read(&mut self, n: usize) -> std::io::Result<()> {
         self.offset += n as u64;
         if n != 0 && self.offset.is_multiple_of(RECORD) {
             self.pending.push(self.source.chunk_prefix());
@@ -559,6 +569,16 @@ impl<R: Read> Read for RecordingReader<'_, R> {
         if let Some(hashes) = self.source.take_paged_hashes(false) {
             (self.enqueue)(PageWork::Range(hashes))?;
         }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for RecordingReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.check_worker()?;
+        let max = buffer.len().min((RECORD - self.offset % RECORD) as usize);
+        let n = self.source.read(&mut buffer[..max])?;
+        self.record_read(n)?;
         Ok(n)
     }
 }
@@ -581,7 +601,8 @@ impl ManagedCatalog {
             reader,
             metadata,
             cap,
-            |volume, path, mut source, metadata, size, cap, reservation| {
+            None,
+            |volume, path, mut source, _, metadata, size, cap, reservation| {
                 volume.append_deferred_managed_file(
                     path,
                     &mut source,
@@ -601,10 +622,12 @@ impl ManagedCatalog {
         reader: &mut DeferredUploadDigests<R>,
         metadata: Option<&crate::ltfs::volume::FileMetadata>,
         cap: usize,
+        first: Option<crate::scsi::buffer::TransferBuffer>,
         write: impl FnOnce(
             &mut LtfsVolume<'_>,
             &str,
             &mut (dyn Read + Send),
+            Option<crate::scsi::buffer::TransferBuffer>,
             Option<&crate::ltfs::volume::FileMetadata>,
             u64,
             usize,
@@ -703,15 +726,26 @@ impl ManagedCatalog {
                 enqueue: &mut enqueue,
                 failed,
             };
-            let result = write(
-                volume,
-                &path,
-                &mut source,
-                metadata,
-                intent.expected_size,
-                cap,
-                member.reservation,
-            )
+            let result = (|| {
+                if let Some(primed) = &first {
+                    let len = intent.expected_size.min(RECORD) as usize;
+                    let data = primed
+                        .as_slice()
+                        .get(..len)
+                        .ok_or_else(|| TapeError::ReadIntegrity("延迟正文首记录缓冲不足"))?;
+                    source.observe_primed(data)?;
+                }
+                write(
+                    volume,
+                    &path,
+                    &mut source,
+                    first,
+                    metadata,
+                    intent.expected_size,
+                    cap,
+                    member.reservation,
+                )
+            })()
             .and_then(|size| {
                 if size != intent.expected_size || source.offset != intent.expected_size {
                     return Err(TapeError::ReadIntegrity("实际延迟正文长度与原预约不同"));
