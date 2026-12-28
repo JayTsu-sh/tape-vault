@@ -56,6 +56,9 @@ fn serve_sequence(
                 path,
                 body: String::from_utf8_lossy(&req_body).into_owned(),
             });
+            if status == 0 {
+                continue;
+            }
             write!(
                 stream,
                 "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -364,4 +367,365 @@ fn cli_rejects_blocked_without_reason() {
     let result = cli(&endpoint, &["onboard-status", "IBM-01"]);
     task.join().unwrap();
     assert!(!result.status.success());
+}
+
+#[test]
+fn task_show_reads_the_original_onboard_receipt() {
+    let namespace = Uuid::new_v4();
+    let id = format!("onboard:IBM-01:{namespace}");
+    let original: Value = serde_json::from_str(&receipt(namespace, "blocked", true)).unwrap();
+    let mut task = original.clone();
+    task["task_id"] = json!(id);
+    task["kind"] = json!("library-onboard");
+    let (address, captured, server) = serve_sequence(vec![(200, task.to_string())]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &address, "task", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    assert_eq!(
+        captured.lock().unwrap()[0].path,
+        format!("/admin/library-tasks/{id}")
+    );
+    let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(shown["phase"], original["phase"]);
+    assert_eq!(shown["reason"], original["reason"]);
+    assert_eq!(shown["task_id"], id);
+}
+
+#[test]
+fn filtered_task_list_includes_lifecycle_tasks_without_an_active_route() {
+    let namespace = Uuid::new_v4();
+    let id = format!("onboard:IBM-01:{namespace}");
+    let mut task: Value = serde_json::from_str(&receipt(namespace, "blocked", false)).unwrap();
+    task["kind"] = json!("library-onboard");
+    task["task_id"] = json!(id);
+    let (address, requests, server) = serve_sequence(vec![
+        (
+            200,
+            json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[],"next":"next-page"})
+                .to_string(),
+        ),
+        (
+            200,
+            json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[task],"next":null}).to_string(),
+        ),
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &address, "task", "list", "-l", "IBM-01"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown, json!({"version":1,"items":[task]}));
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests[0].path,
+        "/admin/libraries/IBM-01/lifecycle-tasks?scope=global"
+    );
+    assert_eq!(
+        requests[1].path,
+        "/admin/libraries/IBM-01/lifecycle-tasks?after=next-page"
+    );
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn task_show_reads_old_handoff_receipt_by_original_identity() {
+    let namespace = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let id = format!("handoff:IBM-01:{namespace}:{operation}");
+    let record = json!({
+        "library_serial":"IBM-01", "namespace":namespace, "operation":operation, "release":null,
+        "phase":"released", "detail":"已交还", "kind":"library-release","task_id":id
+    });
+    let (address, requests, server) = serve_sequence(vec![(200, record.to_string())]);
+    let out = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &address, "task", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    assert_eq!(
+        requests.lock().unwrap()[0].path,
+        format!("/admin/library-tasks/{id}")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        record
+    );
+}
+
+#[test]
+fn task_show_can_continue_past_a_metadata_node_without_the_library_scope() {
+    let namespace = Uuid::new_v4();
+    let id = format!("onboard:IBM-01:{namespace}");
+    let mut record: Value = serde_json::from_str(&receipt(namespace, "online", false)).unwrap();
+    record["task_id"] = json!(id);
+    record["kind"] = json!("library-onboard");
+    let (scoped, _, scoped_server) = serve_sequence(vec![(
+        404,
+        json!({"error":"library_task_scope_unavailable"}).to_string(),
+    )]);
+    let (global, _, global_server) = serve_sequence(vec![(200, record.to_string())]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &scoped, "-e", &global, "task", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    scoped_server.join().unwrap();
+    global_server.join().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        record
+    );
+}
+
+#[test]
+fn task_list_does_not_report_success_for_a_missing_continuation_page() {
+    let (endpoint, _, server) = serve_sequence(vec![
+        (
+            200,
+            json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[],"next":"next"}).to_string(),
+        ),
+        (404, json!({"error":"library_task_not_found"}).to_string()),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &endpoint, "-l", "IBM-01", "task", "list"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("后续分页不可用"));
+}
+
+#[test]
+fn unified_acquire_prepares_once_and_replays_the_saved_request() {
+    let dir = std::env::temp_dir().join(format!("tape-294-request-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let request_file = dir.join("acquire.json");
+    let (address, requests, server) = serve_sequence(vec![
+        (200, json!({"kind":"initial"}).to_string()),
+        (0, String::new()),
+        (
+            409,
+            json!({"error":"acquisition_state_changed"}).to_string(),
+        ),
+    ]);
+    for (attempt, args) in [
+        vec!["acquire", "IBM-01", "--request"],
+        vec!["acquire", "--request"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = args;
+        args.push(request_file.to_str().unwrap());
+        let output = cli(&address, &args);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains(if attempt == 0 {
+                "结果未定"
+            } else {
+                "acquisition_state_changed"
+            }),
+            "{message}"
+        );
+    }
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect::<Vec<_>>(),
+        ["GET", "PUT", "PUT"]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.path == "/admin/libraries/IBM-01/acquisition")
+    );
+    assert_eq!(requests[1].body, requests[2].body);
+    assert_eq!(
+        requests[1].body.as_bytes(),
+        std::fs::read(request_file).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn acquire_distinguishes_an_explicit_refusal_from_an_unknown_result() {
+    use std::time::Duration;
+    use tape_rs::client::{ClientError, fdb::FdbClient};
+    use tape_rs::library_acquire::{AcquireTarget, PreparedLibraryAcquire};
+
+    let request = PreparedLibraryAcquire {
+        serial: "IBM-01".into(),
+        operation: Uuid::new_v4(),
+        target: AcquireTarget::Initial { previous: None },
+        name: None,
+        auto_resume: None,
+    };
+    let path = std::path::Path::new("acquire.json");
+    let refusal = json!({"error":"acquisition_writer_unavailable"}).to_string();
+    let (endpoint, _, server) = serve_sequence(vec![(503, refusal.clone())]);
+    let client = FdbClient::new([endpoint])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+    assert!(matches!(
+        client.submit_library_acquire(&request, path),
+        Err(ClientError::Rejected { status: 503, body }) if body == refusal
+    ));
+    server.join().unwrap();
+
+    let (unknown, _, first) = serve_sequence(vec![(503, String::new())]);
+    let (unavailable, _, second) = serve_sequence(vec![(503, refusal)]);
+    let client = FdbClient::new([unknown, unavailable])
+        .unwrap()
+        .with_timeouts(Duration::ZERO, Duration::from_secs(2));
+    assert!(matches!(
+        client.submit_library_acquire(&request, path),
+        Err(ClientError::Indeterminate(_))
+    ));
+    first.join().unwrap();
+    second.join().unwrap();
+}
+
+#[test]
+fn release_force_still_displays_replica_impact_and_preserves_busy_rejection() {
+    let dir = std::env::temp_dir().join(format!("tape-295-release-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let request_file = dir.join("release.json");
+    let namespace = Uuid::new_v4();
+    let basis = json!({"cluster":"11".repeat(32),"namespace":namespace,"previous":null,"replica_scope":"00".repeat(32)});
+    let preview = json!({"serial":"IBM-01","basis":basis,"replicated_pools":[{
+        "id":Uuid::new_v4(),"name":"archive-dual","local_members":["primary"],
+        "other_libraries":["IBM-02"]
+    }]});
+    let (address, requests, server) = serve_sequence(vec![
+        (200, preview.to_string()),
+        (
+            409,
+            json!({"error":"busy","operations":[Uuid::new_v4()]}).to_string(),
+        ),
+    ]);
+    let output = cli(
+        &address,
+        &[
+            "release",
+            "IBM-01",
+            "--force",
+            "--request",
+            request_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("archive-dual") && stderr.contains("IBM-02") && stderr.contains("busy"),
+        "{stderr}"
+    );
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests[0].path,
+        "/libraries/IBM-01/admin/library/release-preview"
+    );
+    assert_eq!(requests[1].method, "PUT");
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[1].body).unwrap()["preview"],
+        basis
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn task_list_retries_ordinary_queries_on_the_node_that_serves_the_library() {
+    let namespace = Uuid::new_v4();
+    let missing = json!({"error":"library_not_found"}).to_string();
+    let (scoped, scoped_requests, scoped_server) = serve_sequence(vec![
+        (
+            404,
+            json!({"error":"library_task_scope_unavailable"}).to_string(),
+        ),
+        (
+            404,
+            json!({"error":"library_task_scope_unavailable"}).to_string(),
+        ),
+        (404, missing.clone()),
+        (404, missing),
+    ]);
+    let (global, global_requests, global_server) = serve_sequence(vec![
+        (200, json!({"version":1,"libraries":["IBM-01"],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-01","active_management":true,"management_namespace":namespace,"items":[],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-01","namespace":namespace,"window":{"accepting":1}}).to_string()),
+        (200, json!({"library_serial":"IBM-01","namespace":namespace,"items":[],"next":null}).to_string()),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &scoped, "-e", &global, "task", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let scoped_log = scoped_requests.lock().unwrap();
+    assert_eq!(scoped_log.len(), 4);
+    assert_eq!(
+        scoped_log[1].path,
+        "/admin/libraries/IBM-01/lifecycle-tasks?scope=global"
+    );
+    assert_eq!(
+        global_requests.lock().unwrap()[3].path,
+        "/libraries/IBM-01/admin/tasks?limit=100"
+    );
+    scoped_server.join().unwrap();
+    global_server.join().unwrap();
+}
+
+#[test]
+fn task_list_reads_every_library_discovery_page() {
+    let (endpoint, requests, server) = serve_sequence(vec![
+        (200, json!({"version":1,"libraries":["IBM-01"],"next":"IBM-01"}).to_string()),
+        (200, json!({"version":1,"libraries":["IBM-02"],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-01","active_management":false,"management_namespace":null,"items":[],"next":null}).to_string()),
+        (200, json!({"version":1,"library_serial":"IBM-02","active_management":false,"management_namespace":null,"items":[],"next":null}).to_string()),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_ltfsctl"))
+        .args(["-e", &endpoint, "task", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        requests.lock().unwrap()[1].path,
+        "/admin/library-tasks?after=IBM-01"
+    );
+    server.join().unwrap();
 }

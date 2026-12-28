@@ -266,13 +266,21 @@ impl<'a> MemberWriter<'a> {
             {
                 Some(epoch) => epoch,
                 None => {
+                    let admission =
+                        crate::daemon::executor::DeviceActivityAdmission::begin_on_route(
+                            &catalog, &serial, route, &owner,
+                        )
+                        .await
+                        .map_err(MemberError::Catalog)?;
                     let context = context.clone();
                     let (round, volume) = (owner.claim.round, owner.volume);
                     tokio::task::spawn_blocking(move || {
-                        context.execute(|reply| ExecRequest::ClaimLoadedWriter {
-                            round,
-                            volume,
-                            reply,
+                        admission.run(|| {
+                            context.execute(|reply| ExecRequest::ClaimLoadedWriter {
+                                round,
+                                volume,
+                                reply,
+                            })
                         })
                     })
                     .await
@@ -301,18 +309,25 @@ impl<'a> MemberWriter<'a> {
                 request
             };
             let round = owner.claim.round;
+            let admission = crate::daemon::executor::DeviceActivityAdmission::begin_on_route(
+                &catalog, &serial, route, &owner,
+            )
+            .await
+            .map_err(MemberError::Catalog)?;
             let writer = tokio::task::spawn_blocking(move || {
-                context.execute(|reply| ExecRequest::WriteLoadedDrive {
-                    round,
-                    epoch,
-                    intent: Box::new(identity),
-                    body,
-                    queue: crate::daemon::executor::write_queue::WriteArrival {
-                        independent: false,
-                        parent_plan_free: false,
-                        at: std::time::Instant::now(),
-                    },
-                    reply,
+                admission.run(|| {
+                    context.execute(|reply| ExecRequest::WriteLoadedDrive {
+                        round,
+                        epoch,
+                        intent: Box::new(identity),
+                        body,
+                        queue: crate::daemon::executor::write_queue::WriteArrival {
+                            independent: false,
+                            parent_plan_free: false,
+                            at: std::time::Instant::now(),
+                        },
+                        reply,
+                    })
                 })
             });
             let (received, result) = tokio::join!(transfer, writer);

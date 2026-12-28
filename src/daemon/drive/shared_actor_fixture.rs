@@ -49,6 +49,7 @@ pub(crate) async fn fixture_queued_shared_actor(
         library: control.serial.clone(),
         drive: owner.drive.clone(),
         context: context.clone(),
+        read_control: Some(control.clone()),
     };
     let catalog = control.catalog.clone();
     let serial = control.serial.clone();

@@ -180,6 +180,7 @@ impl<F: Fn(Uuid) -> String> ReadRequest<'_, F> {
             }
             let response = read_loaded_content(
                 drive.context.clone(),
+                drive.read_control.as_ref(),
                 owner,
                 LoadedRead::Replica(Box::new(selection)),
                 self.range.map(str::to_owned),

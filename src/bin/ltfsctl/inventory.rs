@@ -54,14 +54,29 @@ pub fn libraries(value: Value, output: ListOutput) -> Result<(), Box<dyn std::er
     }
     let rows: Vec<_> = items
         .iter()
-        .map(|row| ["name", "model", "library_serial", "active_node"].map(|key| text(&row[key])))
+        .map(|row| {
+            [
+                "name",
+                "model",
+                "library_serial",
+                "lifecycle_state",
+                "active_node",
+            ]
+            .map(|key| text(&row[key]))
+        })
         .collect();
     print!(
         "{}",
         super::table::render(
-            ["Library name", "Model", "Serial number", "Active node"],
+            [
+                "Library name",
+                "Model",
+                "Serial number",
+                "State",
+                "Active node"
+            ],
             &rows,
-            &[3],
+            &[4],
             !output.no_header
         )
     );

@@ -25,7 +25,7 @@ fn onboard_path(serial: &str) -> Result<String> {
     Ok(format!("/admin/libraries/{serial}/onboarding"))
 }
 
-fn verify_onboard_receipt(
+pub(super) fn verify_onboard_receipt(
     value: &Value,
     serial: &str,
     options: &LibraryOnboardOptions,

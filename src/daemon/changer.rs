@@ -724,16 +724,14 @@ impl Worker {
         active.inventory_due = Instant::now() + INVENTORY_RPC_BUDGET;
         let claim = active.claim;
         let control = &self.control;
-        let authorized = tokio::time::timeout_at(
+        let admission = tokio::time::timeout_at(
             self.inventory_deadline(permit, claim.round)?,
-            control
-                .catalog
-                .can_observe_changer_inventory(&control.serial, control.route, claim),
+            super::executor::DeviceActivityAdmission::begin_inventory(control, claim),
         )
         .await
         .map_err(|_| unavailable("机械手库存准入查询超时"))?
         .map_err(catalog)?;
-        if !authorized {
+        let Some(mut admission) = admission else {
             active.pending_inventory = None;
             active.inventory_due = Instant::now()
                 + if active.onboarding_confirmed {
@@ -742,7 +740,7 @@ impl Worker {
                     Duration::from_secs(1)
                 };
             return Ok(());
-        }
+        };
         if let Some(sample) = &active.pending_inventory
             && !sample.observation["observed_at"]
                 .as_str()
@@ -780,7 +778,10 @@ impl Worker {
                         != Some(placements.inventory_revision)
                 })
         {
-            match self.capture_inventory(active, permit) {
+            admission.set_commands_confirmed(false);
+            let sample = self.capture_inventory(active, permit);
+            admission.set_commands_confirmed(active.device.commands_confirmed());
+            match sample {
                 Ok(sample) => active.pending_inventory = Some(sample),
                 Err(error) => {
                     if !is_superseded_round_error(&error) {
@@ -805,8 +806,12 @@ impl Worker {
                 }
             }
         } else {
-            reservation::verify_holder(&active.device, claim.reservation())?;
+            admission.set_commands_confirmed(false);
+            let held = reservation::verify_holder(&active.device, claim.reservation());
+            admission.set_commands_confirmed(active.device.commands_confirmed());
+            held?;
         }
+        drop(admission);
         let sample = active
             .pending_inventory
             .as_ref()
@@ -1525,19 +1530,14 @@ impl Worker {
                             .allows(a.claim.round, Phase::Serving)
                             .then_some((a.claim, &a.device as &dyn ScsiTransport))
                     });
-                match runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        super::device_handoff::poll_release(
-                            &self.control,
-                            &self.control.serial,
-                            held,
-                            open.as_ref(),
-                        ),
-                    )
-                    .await
-                }) {
-                    Ok(Ok(true)) => {
+                match runtime.block_on(super::device_handoff::poll_release(
+                    &self.control,
+                    &self.control.serial,
+                    held,
+                    None,
+                    open.as_ref(),
+                )) {
+                    Ok(true) => {
                         if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
                             permit.close(a.claim.round);
                             runtime.block_on(self.clear_onboard_proof(&a));
@@ -1547,10 +1547,20 @@ impl Worker {
                             });
                         }
                     }
-                    Ok(Err(error)) => {
+                    Err(error) if reservation::ownership_lost(&error) => {
+                        if let Some((a, permit)) = active.take().zip(permission.as_deref()) {
+                            permit.close(a.claim.round);
+                            runtime.block_on(self.clear_onboard_proof(&a));
+                            self.event(ExecEvent::Lost {
+                                round: a.claim.round,
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
+                    Err(error) => {
                         log::debug!("带库 {} 机械手交还等待核验：{error}", self.control.serial)
                     }
-                    _ => {}
+                    Ok(false) => {}
                 }
                 last_release_check = Instant::now();
             }
@@ -1959,27 +1969,33 @@ mod onboard_tests {
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
     async fn successor_settles_original_recall_while_library_release_drains() {
-        Box::pin(exercise_release_and_reload(false, false, false)).await;
+        Box::pin(exercise_release_and_reload(false, false, false, false)).await;
+    }
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用模拟机械手与驱动器"]
+    async fn release_proof_with_unknown_device_response_blocks_the_same_claim() {
+        Box::pin(exercise_release_and_reload(false, false, false, true)).await;
     }
     #[tokio::test]
     #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟设备"]
     async fn reload_lost_register_reply_fences_successor_even_without_a_holder() {
-        Box::pin(exercise_release_and_reload(true, false, false)).await;
+        Box::pin(exercise_release_and_reload(true, false, false, false)).await;
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟设备"]
     async fn reload_lost_authority_after_reserve_cannot_publish() {
-        Box::pin(exercise_release_and_reload(false, true, false)).await;
+        Box::pin(exercise_release_and_reload(false, true, false, false)).await;
     }
     #[tokio::test]
     #[ignore = "隔离 FDB 和模拟机械手，执行中触发 88h 超时"]
     async fn same_node_rechecks_interrupted_recall_without_repeating_move() {
-        Box::pin(exercise_release_and_reload(false, false, true)).await;
+        Box::pin(exercise_release_and_reload(false, false, true, false)).await;
     }
     async fn exercise_release_and_reload(
         register_took_effect: bool,
         lost_after_reserve: bool,
         same_node: bool,
+        release_proof_fault: bool,
     ) {
         use crate::logical_library::{CreateLogicalLibrary, LogicalLibraryResources};
         use crate::managed_catalog::{
@@ -2109,7 +2125,7 @@ mod onboard_tests {
             )
             .await
             .unwrap();
-        let recall = catalog
+        let (recall, _) = catalog
             .request_recall_fixture(&serial, route, pool, volume)
             .await;
         let plan = RecallPlan {
@@ -2177,14 +2193,18 @@ mod onboard_tests {
                 .unwrap()
         );
         let release = Uuid::new_v4();
-        catalog
-            .begin_drive_ha_release(&serial, route, release)
-            .await
-            .unwrap();
         assert!(matches!(
-            catalog.drive_release_work(&serial, route, &serial, Some(claim)).await,
-            Err(CatalogError::LibraryHandoffBusy(ids)) if ids.contains(&moving.id)
+            catalog.begin_drive_ha_release(&serial, route, release).await,
+            Err(error) if matches!(error.domain(), CatalogError::LibraryHandoffBusy(ids) if ids.contains(&moving.id))
         ));
+        assert!(
+            catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        catalog.drive_ha_admitting(&serial, route).await.unwrap();
 
         permit.close(1);
         worker.node = 2;
@@ -2199,17 +2219,6 @@ mod onboard_tests {
                 .unwrap()
         );
         assert!(permit.renew(2, Phase::Serving, deadline));
-        assert!(matches!(
-            catalog.drive_ha_admitting(&serial, route).await,
-            Err(CatalogError::OwnerFenced)
-        ));
-
-        assert!(
-            !catalog
-                .can_observe_changer_inventory(&serial, route, successor.claim)
-                .await
-                .unwrap()
-        );
         worker.tick(&mut successor, &permit).await.unwrap();
         assert_eq!(devices.move_commands(), 1);
         let moved = catalog
@@ -2238,28 +2247,307 @@ mod onboard_tests {
             .await
             .unwrap();
 
+        use crate::ltfs::{
+            mkltfs::{MkltfsOptions, mkltfs},
+            volume::LtfsVolume,
+        };
+        crate::tape::commands::TapeDrive::new(&data_lun)
+            .load()
+            .unwrap();
+        mkltfs(
+            &data_lun,
+            &MkltfsOptions {
+                volume_id: "T002L8".into(),
+                volume_uuid: Some(volume),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut media = LtfsVolume::mount(&data_lun).unwrap();
+        media.set_reservation_guard(Some(claim.reservation()));
+        media
+            .append_bytes("/before-release", b"committed on DP")
+            .unwrap();
+        media.sync().unwrap();
+        let stale = devices.cartridge("T002L8").unwrap();
+        media.commit().unwrap();
+        let expected = media.verified_committed_index_construct().unwrap();
+        catalog.fixture_release_index(&serial, expected).await;
+        drop(media);
+        let synced = devices.cartridge("T002L8").unwrap();
+
+        let observation = catalog
+            .begin_changer_inventory_observation(&serial, route, successor.claim)
+            .await
+            .unwrap()
+            .expect("当前机械手允许后台库存读取");
+        let rejected = catalog
+            .begin_drive_ha_release(&serial, route, release)
+            .await;
+        assert!(
+            matches!(&rejected, Err(error) if matches!(error.domain(), CatalogError::LibraryHandoffBusy(_))),
+            "{rejected:?}"
+        );
+        assert!(
+            catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        catalog
+            .finish_release_read_activity(&observation)
+            .await
+            .unwrap();
+        catalog
+            .begin_drive_ha_release(&serial, route, release)
+            .await
+            .unwrap();
+
+        let index = crate::managed_catalog::ActiveIndexIdentity::from(expected);
+        let writer = catalog
+            .bind_volume_writer(
+                &serial,
+                route,
+                &DriveReadOwner {
+                    drive: drive.clone(),
+                    claim,
+                    volume,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .verify_acquired_drive_volume(&serial, route, writer, index, true)
+                .await
+                .is_err(),
+            "尚未封存的交还不能恢复写驱"
+        );
+
         use super::super::device_handoff::poll_release;
+        assert!(
+            catalog
+                .require_offline_drive_release_drained(&serial, route, release)
+                .await
+                .is_err(),
+            "离线补证不能绕过原介质封存"
+        );
+        assert!(
+            !poll_release(
+                &worker.control,
+                &serial,
+                Some((successor.claim, &successor.device)),
+                None,
+                &open(2),
+            )
+            .await
+            .unwrap(),
+            "首次轮询只封存原装载范围"
+        );
+        assert!(
+            !poll_release(
+                &worker.control,
+                &serial,
+                Some((successor.claim, &successor.device)),
+                None,
+                &open(2),
+            )
+            .await
+            .unwrap(),
+            "驱动器未提交索引证明时不能释放机械手"
+        );
+        assert!(
+            catalog
+                .verify_acquired_drive_volume(&serial, route, writer, index, true)
+                .await
+                .unwrap(),
+            "交还接任必须能核对已封存卷的原 DP 索引"
+        );
+        let mut conflicting = index;
+        conflicting.sha256[0] ^= 1;
+        for (observed, complete) in [(index, false), (conflicting, true)] {
+            assert!(
+                !catalog
+                    .verify_acquired_drive_volume(&serial, route, writer, observed, complete)
+                    .await
+                    .unwrap(),
+                "不能恢复位置不完整或索引身份不同的卷"
+            );
+        }
+        let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
+        if release_proof_fault {
+            use crate::scsi::{
+                cdb::opcode,
+                onboarding_test_fixture::{Fault, FaultAction},
+            };
+            data_lun.inject(Fault {
+                opcode: opcode::READ_6,
+                action: FaultAction::HostError(0x03),
+                after: 0,
+                remaining: 1,
+            });
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                catalog
+                    .require_offline_drive_release_drained(&serial, route, release)
+                    .await
+                    .is_err(),
+                "索引观测失败不能放行设备释放"
+            );
+            let before = data_lun.command_log().len();
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(data_lun.command_log().len(), before);
+            reservation::verify_holder(&data_lun, claim.reservation()).unwrap();
+            return;
+        }
+        if !register_took_effect && !lost_after_reserve {
+            assert!(devices.with_cartridge_mut("T002L8", |media| *media = stale));
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive,
+                )
+                .await
+                .is_err()
+            );
+            reservation::verify_holder(&data_lun, claim.reservation()).unwrap();
+            reservation::verify_holder(&successor.device, successor.claim.reservation()).unwrap();
+            assert!(devices.with_cartridge_mut("T002L8", |media| *media = synced));
+        }
+        assert!(
+            !poll_release(
+                &worker.control,
+                &drive,
+                Some((claim, &data_lun)),
+                Some(std::env::temp_dir().as_path()),
+                &open_drive,
+            )
+            .await
+            .unwrap(),
+            "封存同代 DP/IP Full 后才能释放 PR"
+        );
         assert!(
             poll_release(
                 &worker.control,
                 &serial,
                 Some((successor.claim, &successor.device)),
+                None,
                 &open(2),
             )
             .await
             .unwrap()
         );
-        let open_drive = || Ok(Box::new(devices.drive_as(0, 1)) as Box<dyn ScsiTransport + Send>);
-        assert!(
-            poll_release(
-                &worker.control,
-                &drive,
-                Some((claim, &data_lun)),
-                &open_drive
-            )
+        catalog
+            .require_offline_drive_release_drained(&serial, route, release)
             .await
-            .unwrap()
-        );
+            .unwrap();
+        assert!(super::super::executor::require_handoff_released(&data_lun).is_err());
+        if !register_took_effect && !lost_after_reserve {
+            use crate::scsi::{
+                cdb::opcode,
+                onboarding_test_fixture::{Fault, FaultAction},
+            };
+            data_lun.inject(Fault {
+                opcode: opcode::PERSISTENT_RESERVE_OUT,
+                action: FaultAction::HostError(0x03),
+                after: 1,
+                remaining: 1,
+            });
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    None,
+                    &open_drive
+                )
+                .await
+                .is_err_and(|error| reservation::ownership_lost(&error))
+            );
+            let partial = reservation::read_handoff_status(&data_lun).unwrap();
+            assert!(partial.holder.is_none());
+            assert!(partial.keys.contains(&claim.reservation().0));
+            let before = data_lun.command_log().len();
+            assert!(
+                !poll_release(&worker.control, &drive, None, None, &open_drive)
+                    .await
+                    .unwrap()
+            );
+            assert!(!data_lun.command_log()[before..].contains(&opcode::PERSISTENT_RESERVE_OUT));
+            // Supply the device outcome independently of the release actor.
+            reservation::clear_reload_registration(&data_lun, claim.reservation()).unwrap();
+            // Lose the FDB confirmation after both PR commands have completed.
+            // A successor must not dispatch or publish the original command.
+            assert!(
+                !poll_release(&worker.control, &drive, None, None, &open_drive)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                catalog
+                    .library_handoff(&serial, route, Some(release))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                LibraryHandoffPhase::Releasing
+            );
+            let original = catalog
+                .library_handoff(&serial, route, Some(release))
+                .await
+                .unwrap()
+                .unwrap();
+            let before_observation = data_lun.command_log().len();
+            let proof = reservation::read_handoff_status(&data_lun).unwrap();
+            assert!(proof.keys.is_empty() && proof.holder.is_none());
+            let proof = reservation::read_handoff_status(&successor.device).unwrap();
+            assert!(proof.keys.is_empty() && proof.holder.is_none());
+            let completed = catalog
+                .complete_offline_drive_release(route, &original, &original.devices)
+                .await
+                .unwrap();
+            assert_eq!(completed.operation, release);
+            assert!(
+                !data_lun.command_log()[before_observation..]
+                    .contains(&opcode::PERSISTENT_RESERVE_OUT)
+            );
+        } else {
+            assert!(
+                poll_release(
+                    &worker.control,
+                    &drive,
+                    Some((claim, &data_lun)),
+                    Some(std::env::temp_dir().as_path()),
+                    &open_drive
+                )
+                .await
+                .unwrap()
+            );
+        }
         assert_eq!(
             catalog
                 .library_handoff(&serial, route, Some(release))

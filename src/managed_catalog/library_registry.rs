@@ -191,6 +191,28 @@ pub(super) fn library_key(changer_serial: &str) -> Vec<u8> {
     out
 }
 
+// Keep this generation marker when a catalog is removed. A prepared request
+// for an empty serial must not cross an intervening registration and removal.
+fn library_generation_key(serial: &str) -> Vec<u8> {
+    let mut out = key(LIBRARY_REGISTRY_KIND);
+    out.extend_from_slice(b"G/");
+    append_component(&mut out, serial.as_bytes());
+    out
+}
+
+async fn library_generation_at(tr: &Transaction, serial: &str) -> Result<Option<Uuid>> {
+    tr.get(&library_generation_key(serial), false)
+        .await?
+        .as_deref()
+        .map(|raw| {
+            Uuid::from_slice(raw)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or(CatalogError::Corrupt("受管带库登记代次无效"))
+        })
+        .transpose()
+}
+
 fn device_owner_key(device_serial: &str) -> Vec<u8> {
     let mut out = key(LIBRARY_REGISTRY_KIND);
     out.extend_from_slice(b"D/");
@@ -393,7 +415,7 @@ async fn onboard_by_serial_at(
     Ok(Some(decode_record_for_serial(serial, &raw)?))
 }
 
-fn decode_record_for_serial(serial: &str, raw: &[u8]) -> Result<LibraryOnboardRecord> {
+pub(super) fn decode_record_for_serial(serial: &str, raw: &[u8]) -> Result<LibraryOnboardRecord> {
     let record = decode_onboard_record(raw)?;
     if record.changer_serial != serial {
         return Err(CatalogError::Corrupt("纳管记录与机械手序列号不符"));
@@ -713,6 +735,17 @@ fn decode_library_scope(bytes: &[u8]) -> Result<ManagedPhysicalLibrary> {
     Ok(stored.library)
 }
 
+fn save_onboard_record(tr: &Transaction, record: &LibraryOnboardRecord) {
+    let serial = &record.changer_serial;
+    let raw = encode_onboard_record(record);
+    tr.set(&onboard_record_key(serial), &raw);
+    library_task_history::record_serial(tr, serial);
+    tr.set(
+        &library_task_history::receipt_key(serial, record.namespace, None),
+        &raw,
+    );
+}
+
 fn encode_onboard_record(record: &LibraryOnboardRecord) -> Vec<u8> {
     serde_json::to_vec(&StoredOnboardRecord {
         version: SCHEMA_VERSION,
@@ -894,10 +927,7 @@ async fn try_complete_onboarding_at(
     let updated =
         transition_onboard_record(current, LibraryOnboardPhase::Online, None, now_millis())?;
     tr.clear(&drive_ownership::onboard_changer_pr_receipt_key(ns, serial));
-    tr.set(
-        &onboard_record_key(serial),
-        &encode_onboard_record(&updated),
-    );
+    save_onboard_record(tr, &updated);
     tr.clear(&onboard_check_key(serial));
     clear_onboard_retries(tr, serial);
     for drive in &updated.drive_serials {
@@ -1201,10 +1231,7 @@ impl ManagedCatalog {
                                 now_millis(),
                             )?;
                             clear_onboard_retries(&tr, serial);
-                            tr.set(
-                                &onboard_record_key(serial),
-                                &encode_onboard_record(&resumed),
-                            );
+                            save_onboard_record(&tr, &resumed);
                         }
                         Ok(())
                     }
@@ -1293,10 +1320,7 @@ impl ManagedCatalog {
                         current.reason = None;
                         current.updated_at_millis = next_onboard_update(&current, ts);
                         tr.set(&library_key, &encode_library(&library));
-                        tr.set(
-                            &onboard_record_key(serial),
-                            &encode_onboard_record(&current),
-                        );
+                        save_onboard_record(&tr, &current);
                         tr.set(
                             &switch,
                             &serde_json::to_vec(&OnboardFcSwitch::AwaitingRaft(revision)).unwrap(),
@@ -1496,7 +1520,13 @@ impl ManagedCatalog {
         let page = read_page(&tr, &library_prefix(), after.as_deref(), limit, false).await?;
         page.items
             .into_iter()
-            .map(|(_, value)| Ok(decode_library_scope(&value)?.changer_serial))
+            .map(|(key, value)| {
+                let serial = decode_library_scope(&value)?.changer_serial;
+                if library_key(&serial) != key {
+                    return Err(CatalogError::Corrupt("受管物理带库登记与序列号不符"));
+                }
+                Ok(serial)
+            })
             .collect()
     }
 
@@ -1740,6 +1770,73 @@ impl ManagedCatalog {
             .await
     }
 
+    pub(crate) async fn prepared_library_acquire_target(
+        &self,
+        serial: &str,
+    ) -> Result<crate::library_acquire::AcquireTarget> {
+        use crate::library_acquire::AcquireTarget;
+        use control::management::handoff::read_at;
+        control::validate_physical_serial(serial)?;
+        let tr = self.db.create_trx()?;
+        let onboard = onboard_by_serial_at(&tr, serial).await?;
+        let route = tr.get(&routing::active_key(serial), false).await?;
+        let Some(route) = route.as_deref() else {
+            if onboard.is_some()
+                || tr.get(&routing::route_key(serial), false).await?.is_some()
+                || tr
+                    .get(&routing::certificate_key(serial), false)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::Incomplete);
+            }
+            return Ok(AcquireTarget::Initial {
+                previous: library_generation_at(&tr, serial).await?,
+            });
+        };
+        let route = routing::decode_active(route)?;
+        let namespace =
+            routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        if let Some(onboard) = onboard {
+            if onboard.namespace != namespace {
+                return Err(CatalogError::Corrupt("纳管记录与活动目录不符"));
+            }
+            if onboard.phase != LibraryOnboardPhase::Online {
+                return Ok(AcquireTarget::Onboarding { namespace });
+            }
+        }
+        match read_at(&tr, namespace, serial, None).await? {
+            None => Ok(AcquireTarget::Online {
+                namespace,
+                operation: None,
+            }),
+            Some(row) => match row.phase {
+                crate::managed_catalog::LibraryHandoffPhase::Released => {
+                    Ok(AcquireTarget::Released {
+                        namespace,
+                        release: row.operation,
+                    })
+                }
+                crate::managed_catalog::LibraryHandoffPhase::Acquiring
+                | crate::managed_catalog::LibraryHandoffPhase::Blocked => {
+                    Ok(AcquireTarget::Loading {
+                        namespace,
+                        release: row.release.ok_or(CatalogError::Incomplete)?,
+                        operation: row.operation,
+                    })
+                }
+                crate::managed_catalog::LibraryHandoffPhase::Online => Ok(AcquireTarget::Online {
+                    namespace,
+                    operation: Some(row.operation),
+                }),
+                _ => Ok(AcquireTarget::Busy {
+                    namespace,
+                    operation: row.operation,
+                }),
+            },
+        }
+    }
+
     /// A retry may resume only the blocked revision read before this PUT
     /// started scanning. Keep this snapshot across FDB transaction retries.
     pub(crate) async fn admit_library_onboard_at(
@@ -1747,6 +1844,18 @@ impl ManagedCatalog {
         input: LibraryOnboardInput,
         basis: Option<&LibraryOnboardRecord>,
         device_models: BTreeMap<String, (String, String)>,
+    ) -> Result<LibraryOnboardOutcome> {
+        self.admit_library_onboard_with_binding(input, basis, device_models, false, None)
+            .await
+    }
+
+    pub(crate) async fn admit_library_onboard_with_binding(
+        &self,
+        input: LibraryOnboardInput,
+        basis: Option<&LibraryOnboardRecord>,
+        device_models: BTreeMap<String, (String, String)>,
+        bind_namespace: bool,
+        expected_generation: Option<Option<Uuid>>,
     ) -> Result<LibraryOnboardOutcome> {
         let input = validate_onboard_input(input)?;
         let ts = now_millis();
@@ -1760,7 +1869,9 @@ impl ManagedCatalog {
                         async {
                             let serial = &input.changer_serial;
                             if let Some(existing) = onboard_by_serial_at(&tr, serial).await? {
-                                if !matches_record(input, &existing) {
+                                if (bind_namespace && input.namespace != existing.namespace)
+                                    || !matches_record(input, &existing)
+                                {
                                     return Ok(LibraryOnboardOutcome::Conflict(
                                         "该机械手序列号的纳管参数与原请求不一致".into(),
                                     ));
@@ -1804,10 +1915,7 @@ impl ManagedCatalog {
                                     )?;
                                     tr.clear(&onboard_check_key(serial));
                                     clear_onboard_retries(&tr, serial);
-                                    tr.set(
-                                        &onboard_record_key(serial),
-                                        &encode_onboard_record(&resumed),
-                                    );
+                                    save_onboard_record(&tr, &resumed);
                                     return Ok(LibraryOnboardOutcome::Resumed {
                                         library,
                                         route,
@@ -1824,8 +1932,17 @@ impl ManagedCatalog {
                             if !complete_models(input.devices.iter(), device_models) {
                                 return Err(CatalogError::Invalid("首次登记缺少完整设备型号证据"));
                             }
-                            if basis.is_some() {
+                            if basis.is_some() || (bind_namespace && expected_generation.is_none())
+                            {
                                 return Err(CatalogError::OwnerFenced);
+                            }
+                            let generation = library_generation_at(&tr, serial).await?;
+                            if expected_generation.is_some_and(|expected| generation != expected)
+                                || generation == Some(input.namespace)
+                            {
+                                return Ok(LibraryOnboardOutcome::Conflict(
+                                    "带库登记代次已改变，请重新准备取得请求".into(),
+                                ));
                             }
                             if tr.get(&library_key(serial), false).await?.is_some()
                                 || tr.get(&routing::active_key(serial), false).await?.is_some()
@@ -1840,6 +1957,15 @@ impl ManagedCatalog {
                                 )));
                             }
 
+                            if tr
+                                .get(&namespace_key(input.namespace), false)
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(LibraryOnboardOutcome::Conflict(
+                                    "目录 UUID 已被使用".into(),
+                                ));
+                            }
                             if let Some(reason) = onboard_conflict_at(&tr, input).await? {
                                 return Ok(LibraryOnboardOutcome::Conflict(reason));
                             }
@@ -1924,10 +2050,11 @@ impl ManagedCatalog {
                             };
 
                             tr.set(&library_key(serial), &encode_library(&library));
+                            tr.set(&library_generation_key(serial), input.namespace.as_bytes());
                             for device in &input.devices {
                                 tr.set(&device_owner_key(device), serial.as_bytes());
                             }
-                            tr.set(&onboard_record_key(serial), &encode_onboard_record(&record));
+                            save_onboard_record(&tr, &record);
 
                             Ok(LibraryOnboardOutcome::Admitted {
                                 library,
@@ -1987,10 +2114,7 @@ impl ManagedCatalog {
                                         defer_onboard_retry_at(&tr, serial, None, ts).await?;
                                     }
                                     tr.clear(&onboard_check_key(serial));
-                                    tr.set(
-                                        &onboard_record_key(serial),
-                                        &encode_onboard_record(&updated),
-                                    );
+                                    save_onboard_record(&tr, &updated);
                                     Ok(updated)
                                 }
                             }
@@ -2448,10 +2572,7 @@ impl ManagedCatalog {
                                         ts,
                                     )?;
                                     tr.clear(&onboard_check_key(changer_serial));
-                                    tr.set(
-                                        &onboard_record_key(changer_serial),
-                                        &encode_onboard_record(&updated),
-                                    );
+                                    save_onboard_record(&tr, &updated);
                                     Ok(Some(updated))
                                 }
                             }
@@ -2485,10 +2606,7 @@ impl ManagedCatalog {
                             None,
                             ts,
                         )?;
-                        tr.set(
-                            &onboard_record_key(changer_serial),
-                            &encode_onboard_record(&updated),
-                        );
+                        save_onboard_record(&tr, &updated);
                         Ok(updated)
                     }
                     .await,
@@ -5223,6 +5341,71 @@ mod tests {
                 .unwrap()
                 .phase,
             LibraryOnboardPhase::Online
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER，仅使用合成目录记录"]
+    async fn stale_initial_acquire_cannot_register_after_serial_returns_to_empty() {
+        use crate::library_acquire::AcquireTarget;
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let serial = format!("GEN-{}", Uuid::new_v4().simple());
+        let drive = format!("DRV-{serial}");
+        let operation = Uuid::new_v4();
+        assert_eq!(
+            catalog
+                .prepared_library_acquire_target(&serial)
+                .await
+                .unwrap(),
+            AcquireTarget::Initial { previous: None }
+        );
+
+        // Model a completed intervening registration and removal: no live catalog
+        // remains, but the lifecycle generation must survive the removal.
+        let retired = Uuid::new_v4();
+        let tr = catalog.db.create_trx().unwrap();
+        tr.set(&library_generation_key(&serial), retired.as_bytes());
+        tr.commit().await.unwrap();
+        let input = LibraryOnboardInput {
+            changer_serial: serial.clone(),
+            namespace: operation,
+            name: None,
+            changer_target_port: None,
+            requested_changer_target_port: None,
+            auto_resume: None,
+            drive_serials: vec![drive.clone()],
+        };
+        let models = BTreeMap::from([
+            (serial.clone(), ("SIM".into(), "CHANGER".into())),
+            (drive, ("SIM".into(), "DRIVE".into())),
+        ]);
+        let stale = catalog
+            .admit_library_onboard_with_binding(
+                input.clone(),
+                None,
+                models.clone(),
+                true,
+                Some(None),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(stale, LibraryOnboardOutcome::Conflict(_)));
+        assert!(
+            catalog
+                .get_library_onboard_by_serial(&serial)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let current = catalog
+            .admit_library_onboard_with_binding(input, None, models, true, Some(Some(retired)))
+            .await
+            .unwrap();
+        assert!(
+            matches!(current, LibraryOnboardOutcome::Admitted { record, .. } if record.namespace == operation)
         );
     }
 }

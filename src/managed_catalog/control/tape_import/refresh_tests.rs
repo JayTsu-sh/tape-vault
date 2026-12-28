@@ -16911,6 +16911,7 @@ async fn run_body_execution(case: BodyCase) {
                     let (reply, _response) = std::sync::mpsc::channel();
                     sender
                         .send(crate::daemon::executor::ExecRequest::ReadLoadedDrive {
+                            admission: None,
                             round: reservation.round(),
                             volume: volume_id,
                             target: crate::daemon::executor::LoadedRead::File {
@@ -16982,6 +16983,18 @@ async fn run_body_execution(case: BodyCase) {
                         current
                     );
                     let dp_written = library.cartridge(barcode).unwrap();
+                    let release = Uuid::new_v4();
+                    assert!(matches!(
+                        c.begin_drive_ha_release(&serial, route, release).await,
+                        Err(error) if matches!(error.domain(), CatalogError::PoolBusy)
+                    ));
+                    assert!(
+                        c.library_handoff(&serial, route, Some(release))
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    c.drive_ha_admitting(&serial, route).await.unwrap();
                     let settled = Box::pin(c.checkpoint_deferred_maintenance_at(
                         &serial,
                         route,

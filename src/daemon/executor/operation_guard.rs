@@ -90,6 +90,7 @@ pub(in crate::daemon) struct Guard<'a, F> {
     writes: Option<&'a std::sync::atomic::AtomicBool>,
     preflight: Option<Preflight<'a>>,
     lost: Mutex<Option<String>>,
+    command_unconfirmed: std::sync::atomic::AtomicBool,
     latch_unit_attention: bool,
     #[cfg(feature = "fdb")]
     fixed_body_authority: Option<&'a dyn Fn() -> Result<()>>,
@@ -105,6 +106,7 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             writes: None,
             preflight: None,
             lost: Mutex::new(None),
+            command_unconfirmed: std::sync::atomic::AtomicBool::new(false),
             latch_unit_attention: false,
             #[cfg(feature = "fdb")]
             fixed_body_authority: None,
@@ -196,6 +198,12 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
         self.check()
     }
 
+    pub(in crate::daemon) fn commands_resolved(&self) -> bool {
+        !self
+            .command_unconfirmed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn invoke(
         &self,
         cdb: &[u8],
@@ -240,6 +248,8 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
     }
 
     pub(in crate::daemon) fn latch_unconfirmed(&self, error: &TapeError) {
+        self.command_unconfirmed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut lost) = self.lost.lock() {
             *lost = Some(format!("原设备命令结果未确认: {error}"));
         }

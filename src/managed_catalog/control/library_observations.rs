@@ -1993,24 +1993,39 @@ async fn move_source_proof(
 }
 
 impl ManagedCatalog {
-    pub(crate) async fn can_observe_changer_inventory(
+    pub(crate) async fn begin_changer_inventory_observation(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
-    ) -> Result<bool> {
-        let tr = self.db.create_trx()?;
-        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        match crate::managed_catalog::library_registry::require_device_onboard_advance_at(
-            &tr, serial, serial,
-        )
-        .await
-        {
-            Err(CatalogError::OnboardPaused) => return Ok(false),
-            result => result?,
-        }
-        Ok(routing::drive_mode_at(&tr, serial).await?
-            && inventory_changer_at(&tr, ns, serial).await? == Some(claim))
+    ) -> Result<Option<Vec<u8>>> {
+        let operation = Uuid::new_v4();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+                        match crate::managed_catalog::library_registry::require_device_onboard_advance_at(
+                            &tr, serial, serial,
+                        )
+                        .await
+                        {
+                            Err(CatalogError::OnboardPaused) => return Ok(None),
+                            result => result?,
+                        }
+                        if !routing::drive_mode_at(&tr, serial).await?
+                            || inventory_changer_at(&tr, ns, serial).await? != Some(claim)
+                        {
+                            return Ok(None);
+                        }
+                        Ok(Some(management::handoff::read_activity::record_at(
+                            &tr, ns, serial, serial, claim, operation,
+                        )))
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     #[cfg(test)]

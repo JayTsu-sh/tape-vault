@@ -688,35 +688,48 @@ impl Worker {
             // A previous physical attempt must be reconciled by its owner.
             return Err(ReadError::Lost("原上传已有持久化写带记录，等待恢复".into()));
         }
-        self.claim_writer(active, permit, active.claim.round, queued.volume)
-            .await?;
-        let file = std::fs::File::open(&queued.body)
-            .map_err(|error| ReadError::Failed(error.to_string()))?;
-        let (reply, result) = mpsc::channel();
-        if let Some(reason) = self
-            .write_loaded(
-                active,
-                permit,
-                vec![QueuedWrite {
-                    request: queued.request,
-                    body: file.into(),
-                    queue: super::super::executor::write_queue::WriteArrival {
-                        independent: false,
-                        parent_plan_free: false,
-                        at: Instant::now(),
-                    },
-                    reply,
-                }],
-                None,
-            )
+        let owner = active
+            .owner
+            .as_ref()
+            .expect("matched deferred upload volume");
+        let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, owner)
             .await
-        {
-            return Err(ReadError::Lost(reason));
+            .map_err(|error| ReadError::Busy(error.to_string()))?;
+        admission.set_commands_confirmed(false);
+        let result = async {
+            self.claim_writer(active, permit, active.claim.round, queued.volume)
+                .await?;
+            let file = std::fs::File::open(&queued.body)
+                .map_err(|error| ReadError::Failed(error.to_string()))?;
+            let (reply, result) = mpsc::channel();
+            if let Some(reason) = self
+                .write_loaded(
+                    active,
+                    permit,
+                    vec![QueuedWrite {
+                        request: queued.request,
+                        body: file.into(),
+                        queue: super::super::executor::write_queue::WriteArrival {
+                            independent: false,
+                            parent_plan_free: false,
+                            at: Instant::now(),
+                        },
+                        reply,
+                    }],
+                    None,
+                )
+                .await
+            {
+                return Err(ReadError::Lost(reason));
+            }
+            result
+                .try_recv()
+                .map_err(|error| ReadError::Failed(error.to_string()))?
+                .map(|_| ())
         }
+        .await;
+        admission.set_commands_confirmed(active.device.commands_confirmed());
         result
-            .try_recv()
-            .map_err(|error| ReadError::Failed(error.to_string()))?
-            .map(|_| ())
     }
 
     pub(super) async fn write_loaded(
@@ -839,105 +852,122 @@ impl Worker {
         {
             return Ok(());
         }
-        self.require_current_mount(active).await?;
-        if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
-            return Err(unavailable("周期 IP 检查点原会话已改变"));
-        }
-        if !force && !admit() {
-            return Ok(());
-        }
-        let _activity = permit.begin_device_activity(active.claim.round)?;
-        let tracked = crate::daemon::executor::monitor::Tracked::new(
-            &active.device,
-            "deferred-ip-maintenance",
-        );
-        let checked = Guard::new_bracketed_read(&tracked, || {
-            if tracked.write_fault().is_some() {
-                return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
-            }
-            futures_executor::block_on(control.catalog.require_volume_writer(
-                &control.serial,
-                control.route,
-                epoch,
-                owner.volume,
-            ))
-            .map_err(catalog)?;
-            reservation::verify_holder_without_ua_retry(&active.device, key)
-        });
-        let started = std::time::Instant::now();
-        let mut checked_pre_mount = false;
-        let mut deferred_before_mount = false;
-        let outcome = if !force {
-            Box::pin(control.catalog.checkpoint_deferred_maintenance_with_policy(
-                &control.serial,
-                control.route,
-                epoch,
-                owner.volume,
-                key,
-                &checked,
-                false,
-                || {
-                    let admitted = admit();
-                    if !checked_pre_mount {
-                        // The first admission in an unsealed plan precedes
-                        // the mount, so rejecting it preserves device proof.
-                        deferred_before_mount = !admitted;
-                        checked_pre_mount = true;
-                    }
-                    admitted
-                },
-            ))
-            .await
+        let mut admission = if force {
+            None
         } else {
-            Box::pin(
-                control
-                    .catalog
-                    .checkpoint_deferred_ip_maintenance_with_admission(
-                        &control.serial,
-                        control.route,
-                        epoch,
-                        owner.volume,
-                        key,
-                        &checked,
-                        admit,
-                    ),
-            )
-            .await
+            let mut admission =
+                super::super::executor::DeviceActivityAdmission::begin(control, &owner)
+                    .await
+                    .map_err(catalog)?;
+            admission.set_commands_confirmed(false);
+            Some(admission)
         };
-        if !deferred_before_mount {
-            // Mount/preparation may have moved the tape or changed its mode.
-            active.session = None;
-            active.read_session = None;
-            active.recalled_label = None;
-        } else {
-            log::debug!("卷 {} 周期检查点在挂载前让位于前台请求", owner.volume);
-        }
-        if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
-            return Err(error);
-        }
-        let outcome = outcome.map_err(|error| {
-            if deferred_before_mount {
-                error
-            } else {
-                TapeError::OwnershipLost {
-                    device: owner.drive.clone(),
-                    detail: format!("原周期索引维护需要恢复：{error}"),
-                }
+        let result = async {
+            self.require_current_mount(active).await?;
+            if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
+                return Err(unavailable("周期 IP 检查点原会话已改变"));
             }
-        })?;
-        if let Some(index) = outcome {
-            checked.verify_proof()?;
-            self.note_tape_io(&owner, permit, &tracked, Some(index))
-                .await;
-            log::info!(
-                "周期 Full/IP 检查点结清 volume={} generation={} force={} elapsed_us={}",
-                owner.volume,
-                index.generation,
-                force,
-                started.elapsed().as_micros()
+            if !force && !admit() {
+                return Ok(());
+            }
+            let _activity = permit.begin_device_activity(active.claim.round)?;
+            let tracked = crate::daemon::executor::monitor::Tracked::new(
+                &active.device,
+                "deferred-ip-maintenance",
             );
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                if tracked.write_fault().is_some() {
+                    return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
+                }
+                futures_executor::block_on(control.catalog.require_volume_writer(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                ))
+                .map_err(catalog)?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+            let started = std::time::Instant::now();
+            let mut checked_pre_mount = false;
+            let mut deferred_before_mount = false;
+            let outcome = if !force {
+                Box::pin(control.catalog.checkpoint_deferred_maintenance_with_policy(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                    key,
+                    &checked,
+                    false,
+                    || {
+                        let admitted = admit();
+                        if !checked_pre_mount {
+                            // The first admission in an unsealed plan precedes
+                            // the mount, so rejecting it preserves device proof.
+                            deferred_before_mount = !admitted;
+                            checked_pre_mount = true;
+                        }
+                        admitted
+                    },
+                ))
+                .await
+            } else {
+                Box::pin(
+                    control
+                        .catalog
+                        .checkpoint_deferred_ip_maintenance_with_admission(
+                            &control.serial,
+                            control.route,
+                            epoch,
+                            owner.volume,
+                            key,
+                            &checked,
+                            admit,
+                        ),
+                )
+                .await
+            };
+            if !deferred_before_mount {
+                // Mount/preparation may have moved the tape or changed its mode.
+                active.session = None;
+                active.read_session = None;
+                active.recalled_label = None;
+            } else {
+                log::debug!("卷 {} 周期检查点在挂载前让位于前台请求", owner.volume);
+            }
+            if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
+                return Err(error);
+            }
+            let outcome = outcome.map_err(|error| {
+                if deferred_before_mount {
+                    error
+                } else {
+                    TapeError::OwnershipLost {
+                        device: owner.drive.clone(),
+                        detail: format!("原周期索引维护需要恢复：{error}"),
+                    }
+                }
+            })?;
+            if let Some(index) = outcome {
+                checked.verify_proof()?;
+                self.note_tape_io(&owner, permit, &active.device, &tracked, Some(index))
+                    .await;
+                log::info!(
+                    "周期 Full/IP 检查点结清 volume={} generation={} force={} elapsed_us={}",
+                    owner.volume,
+                    index.generation,
+                    force,
+                    started.elapsed().as_micros()
+                );
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        if let Some(admission) = &mut admission {
+            admission.set_commands_confirmed(active.device.commands_confirmed());
+        }
+        result
     }
 
     #[cfg(feature = "fdb")]
@@ -978,44 +1008,75 @@ impl Worker {
             }
             _ => return Err(unavailable("共享原预约等待专用恢复")),
         };
-        self.require_current_mount(active).await?;
-        if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
-            return Err(unavailable("延迟索引原会话已改变"));
-        }
-        if !admit() {
-            return Ok(true);
-        }
-        let _activity = permit.begin_device_activity(active.claim.round)?;
-        let tracked =
-            crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
-        let checked = Guard::new_bracketed_read(&tracked, || {
-            if tracked.write_fault().is_some() {
-                return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
-            }
-            futures_executor::block_on(control.catalog.require_volume_writer(
-                &control.serial,
-                control.route,
-                epoch,
-                owner.volume,
-            ))
+        let mut admission = super::super::executor::DeviceActivityAdmission::begin(control, &owner)
+            .await
             .map_err(catalog)?;
-            reservation::verify_holder_without_ua_retry(&active.device, key)
-        });
-        let started = std::time::Instant::now();
-        let session = active
-            .deferred_session
-            .take()
-            .filter(|session| !session.is_paged() && session.matches_device(&checked, key));
-        let continuous = session.is_some();
-        active.session = None;
-        active.read_session = None;
-        let outcome = async {
-            if let Some(pending) = shared {
-                if session.is_some() {
-                    return Err(unavailable("独立共享原组不能继续普通延迟会话"));
+        admission.set_commands_confirmed(false);
+        let result = async {
+            self.require_current_mount(active).await?;
+            if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
+                return Err(unavailable("延迟索引原会话已改变"));
+            }
+            if !admit() {
+                return Ok(true);
+            }
+            let _activity = permit.begin_device_activity(active.claim.round)?;
+            let tracked =
+                crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                if tracked.write_fault().is_some() {
+                    return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
                 }
-                if pending.mixed {
-                    Box::pin(control.catalog.recover_original_mixed_shared_group(
+                futures_executor::block_on(control.catalog.require_volume_writer(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                ))
+                .map_err(catalog)?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+            let started = std::time::Instant::now();
+            let session = active
+                .deferred_session
+                .take()
+                .filter(|session| !session.is_paged() && session.matches_device(&checked, key));
+            let continuous = session.is_some();
+            active.session = None;
+            active.read_session = None;
+            let outcome = async {
+                if let Some(pending) = shared {
+                    if session.is_some() {
+                        return Err(unavailable("独立共享原组不能继续普通延迟会话"));
+                    }
+                    if pending.mixed {
+                        Box::pin(control.catalog.recover_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            key,
+                            &checked,
+                        ))
+                        .await?;
+                        let settled =
+                            Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
+                                pending.namespace,
+                                owner.volume,
+                                pending.group,
+                                control.route,
+                                epoch,
+                                key,
+                                &checked,
+                                false,
+                                &mut admit,
+                            ))
+                            .await?;
+                        checked.verify_proof()?;
+                        return Ok(settled);
+                    }
+                    Box::pin(control.catalog.recover_original_standalone_shared_group(
                         pending.namespace,
                         owner.volume,
                         pending.group,
@@ -1025,116 +1086,96 @@ impl Worker {
                         &checked,
                     ))
                     .await?;
-                    let settled = Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
-                        pending.namespace,
-                        owner.volume,
-                        pending.group,
-                        control.route,
-                        epoch,
-                        key,
-                        &checked,
-                        false,
-                        &mut admit,
-                    ))
-                    .await?;
+                    let settled =
+                        Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            key,
+                            &checked,
+                            false,
+                            &mut admit,
+                        ))
+                        .await?;
                     checked.verify_proof()?;
                     return Ok(settled);
                 }
-                Box::pin(control.catalog.recover_original_standalone_shared_group(
-                    pending.namespace,
-                    owner.volume,
-                    pending.group,
-                    control.route,
-                    epoch,
-                    key,
-                    &checked,
-                ))
-                .await?;
-                let settled =
-                    Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
-                        pending.namespace,
-                        owner.volume,
-                        pending.group,
-                        control.route,
-                        epoch,
-                        key,
-                        &checked,
-                        false,
-                        &mut admit,
-                    ))
-                    .await?;
-                checked.verify_proof()?;
-                return Ok(settled);
-            }
-            let intent = intent.ok_or_else(|| unavailable("延迟正文原预约不存在"))?;
-            let settled = if let Some(session) = session {
-                let usage = session.first_group_usage();
-                let mut volume = session.resume(&checked, key)?;
-                let Some((settled, witness)) = control
-                    .catalog
-                    .checkpoint_continuous_deferred_body_with_admission(
-                        &intent,
-                        control.route,
-                        epoch,
-                        key,
-                        &mut volume,
-                        true,
-                        &mut admit,
-                    )
-                    .await?
-                else {
-                    active.deferred_session = volume.into_deferred_session().map(|mut session| {
-                        if let Some((files, bytes)) = usage {
-                            session.record_first_group_usage(files, bytes);
-                        }
-                        Box::new(session)
-                    });
-                    return Ok(None);
+                let intent = intent.ok_or_else(|| unavailable("延迟正文原预约不存在"))?;
+                let settled = if let Some(session) = session {
+                    let usage = session.first_group_usage();
+                    let mut volume = session.resume(&checked, key)?;
+                    let Some((settled, witness)) = control
+                        .catalog
+                        .checkpoint_continuous_deferred_body_with_admission(
+                            &intent,
+                            control.route,
+                            epoch,
+                            key,
+                            &mut volume,
+                            true,
+                            &mut admit,
+                        )
+                        .await?
+                    else {
+                        active.deferred_session =
+                            volume.into_deferred_session().map(|mut session| {
+                                if let Some((files, bytes)) = usage {
+                                    session.record_first_group_usage(files, bytes);
+                                }
+                                Box::new(session)
+                            });
+                        return Ok(None);
+                    };
+                    checked.verify_proof()?;
+                    active.session =
+                        witness.and_then(|witness| volume.into_clean_deferred_session(witness));
+                    Some(settled)
+                } else {
+                    control
+                        .catalog
+                        .checkpoint_published_deferred_body_with_admission(
+                            &intent,
+                            control.route,
+                            epoch,
+                            key,
+                            &checked,
+                            true,
+                            &mut admit,
+                        )
+                        .await?
                 };
                 checked.verify_proof()?;
-                active.session =
-                    witness.and_then(|witness| volume.into_clean_deferred_session(witness));
-                Some(settled)
-            } else {
-                control
-                    .catalog
-                    .checkpoint_published_deferred_body_with_admission(
-                        &intent,
-                        control.route,
-                        epoch,
-                        key,
-                        &checked,
-                        true,
-                        &mut admit,
-                    )
-                    .await?
+                Ok::<_, TapeError>(settled)
+            }
+            .await;
+            if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
+                return Err(error);
+            }
+            let Some(settled) = outcome.map_err(|error| TapeError::OwnershipLost {
+                device: owner.drive.clone(),
+                detail: format!("原延迟索引维护需要恢复：{error}"),
+            })?
+            else {
+                return Ok(true);
             };
-            checked.verify_proof()?;
-            Ok::<_, TapeError>(settled)
+            active.pending_deferred_volume = None;
+            active.recalled_label = None;
+            self.note_tape_io(&owner, permit, &active.device, &tracked, Some(settled))
+                .await;
+            log::info!(
+                "延迟索引后台结清 volume={} generation={} continuous={} elapsed_us={}",
+                owner.volume,
+                settled.generation,
+                continuous,
+                started.elapsed().as_micros()
+            );
+            Ok(true)
         }
         .await;
-        if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
-            return Err(error);
-        }
-        let Some(settled) = outcome.map_err(|error| TapeError::OwnershipLost {
-            device: owner.drive.clone(),
-            detail: format!("原延迟索引维护需要恢复：{error}"),
-        })?
-        else {
-            return Ok(true);
-        };
-        active.pending_deferred_volume = None;
-        active.recalled_label = None;
-        self.note_tape_io(&owner, permit, &tracked, Some(settled))
-            .await;
-        log::info!(
-            "延迟索引后台结清 volume={} generation={} continuous={} elapsed_us={}",
-            owner.volume,
-            settled.generation,
-            continuous,
-            started.elapsed().as_micros()
-        );
-        Ok(true)
+        admission.set_commands_confirmed(active.device.commands_confirmed());
+        result
     }
 
     async fn prepare_intent(
@@ -2142,6 +2183,7 @@ impl Worker {
             self.note_tape_io(
                 owner,
                 permit,
+                &active.device,
                 &tracked,
                 result.as_ref().ok().map(|(index, _)| *index),
             )
@@ -2780,7 +2822,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                     .unwrap()
                     .expect("published paged body must be readable");
                 worker
-                    .note_catalog_read(&owner, &permit, &tracked, true)
+                    .note_catalog_read(&owner, &permit, &active.device, &tracked, true)
                     .await;
                 file
             };
@@ -2944,7 +2986,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 file.read_to_end(&mut data).unwrap();
                 assert_eq!(data, vec![*byte; *size]);
                 worker
-                    .note_catalog_read(&owner, &permit, &tracked, true)
+                    .note_catalog_read(&owner, &permit, &active.device, &tracked, true)
                     .await;
             }
             assert!(!trace.lock().unwrap()[before..].iter().any(|op| matches!(
@@ -3121,6 +3163,12 @@ async fn fixture_terminal_upload_routing(
         library: serial.clone(),
         drive: owner.drive.clone(),
         context: context.clone(),
+        read_control: Some(DeviceCatalog {
+            catalog: catalog.clone(),
+            serial: serial.clone(),
+            route,
+            storage: Default::default(),
+        }),
     };
     let drives = vec![single_drive.clone()];
     let routes = std::collections::BTreeMap::from([(serial.clone(), route)]);
@@ -3264,6 +3312,12 @@ async fn fixture_terminal_upload_routing(
         library: serial.clone(),
         drive: other.drive.clone(),
         context: other_context.clone(),
+        read_control: Some(DeviceCatalog {
+            catalog: catalog.clone(),
+            serial: serial.clone(),
+            route,
+            storage: Default::default(),
+        }),
     };
     let control = DeviceCatalog {
         catalog: catalog.clone(),

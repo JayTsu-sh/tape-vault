@@ -246,6 +246,7 @@ fn control_only_executor_never_reports_fenced_serving_or_business_success() {
     {
         let (reply, result) = std::sync::mpsc::channel();
         tx.send(ExecRequest::ReadLoadedDrive {
+            admission: None,
             round: 36011,
             volume: uuid::Uuid::new_v4(),
             target: super::super::executor::LoadedRead::File {

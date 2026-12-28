@@ -5,6 +5,7 @@ use crate::replicated_pool::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(in crate::managed_catalog) mod archive;
@@ -119,6 +120,100 @@ async fn read_at(tr: &Transaction, id: Uuid) -> Result<Option<Creation>> {
         return Err(CatalogError::Corrupt("多副本池记录与原请求身份不符"));
     }
     Ok(Some(creation))
+}
+
+fn release_revision_key(ns: Uuid) -> Vec<u8> {
+    let mut key = domain(b'v');
+    key.extend_from_slice(ns.as_bytes());
+    key
+}
+
+fn save_creation(tr: &Transaction, creation: &Creation) -> Result<()> {
+    let raw = encode(creation)?;
+    let revision = Uuid::new_v4();
+    tr.set(&task_key(creation.input.id, b'i'), &raw);
+    for member in &creation.input.members {
+        tr.set(&release_revision_key(member.namespace), revision.as_bytes());
+    }
+    Ok(())
+}
+
+pub(in crate::managed_catalog::control) async fn release_revision_at(
+    tr: &Transaction,
+    ns: Uuid,
+) -> Result<String> {
+    let revision = tr
+        .get(&release_revision_key(ns), false)
+        .await?
+        .as_deref()
+        .map(uuid_from)
+        .transpose()?
+        .unwrap_or(Uuid::nil());
+    Ok(format!("{:x}", Sha256::digest(revision.as_bytes())))
+}
+
+/// Each page uses a fresh transaction pinned to the preview's catalog revision.
+pub(in crate::managed_catalog::control) async fn release_impact_page_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    revision: &str,
+    after: Option<&[u8]>,
+) -> Result<Page<crate::library_release::ReleaseReplicaImpact>> {
+    use crate::library_release::ReleaseReplicaImpact;
+    if release_revision_at(tr, ns).await? != revision {
+        return Err(CatalogError::ReleasePreviewChanged);
+    }
+    let mut prefix = domain(b'm');
+    prefix.extend_from_slice(ns.as_bytes());
+    let page = read_page(tr, &prefix, after, 16, false).await?;
+    let mut parents = BTreeMap::<Uuid, Vec<Uuid>>::new();
+    for (key, raw) in page.items {
+        let member = uuid_from(&key[prefix.len()..])?;
+        parents.entry(uuid_from(&raw)?).or_default().push(member);
+    }
+    let mut items = Vec::with_capacity(parents.len());
+    for (id, members) in parents {
+        let creation = read_at(tr, id).await?.ok_or(CatalogError::Incomplete)?;
+        let local = creation
+            .input
+            .members
+            .iter()
+            .filter(|member| member.namespace == ns && member.library_serial == serial)
+            .collect::<Vec<_>>();
+        if members
+            .iter()
+            .any(|id| !local.iter().any(|member| member.pool_id == *id))
+        {
+            return Err(CatalogError::Corrupt("多副本池成员索引与原请求不符"));
+        }
+        for member in &local {
+            require_member(tr, id, member).await?;
+        }
+        let other_libraries = creation
+            .input
+            .members
+            .iter()
+            .filter(|member| member.library_serial != serial)
+            .map(|member| member.library_serial.clone())
+            .collect::<BTreeSet<_>>();
+        if other_libraries.is_empty() || creation.failed {
+            continue;
+        }
+        items.push(ReleaseReplicaImpact {
+            id,
+            name: creation.input.name,
+            local_members: local
+                .into_iter()
+                .map(|member| member.name.clone())
+                .collect(),
+            other_libraries: other_libraries.into_iter().collect(),
+        });
+    }
+    Ok(Page {
+        items,
+        next: page.next,
+    })
 }
 
 pub(in crate::managed_catalog::control) async fn parent_at(
@@ -296,7 +391,7 @@ pub(super) async fn fail_creation_at(tr: &Transaction, id: Uuid) -> Result<()> {
         }
         tr.clear(&key);
         creation.failed = true;
-        tr.set(&task_key(id, b'i'), &encode(&creation)?);
+        save_creation(tr, &creation)?;
     }
     Ok(())
 }
@@ -323,7 +418,7 @@ pub(super) async fn try_publish_at(tr: &Transaction, id: Uuid) -> Result<bool> {
         selected_pool::release_replicated_at(tr, member.namespace, member.pool_id, id).await?;
     }
     creation.published = true;
-    tr.set(&task_key(id, b'i'), &encode(&creation)?);
+    save_creation(tr, &creation)?;
     Ok(true)
 }
 
@@ -443,15 +538,15 @@ impl ManagedCatalog {
             );
         }
         tr.set(&name_key(&input.name), input.id.as_bytes());
-        tr.set(
-            &task_key(input.id, b'i'),
-            &encode(&Creation {
+        save_creation(
+            &tr,
+            &Creation {
                 input,
                 published: true,
                 failed: false,
-            })
-            .unwrap(),
-        );
+            },
+        )
+        .unwrap();
         tr.commit().await.unwrap();
     }
 
@@ -523,7 +618,7 @@ impl ManagedCatalog {
                             failed: false,
                         };
                         tr.set(&name, input.id.as_bytes());
-                        tr.set(&task_key(input.id, b'i'), &encode(&creation)?);
+                        save_creation(&tr, &creation)?;
                         view_at(&tr, &creation, false).await
                     }
                     .await
@@ -769,6 +864,14 @@ mod query_tests {
             created_at_millis: 1,
             members,
         };
+        let release_member = &input.members[0];
+        let serial = &release_member.library_serial;
+        let route = routes[serial];
+        let stale = catalog
+            .preview_drive_ha_release(serial, route)
+            .await
+            .unwrap();
+        assert!(stale.replicated_pools.is_empty());
         catalog
             .admit_replicated_pool(&input, &routes)
             .await
@@ -776,6 +879,34 @@ mod query_tests {
         let tr = catalog.db.create_trx().unwrap();
         assert!(try_publish_at(&tr, id).await.unwrap());
         tr.commit().await.unwrap();
+
+        let preview = catalog
+            .preview_drive_ha_release(serial, route)
+            .await
+            .unwrap();
+        assert_eq!(preview.replicated_pools.len(), 1);
+        let impact = &preview.replicated_pools[0];
+        assert_eq!(impact.id, input.id);
+        assert_eq!(impact.name, input.name);
+        assert_eq!(impact.local_members, [release_member.name.as_str()]);
+        assert_eq!(
+            impact.other_libraries,
+            [input.members[1].library_serial.as_str()]
+        );
+        let release = Uuid::new_v4();
+        assert!(matches!(
+            catalog
+                .begin_drive_ha_release_with_preview(serial, route, release, Some(&stale.basis))
+                .await,
+            Err(error) if matches!(error.domain(), CatalogError::ReleasePreviewChanged)
+        ));
+        assert!(
+            catalog
+                .library_handoff(serial, route, Some(release))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Create publishes the ordinary index row with the pool. Its presence
         // must never authorize ordinary access to the released replica members.

@@ -324,17 +324,19 @@ pub(super) fn run_libraries(
             let catalog = mode.catalog.clone();
             let discover_cfg = discover_cfg.expect("设备服务已配置本机发现");
             let discover = tape_rs::daemon::http::discover::discover_router(discover_cfg.clone());
-            let onboard = tape_rs::daemon::http::onboard::onboard_router(
-                tape_rs::daemon::http::onboard::OnboardConfig::new(
-                    catalog.clone(),
-                    discover_cfg,
-                    tx.clone(),
-                )
-                .with_fc_switch_probe(
-                    registry.clone(),
-                    Arc::new(tape_rs::daemon::discovery::SgDeviceProviderFactory::new()),
-                ),
+            let mut onboard_config = tape_rs::daemon::http::onboard::OnboardConfig::new(
+                catalog.clone(),
+                discover_cfg,
+                tx.clone(),
+            )
+            .with_fc_switch_probe(
+                registry.clone(),
+                Arc::new(tape_rs::daemon::discovery::SgDeviceProviderFactory::new()),
             );
+            if mode.writable {
+                onboard_config = onboard_config.with_acquire_writer(registry.clone());
+            }
+            let onboard = tape_rs::daemon::http::onboard::onboard_router(onboard_config);
             let control = control::dynamic_control_router(registry.clone(), gateway.status.clone())
                 .merge(discover)
                 .merge(onboard);

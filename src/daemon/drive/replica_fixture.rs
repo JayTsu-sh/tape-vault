@@ -84,6 +84,7 @@ pub(crate) async fn fixture_multi_drive_http(
             library: control.serial.clone(),
             drive: owner.drive.clone(),
             context,
+            read_control: Some(control.clone()),
         };
         members.push((
             pool,

@@ -290,7 +290,7 @@ fn back_fm(drive: &TapeDrive<'_>) -> Result<Option<u64>> {
         }
         Err(e) => return Err(e),
     }
-    let pos = drive.read_position()?;
+    let pos = drive.read_known_position()?;
     if pos.block_number == 0 {
         Ok(None)
     } else {
@@ -717,7 +717,7 @@ pub(crate) fn with_verified_dp_construct_bounds<T>(
     if require_latest {
         let expected_eod = reader.next;
         drive.locate_eod(1)?;
-        let position = drive.read_position()?;
+        let position = drive.read_known_position()?;
         if position.partition != 1 || position.block_number != expected_eod {
             return Err(TapeError::RecoveryRestricted {
                 reason: format!(
@@ -1108,7 +1108,7 @@ fn scan_ip_not_ahead(
     emit: impl FnMut(super::index::IndexEntry) -> Result<()>,
 ) -> Result<Option<LtfsIndex>> {
     drive.locate_eod(0)?;
-    let eod = drive.read_position()?;
+    let eod = drive.read_known_position()?;
     if eod.partition != 0 {
         return Err(TapeError::RecoveryRestricted {
             reason: format!("IP EOD 分区错误: {}", eod.partition),

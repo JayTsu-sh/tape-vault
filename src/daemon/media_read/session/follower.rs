@@ -96,6 +96,7 @@ impl<'a> Follower<'a> {
                 },
             output,
             prepared,
+            ..
         } = request
         else {
             return None;

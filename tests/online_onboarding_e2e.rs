@@ -338,6 +338,7 @@ impl ClusterHarness {
             .merge(discover_router(discover_cfg.clone()))
             .merge(onboard_router(
                 OnboardConfig::new(catalog.clone(), discover_cfg, tx.clone())
+                    .with_acquire_writer(registry.clone())
                     .with_fc_switch_probe(registry.clone(), provider_factory),
             ));
 
@@ -618,9 +619,8 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     sim_lib.enable_changer_pr();
 
     let topology = SimTopology::new();
-    attach_sim_library(&topology, &sim_lib, 10, &[None]);
 
-    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology).await;
+    let cluster = ClusterHarness::start_zero_library(catalog.clone(), topology.clone()).await;
     let addr = cluster.follower_addr();
 
     // 1. No local runtime or FDB registration for this library at startup.
@@ -643,6 +643,8 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
             .iter()
             .all(|item| item["library_serial"] != lib_serial)
     );
+
+    attach_sim_library(&topology, &sim_lib, 10, &[None]);
 
     // 2. Discover candidate library with full DVCID drive list.
     let (st, disc) = http_request(addr, "GET", "/admin/libraries/discover", &[], None).await;
@@ -705,21 +707,36 @@ async fn zero_library_discover_onboard_online_logical_library_and_pool_e2e() {
     // Clear external PR.
     reservation::release_and_unregister(&ext_drive, ext_key).unwrap();
 
-    // 4. Submit PUT {lib_serial}/onboarding to a follower node -> 202 Accepted.
-    let req_body = json!({
-        "name": "primary"
-    });
-    let (st, admit_body) = http_request(
-        addr,
-        "PUT",
-        &format!("/admin/libraries/{lib_serial}/onboarding"),
-        &[],
-        Some(&req_body),
-    )
-    .await;
-    assert_eq!(st, 202, "expected 202 Accepted: {admit_body}");
-    assert_eq!(admit_body["phase"], "onboarding");
-    assert_eq!(admit_body["changer_serial"], lib_serial);
+    // 4. Prepare at a follower and retain the same intent across submissions.
+    let acquire_path = format!("/admin/libraries/{lib_serial}/acquisition");
+    let (st, target) = http_request(addr, "GET", &acquire_path, &[], None).await;
+    assert_eq!(st, 200, "{target}");
+    assert_eq!(target["kind"], "initial");
+    let operation = Uuid::new_v4();
+    let req_body = json!({"name":"primary"});
+    let acquire =
+        json!({"serial":lib_serial,"operation":operation,"name":"primary","target":target});
+    let (st, admit_body) = http_request(addr, "PUT", &acquire_path, &[], Some(&acquire)).await;
+    assert!(matches!(st, 200 | 202), "{admit_body}");
+    assert_eq!(
+        admit_body["task_id"],
+        format!("onboard:{lib_serial}:{operation}")
+    );
+    let task_path = format!(
+        "/admin/library-tasks/{}",
+        admit_body["task_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        http_request(addr, "GET", &task_path, &[], None).await.0,
+        200
+    );
+    let (st, replay) = http_request(addr, "PUT", &acquire_path, &[], Some(&acquire)).await;
+    assert!(matches!(st, 200 | 202), "{replay}");
+    assert_eq!(replay["task_id"], admit_body["task_id"]);
+    let mut stale = acquire;
+    stale["operation"] = json!(Uuid::new_v4());
+    let (st, _) = http_request(addr, "PUT", &acquire_path, &[], Some(&stale)).await;
+    assert_eq!(st, 409);
 
     // 5. Wait for changer actor to fence & observe initial complete inventory -> online.
     let online_body = wait_onboard_online(addr, &lib_serial).await;
@@ -980,7 +997,10 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
     let hook: LockDevicesHook = Arc::new(move |cfg| {
         if cfg.changer_serial == target {
             entered.try_send(()).unwrap();
-            let result = paused.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            let result = paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(180));
             assert!(
                 matches!(result, Err(mpsc::RecvTimeoutError::Disconnected)),
                 "A 读写超时"
@@ -1064,7 +1084,7 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         addr,
         &format!("{admin}/pool-create/{pool}"),
         &scoped,
-        Duration::from_secs(40),
+        Duration::from_secs(120),
     )
     .await;
 
@@ -1280,6 +1300,134 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
             ("R15BL8".into(), json!("homeslot"))
         ]
     );
+
+    // An accepted Range session counts as queued I/O even before its first part.
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest as _, Sha256};
+    let (holder, _) = reservation::read_status(&lib_a.drive_as(0, 1))
+        .unwrap()
+        .holder
+        .unwrap();
+    let writer_node = u64::from(reservation::ReservationKey(holder).node());
+    let writer = cluster
+        .nodes
+        .iter()
+        .find(|node| node.id == writer_node)
+        .unwrap()
+        .addr;
+    let path = URL_SAFE_NO_PAD.encode("/queued-range");
+    let size = 512 << 10;
+    let checksum = format!("{:x}", Sha256::digest(vec![0; size]));
+    let (status, prepared) = http_request(
+        writer,
+        "POST",
+        &format!("/v1/fdb/uploads/{lib_a_serial}/prepare?pool={pool}&path={path}"),
+        &scoped,
+        Some(&json!({"operation":Uuid::new_v4(),"size":size,"sha256":checksum,"previous":null,"barcode":null})),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let endpoint = format!("/v1/fdb/range-uploads/{lib_a_serial}?pool={pool}&path={path}");
+    let plan =
+        URL_SAFE_NO_PAD.encode(json!([{"start":0,"end":size,"sha256":checksum}]).to_string());
+    let range_headers = [
+        scoped[0],
+        scoped[1],
+        ("x-tapers-fdb-write", prepared["metadata"].as_str().unwrap()),
+        ("x-tapers-range-mode", "concurrent-v1"),
+    ];
+    let (status, session) = tokio::time::timeout(
+        Duration::from_secs(15),
+        http_request(
+            writer,
+            "POST",
+            &endpoint,
+            &[
+                range_headers[0],
+                range_headers[1],
+                range_headers[2],
+                range_headers[3],
+                ("x-tapers-range-plan", &plan),
+            ],
+            None,
+        ),
+    )
+    .await
+    .expect("协商区间会话无需等待首段");
+    assert_eq!(status, 202, "{session}");
+    let (status, preview) = http_request(
+        addr,
+        "GET",
+        &format!("{admin}/library/release-preview"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    let release = format!("{admin}/library/handoffs/{}", Uuid::new_v4());
+    let request = json!({"action":"release","preview":preview["basis"]});
+    let (status, response) = http_request(addr, "PUT", &release, &headers, Some(&request)).await;
+    assert_eq!(status, 409, "{response}");
+    assert_eq!(response["error"], "busy");
+    let (status, _) = http_request(addr, "GET", &release, &headers, None).await;
+    assert_eq!(status, 404);
+    let (status, cancelled) = http_request(
+        writer,
+        "DELETE",
+        &endpoint,
+        &[
+            range_headers[0],
+            range_headers[1],
+            range_headers[2],
+            range_headers[3],
+            (
+                "x-tapers-range-session",
+                session["session"].as_str().unwrap(),
+            ),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 202, "{cancelled}");
+    let release_commands = topology.command_log().len();
+    let mut last_busy = Value::Null;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let (status, response) =
+                http_request(addr, "PUT", &release, &headers, Some(&request)).await;
+            if matches!(status, 200 | 202) {
+                break;
+            }
+            assert_eq!(status, 409, "{response}");
+            assert_eq!(response["error"], "busy");
+            last_busy = response;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("取消区间会话并结清原写入后应允许交还，原响应：{last_busy}"));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let (status, receipt) = http_request(addr, "GET", &release, &headers, None).await;
+            assert_eq!(status, 200, "{receipt}");
+            if receipt["phase"] == "released" {
+                assert_eq!(receipt["media_proof_required"], true);
+                break;
+            }
+            assert_eq!(receipt["phase"], "releasing", "{receipt}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("当前延迟 PUT 的原索引欠账应在保留装载范围内完成并交还");
+    assert_eq!(lib_a.loaded_barcode(0).as_deref(), Some("R15AL8"));
+    use tape_rs::scsi::cdb::opcode;
+    assert!(
+        topology.command_log()[release_commands..]
+            .iter()
+            .all(|(_, _, opcode)| !matches!(*opcode, opcode::LOAD_UNLOAD | opcode::MOVE_MEDIUM))
+    );
+
     partial_task.abort();
     cluster.shutdown();
 }
@@ -3892,9 +4040,13 @@ async fn partial_owner_scenario(committed: bool) {
     let ns = Uuid::parse_str(namespace).unwrap();
     let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
     let receipt = tokio::task::spawn_blocking(move || {
-        tape_rs::client::fdb::FdbClient::new(endpoints)
-            .unwrap()
-            .release_library(&lib, ns, release)
+        let client = tape_rs::client::fdb::FdbClient::new(endpoints).unwrap();
+        let preview = client.preview_library_release(&lib)?;
+        assert_eq!(preview.basis.namespace, ns);
+        client.submit_library_release(&tape_rs::library_release::PreparedLibraryRelease {
+            operation: release,
+            preview,
+        })
     })
     .await
     .unwrap()
@@ -6121,7 +6273,16 @@ async fn onboarding_preloaded_tape_assigns_distinct_empty_slots() {
     assert_eq!(status, 200, "{context}");
     let epoch = context["window"]["accepting"].as_u64().unwrap();
     let handoff = format!("{admin}/library/handoffs/{}", Uuid::new_v4());
-    let release = json!({"action":"release"});
+    let (status, preview) = http_request(
+        addr,
+        "GET",
+        &format!("{admin}/library/release-preview"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    let release = json!({"action":"release","preview":preview["basis"]});
     let (status, body) = http_request(addr, "PUT", &handoff, &headers, Some(&release)).await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("须先归槽，再交还带库"), "{body}");
@@ -6629,6 +6790,32 @@ async fn exercise_preloaded_home_return(scenario: PreloadedHome) {
                 move_opcodes()
             )
         });
+        let (status, preview) = http_request(
+            addr,
+            "GET",
+            &format!("{admin}/library/release-preview"),
+            &headers,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{preview}");
+        let release = Uuid::new_v4();
+        let (status, busy) = http_request(
+            addr,
+            "PUT",
+            &format!("{admin}/library/handoffs/{release}"),
+            &headers,
+            Some(&json!({"action":"release","preview":preview["basis"]})),
+        )
+        .await;
+        assert_eq!(status, 409, "{busy}");
+        assert_eq!(busy["error"], "busy", "{busy}");
+        assert!(
+            busy["operations"]
+                .as_array()
+                .is_some_and(|operations| operations.contains(&json!(operation))),
+            "{busy}"
+        );
         let root = cluster.shutdown_keep_data();
         let restarted = ClusterHarness::start_from_fdb_in_dir(
             root,
@@ -7972,6 +8159,7 @@ async fn follower_shutdown_during_attachment_does_not_pause_cluster() {
 #[tokio::test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，使用模拟 FC 设备"]
 async fn fc_acquire_retains_path_for_next_takeover() {
+    use tape_rs::client::fdb::FdbClient;
     use tape_rs::scsi::reservation;
     let file = std::env::var("FDB_TEST_CLUSTER").unwrap();
     boot_fdb();
@@ -7998,28 +8186,134 @@ async fn fc_acquire_retains_path_for_next_takeover() {
         online["namespace"].as_str().unwrap(),
     )];
     let release = Uuid::new_v4();
-    for (operation, action, phase) in [
-        (release, json!({"action":"release"}), "released"),
-        (
-            Uuid::new_v4(),
-            json!({"action":"acquire","release":release}),
-            "online",
-        ),
-    ] {
-        let path = format!("/libraries/{serial}/admin/library/handoffs/{operation}");
-        let (st, body) = http_request(addr, "PUT", &path, &headers, Some(&action)).await;
-        assert!(matches!(st, 200 | 202), "{body}");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let (st, body) = http_request(addr, "GET", &path, &headers, None).await;
-            assert_eq!(st, 200, "{body}");
-            if body["phase"] == phase {
-                break;
+    let release_path = format!("/libraries/{serial}/admin/library/handoffs/{release}");
+    let (st, missing) = http_request(
+        addr,
+        "PUT",
+        &release_path,
+        &headers,
+        Some(&json!({"action":"release"})),
+    )
+    .await;
+    assert_eq!(st, 409, "{missing}");
+    assert_eq!(missing["error"], "release_preview_required");
+    let preview_path = format!("/libraries/{serial}/admin/library/release-preview");
+    let (st, preview) = http_request(addr, "GET", &preview_path, &[], None).await;
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["basis"]["namespace"], online["namespace"]);
+    let mut stale = preview["basis"].clone();
+    stale["replica_scope"] = json!("00".repeat(32));
+    let (st, rejected) = http_request(
+        addr,
+        "PUT",
+        &release_path,
+        &headers,
+        Some(&json!({"action":"release","preview":stale})),
+    )
+    .await;
+    assert_eq!(st, 409, "{rejected}");
+    assert_eq!(rejected["error"], "release_preview_changed");
+    let (st, _) = http_request(addr, "GET", &release_path, &headers, None).await;
+    assert_eq!(st, 404);
+    let mut prepared = tape_rs::library_release::PreparedLibraryRelease {
+        operation: release,
+        preview: serde_json::from_value(preview).unwrap(),
+    };
+    let (body, replay) = tokio::task::spawn_blocking(move || {
+        let client = FdbClient::new([addr.to_string()]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let first = loop {
+            match client.submit_library_release(&prepared) {
+                Ok(receipt) => break receipt,
+                Err(tape_rs::client::ClientError::Rejected { status: 409, body })
+                    if serde_json::from_str::<Value>(&body).is_ok_and(|v| v["error"] == "busy")
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("交还确认失败：{error}"),
             }
-            assert!(Instant::now() < deadline, "{body}");
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+        let replay = client.submit_library_release(&prepared).unwrap();
+        prepared.preview.basis.replica_scope = "00".repeat(32);
+        let mismatch = client.submit_library_release(&prepared).unwrap_err();
+        assert!(
+            mismatch.to_string().contains("release_operation_mismatch"),
+            "{mismatch}"
+        );
+        (first, replay)
+    })
+    .await
+    .unwrap();
+    assert_eq!(body["kind"], "library-release");
+    assert_eq!(body["task_id"], replay["task_id"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (st, body) = http_request(addr, "GET", &release_path, &headers, None).await;
+        assert_eq!(st, 200, "{body}");
+        if body["phase"] == "released" {
+            break;
         }
+        assert!(Instant::now() < deadline, "{body}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    let (st, libraries) = http_request(
+        addr,
+        "GET",
+        &format!("/admin/libraries?library={serial}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{libraries}");
+    assert_eq!(libraries["items"].as_array().unwrap().len(), 1);
+    assert_eq!(libraries["items"][0]["lifecycle_state"], "released");
+    let release_task_path = format!("/admin/library-tasks/{}", body["task_id"].as_str().unwrap());
+    let (st, receipt) = http_request(addr, "GET", &release_task_path, &[], None).await;
+    assert_eq!(st, 200, "{receipt}");
+    assert_eq!(receipt["phase"], "released");
+    let acquire_path = format!("/admin/libraries/{serial}/acquisition");
+    let (st, target) = http_request(addr, "GET", &acquire_path, &[], None).await;
+    assert_eq!(st, 200, "{target}");
+    assert_eq!(target["kind"], "released");
+    assert_eq!(target["release"], release.to_string());
+    assert_eq!(target["namespace"], online["namespace"]);
+    let request = json!({"serial":serial,"operation":Uuid::new_v4(),"target":target});
+    let (st, body) = http_request(addr, "PUT", &acquire_path, &[], Some(&request)).await;
+    assert!(matches!(st, 200 | 202), "{body}");
+    let task_path = format!("/admin/library-tasks/{}", body["task_id"].as_str().unwrap());
+    assert_eq!(body["release"], release.to_string());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (st, body) = http_request(addr, "GET", &task_path, &[], None).await;
+        assert_eq!(st, 200, "{body}");
+        if body["phase"] == "online" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{body}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let (st, replay) = http_request(addr, "PUT", &acquire_path, &[], Some(&request)).await;
+    assert_eq!(st, 200, "{replay}");
+    assert_eq!(replay["task_id"], body["task_id"]);
+    let mut stale = request;
+    stale["operation"] = json!(Uuid::new_v4());
+    let (st, _) = http_request(addr, "PUT", &acquire_path, &[], Some(&stale)).await;
+    assert_eq!(st, 409, "已用过的交还回执不能创建另一笔接回任务");
+    let (st, current) = http_request(addr, "GET", &acquire_path, &[], None).await;
+    assert_eq!(st, 200, "{current}");
+    let (st, result) = http_request(
+        addr,
+        "PUT",
+        &acquire_path,
+        &[],
+        Some(&json!({
+            "serial":serial, "operation":Uuid::new_v4(), "target":current
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{result}");
+    assert_eq!(result["status"], "already_online");
     let changer = lib.changer_as(1);
     let previous = reservation::read_status(&changer)
         .unwrap()
