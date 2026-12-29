@@ -4974,6 +4974,173 @@ impl ManagedCatalog {
     }
 }
 
+/// Hand off one physically confirmed shared group to a sealed S4 batch.
+/// Its caller retains the original physical reservation until S4 succeeds.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(super) async fn stage_shared_batch_at(
+    tr: &Transaction,
+    batch_id: Uuid,
+    files: &[PreparedActiveFile],
+) -> Result<()> {
+    let mut receipts = files
+        .iter()
+        .map(|file| file.receipt.clone())
+        .collect::<Vec<_>>();
+    receipts.sort_by_key(|receipt| (receipt.request_epoch, receipt.operation_id));
+    let first = receipts.first().ok_or(CatalogError::Incomplete)?;
+    let volume = first.volume_id;
+    let generation = first.volume_generation;
+    let header_key = batch_key(volume, generation);
+    let page_key = page_key(volume, generation, 0);
+    let digest_key = page_digest_key(volume, generation, 0);
+    let value = page_value(&receipts)?;
+    let digest = page_digest(&value);
+    let header = Header {
+        protocol: Protocol::Single,
+        batch_id,
+        namespace: first.namespace,
+        owner_epoch: first.owner_epoch,
+        scan_id: first.volume_scan_id,
+        items: receipts.len() as u32,
+        pages: 1,
+        digest: manifest_digest(&[digest]),
+        phase: ActiveBatchPhase::Sealed,
+    };
+    for key in [&header_key, &page_key, &digest_key] {
+        if tr.get(key, false).await?.is_some() {
+            return Err(CatalogError::PoolBusy);
+        }
+    }
+    for receipt in &receipts {
+        validate_receipt(receipt)?;
+        let (reserved, permit) = reservation::matching_at(tr, receipt)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        let raw = tr
+            .get(&requests::intent_key(receipt), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if requests::matching_permit(&raw, receipt)? != Some(permit)
+            || !reservation::claims_match(tr, &reserved).await?
+            || !reservation::parent_matches_at(tr, &reserved).await?
+            || !target_matches_baseline(tr, receipt).await?
+            || receipt.namespace != first.namespace
+            || receipt.volume_id != volume
+            || receipt.volume_generation != generation
+            || receipt.owner_epoch != first.owner_epoch
+            || receipt.volume_scan_id != first.volume_scan_id
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        let locator = TargetLocator::from_receipt(batch_id, receipt);
+        for (claim, expected) in [
+            (claim_key(receipt), batch_id.as_bytes().to_vec()),
+            (path_claim_key(receipt), locator.encode().to_vec()),
+            (file_claim_key(receipt), locator.encode().to_vec()),
+            (
+                reverse_claim_key(receipt),
+                locator.encode_reverse().to_vec(),
+            ),
+        ] {
+            if tr.get(&claim, false).await?.is_some() {
+                return Err(CatalogError::PoolBusy);
+            }
+            tr.set(&claim, &expected);
+        }
+        reservation::clear(tr, &reserved);
+    }
+    tr.set(&header_key, &header.encode());
+    tr.set(&page_key, &value);
+    tr.set(&digest_key, &digest);
+    Ok(())
+}
+
+/// Recheck the original sealed member page and claims before permitting
+/// ordinary S4 publication to see the newly committed shared group.
+#[cfg(feature = "fdb")]
+pub(super) async fn require_shared_batch_at(
+    tr: &Transaction,
+    batch_id: Uuid,
+    mut receipts: Vec<CommitReceipt>,
+) -> Result<()> {
+    receipts.sort_by_key(|receipt| (receipt.request_epoch, receipt.operation_id));
+    let first = receipts.first().ok_or(CatalogError::Incomplete)?;
+    let volume = first.volume_id;
+    let generation = first.volume_generation;
+    let page = page_value(&receipts)?;
+    let digest = page_digest(&page);
+    let raw = tr
+        .get(&batch_key(volume, generation), false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let header = Header::decode(&raw)?;
+    if header.protocol != Protocol::Single
+        || header.phase != ActiveBatchPhase::Sealed
+        || header.batch_id != batch_id
+        || header.namespace != first.namespace
+        || header.owner_epoch != first.owner_epoch
+        || header.scan_id != first.volume_scan_id
+        || header.items != receipts.len() as u32
+        || header.pages != 1
+        || header.digest != manifest_digest(&[digest])
+        || tr
+            .get(&page_key(volume, generation, 0), false)
+            .await?
+            .as_deref()
+            != Some(page.as_slice())
+        || tr
+            .get(&page_digest_key(volume, generation, 0), false)
+            .await?
+            .as_deref()
+            != Some(digest.as_slice())
+    {
+        return Err(CatalogError::Corrupt("共享记录原 S4 批次改变"));
+    }
+    for receipt in &receipts {
+        let raw = tr
+            .get(&requests::intent_key(receipt), false)
+            .await?
+            .ok_or(CatalogError::Incomplete)?;
+        if requests::matching_permit(&raw, receipt)?.is_none()
+            || !target_claims_match(tr, receipt, batch_id).await?
+            || tr.get(&claim_key(receipt), false).await?.as_deref() != Some(batch_id.as_bytes())
+        {
+            return Err(CatalogError::Corrupt("共享记录原 S4 批次成员改变"));
+        }
+    }
+    Ok(())
+}
+
+/// After the atomic handoff the original logical claims are represented by
+/// sealed batch claims and the upgraded receipts. Recovery may inspect them
+/// together with SRR1, while ordinary execution remains blocked.
+#[cfg(feature = "fdb")]
+pub(super) async fn require_shared_handoff_at(
+    tr: &Transaction,
+    batch_id: Uuid,
+    intents: &[&ActiveFileIntent],
+) -> Result<()> {
+    let mut receipts = Vec::with_capacity(intents.len());
+    for intent in intents {
+        let key = requests::intent_key(&reservation::receipt_stub(intent));
+        let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+        let receipt = requests::decode_intent(
+            &raw,
+            intent.namespace,
+            intent.request_epoch,
+            intent.operation_id,
+        )?;
+        let permit = requests::matching_permit(&raw, &receipt)?.ok_or(CatalogError::Incomplete)?;
+        if reservation::intent_for_upgraded_at(tr, &receipt, permit).await? != **intent
+            || !reservation::matches_receipt(intent, &receipt)
+        {
+            return Err(CatalogError::Corrupt("共享记录原交接成员不完整"));
+        }
+        receipts.push(receipt);
+    }
+    require_shared_batch_at(tr, batch_id, receipts).await
+}
+
 /// Narrow, transaction-checked publisher for one immutable original group.
 pub(crate) struct OriginalCheckpointPublisher<'a> {
     catalog: &'a ManagedCatalog,

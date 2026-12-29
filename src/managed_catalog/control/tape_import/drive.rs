@@ -316,6 +316,10 @@ impl ManagedCatalog {
                             .as_str()
                             .expect("barcode");
                         let pool = request.value()["change"]["pool"].as_str().expect("pool");
+                        management::moves::onboard_homes::require_returned_at(
+                            &tr, ns, serial, barcode,
+                        )
+                        .await?;
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
                         replicated_pools::require_independent_at(
                             &tr,

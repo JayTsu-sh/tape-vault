@@ -33,9 +33,6 @@ impl CopyOrigin {
             Self::FileRequest { request_epoch: 0 } => {
                 Err(CatalogError::Corrupt("副本文件请求代次为零"))
             }
-            Self::DeferredBody { .. } if !cfg!(any(test, feature = "hardware-fault-tests")) => {
-                Err(CatalogError::Invalid("延迟正文副本协议尚未启用"))
-            }
             Self::DeferredBody {
                 request_epoch,
                 operation,
@@ -172,15 +169,14 @@ fn validate(copy: &PhysicalCopy) -> Result<()> {
     }
     copy.origin.validate()?;
     if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
-        if !cfg!(any(test, feature = "hardware-fault-tests")) {
-            return Err(CatalogError::Invalid("延迟正文副本协议尚未启用"));
-        }
         if copy.volume_id.is_nil()
             || copy.volume_scan_id.is_nil()
             || copy.volume_generation != 0
             || copy.media.is_some()
-            || copy.size == 0
             || !matches!(copy.content_digest, ContentDigest::Sha256(_))
+            || (copy.size == 0
+                && copy.content_digest
+                    != ContentDigest::Sha256(<sha2::Sha256 as sha2::Digest>::digest([]).into()))
         {
             return Err(CatalogError::Corrupt(
                 "延迟正文副本不得声明物理索引代次或原生介质来源",

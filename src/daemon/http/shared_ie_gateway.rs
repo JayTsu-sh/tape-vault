@@ -328,7 +328,12 @@ impl Gateway {
                                 let app = app.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    super::serve_connection(conn, app, false).await;
+                                    super::serve_connection(
+                                        conn,
+                                        app,
+                                        super::ListenerKind::SharedIe,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(error) => {

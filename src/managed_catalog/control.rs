@@ -400,15 +400,29 @@ fn decode_assignment(serial: &str, barcode: &str, bytes: &[u8]) -> Result<TapeAs
 }
 
 async fn require_assignment_index(tr: &Transaction, assignment: &TapeAssignment) -> Result<()> {
-    require_managed_layout(tr, assignment.namespace).await?;
-    let key = namespace_assignment_key(
+    require_assignment_index_at(
+        tr,
         assignment.namespace,
         assignment.pool_id,
         &assignment.library_serial,
         &assignment.barcode,
-    );
-    let expected = encode_namespace_assignment(&assignment.library_serial, &assignment.barcode);
-    match tr.get(&key, false).await? {
+    )
+    .await
+}
+
+async fn require_assignment_index_at(
+    tr: &Transaction,
+    namespace: Uuid,
+    pool: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<()> {
+    let key = namespace_assignment_key(namespace, pool, serial, barcode);
+    let expected = encode_namespace_assignment(serial, barcode);
+    let (layout, indexed) =
+        tokio::join!(require_managed_layout(tr, namespace), tr.get(&key, false),);
+    layout?;
+    match indexed? {
         Some(value) if value.as_ref() == expected.as_slice() => Ok(()),
         _ => Err(CatalogError::Corrupt("磁带归属命名空间索引缺失或损坏")),
     }
@@ -615,28 +629,40 @@ async fn verified_placement_in_state(
         return Ok(None);
     };
     let p = decode_placement(volume_id, &bytes)?;
-    match required {
-        // This helper is read-only. Sealed and Active imports remain readable,
-        // while all mutation entry points still require exactly Ready.
-        NamespaceState::Ready => require_namespace_readable(tr, p.namespace).await?,
-        NamespaceState::Building | NamespaceState::Verified => {
-            if tr.get(&namespace_key(p.namespace), false).await?.as_deref()
-                != Some(&[required as u8][..])
-            {
-                return Err(CatalogError::Incomplete);
+    let namespace = async {
+        match required {
+            // This helper is read-only. Sealed and Active imports remain readable,
+            // while all mutation entry points still require exactly Ready.
+            NamespaceState::Ready => require_namespace_readable(tr, p.namespace).await?,
+            NamespaceState::Building | NamespaceState::Verified => {
+                if tr.get(&namespace_key(p.namespace), false).await?.as_deref()
+                    != Some(&[required as u8][..])
+                {
+                    return Err(CatalogError::Incomplete);
+                }
+            }
+            NamespaceState::Discarded
+            | NamespaceState::Rejected
+            | NamespaceState::Verifying
+            | NamespaceState::Sealed
+            | NamespaceState::Active => {
+                return Err(CatalogError::Invalid("卷放置校验状态无效"));
             }
         }
-        NamespaceState::Discarded
-        | NamespaceState::Rejected
-        | NamespaceState::Verifying
-        | NamespaceState::Sealed
-        | NamespaceState::Active => {
-            return Err(CatalogError::Invalid("卷放置校验状态无效"));
-        }
-    }
+        Ok(())
+    };
     let barcode = barcode_key(&p.library_serial, &p.barcode);
     let assignment = assignment_key(&p.library_serial, &p.barcode);
-    let (reverse, assigned) = tokio::join!(tr.get(&barcode, false), tr.get(&assignment, false));
+    // The decoded placement provides every key identity at the same read
+    // version. Use these observations only after matching the actual assignment.
+    let (namespace, reverse, assigned, index, pool) = tokio::join!(
+        namespace,
+        tr.get(&barcode, false),
+        tr.get(&assignment, false),
+        require_assignment_index_at(tr, p.namespace, p.pool_id, &p.library_serial, &p.barcode),
+        require_pool_library(tr, p.namespace, p.pool_id, &p.library_serial),
+    );
+    namespace?;
     if reverse?.as_deref() != Some(volume_id.as_bytes()) {
         return Err(CatalogError::Corrupt("磁带条码反向索引"));
     }
@@ -648,8 +674,8 @@ async fn verified_placement_in_state(
     {
         return Err(CatalogError::Corrupt("磁带分配与卷放置不一致"));
     }
-    require_assignment_index(tr, &assigned).await?;
-    require_pool_library(tr, p.namespace, p.pool_id, &p.library_serial).await?;
+    index?;
+    pool?;
     Ok(Some(p))
 }
 

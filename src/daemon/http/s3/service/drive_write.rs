@@ -13,6 +13,22 @@ pub(super) async fn dispatch_loaded_put(
     const DRIVE: &str = "x-tapers-write-drive";
     const ROUND: &str = "x-tapers-write-drive-round";
     const VOLUME: &str = "x-tapers-write-volume";
+    let identity = super::write::operation_identity(&req, serial, pool, path)?;
+    let original = super::write::original_upload(s, serial, identity).await?;
+    if let Some(request) = original.as_ref()
+        && let Some(response) =
+            super::write::original_response(s, serial, request, req.headers()).await?
+    {
+        return Ok(response);
+    }
+    let required_barcode = original
+        .as_ref()
+        .and_then(|request| request.barcode.as_deref());
+    s.catalog
+        .drive_ha_admitting(serial, s.routes[serial])
+        .await
+        .map_err(catalog_error)?;
+    let required_bytes = super::write::upload_length(&req)?;
     let forwarded = req.headers().contains_key("x-tapers-forwarded");
     let policy = s
         .catalog
@@ -21,6 +37,9 @@ pub(super) async fn dispatch_loaded_put(
         .map_err(catalog_error)?
         .ok_or_else(|| unavailable("目标写入池不可用"))?;
     let mut candidates = Vec::new();
+    let mut new_file = original
+        .as_ref()
+        .map(|request| request.expected_version.is_none());
     for drive in s.loaded_drives.iter().filter(|d| d.library == serial) {
         if forwarded
             && req
@@ -38,9 +57,14 @@ pub(super) async fn dispatch_loaded_put(
         else {
             continue;
         };
-        if !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(|density| {
-            candidate.densities & crate::daemon::drive::recall_density(density) != 0
-        }) {
+        if required_barcode.is_some_and(|barcode| barcode != candidate.barcode)
+            || candidate
+                .remaining
+                .is_some_and(|bytes| bytes < required_bytes)
+            || !crate::daemon::scheduling::barcode_density(&candidate.barcode).is_some_and(
+                |density| candidate.densities & crate::daemon::drive::recall_density(density) != 0,
+            )
+        {
             continue;
         }
         let status = drive
@@ -59,6 +83,21 @@ pub(super) async fn dispatch_loaded_put(
             })
         {
             continue;
+        }
+        if let Some(shared) = candidate.paged_continuation {
+            if path
+                .rsplit_once('/')
+                .is_none_or(|(parent, name)| !parent.is_empty() || name.len() > 128)
+                || !crate::daemon::media_write::paged_route_size_selected(required_bytes, shared)
+            {
+                continue;
+            }
+            if new_file.is_none() {
+                new_file = Some(super::write::route_new_file(s, serial, pool, path).await?);
+            }
+            if new_file != Some(true) {
+                continue;
+            }
         }
         candidates.push((drive, candidate, status.id));
     }
@@ -80,7 +119,7 @@ pub(super) async fn dispatch_loaded_put(
     let recalled = if !forwarded
         && s.recalls.contains(serial)
         && second.is_none()
-        && primary.is_none_or(|primary| primary.1.pending)
+        && primary.is_none_or(|primary| primary.1.pending && primary.1.paged_continuation.is_none())
     {
         let avoid_node = primary.map(|selected| selected.1.owner.claim.node);
         let selected = tokio::time::timeout(
@@ -88,8 +127,9 @@ pub(super) async fn dispatch_loaded_put(
             read_routing(s, serial).recall_write_volume(
                 &policy,
                 avoid_node,
-                None,
-                None,
+                required_barcode,
+                identity.map(|(operation, _)| operation),
+                required_bytes,
                 s.gateway.wait_timeout,
             ),
         )
@@ -120,9 +160,13 @@ pub(super) async fn dispatch_loaded_put(
             (drive, owner, barcode, local)
         }
         None => {
-            let (drive, candidate, local) = second
-                .or(primary)
-                .ok_or_else(|| unavailable("池内暂无可用写驱和追加卷"))?;
+            let (drive, candidate, local) = second.or(primary).ok_or_else(|| {
+                if forwarded {
+                    unavailable("池内暂无可用写驱和追加卷")
+                } else {
+                    S3Error::new(503, "SlowDown", "池内暂无可用写驱和追加卷")
+                }
+            })?;
             (
                 *drive,
                 candidate.owner.clone(),

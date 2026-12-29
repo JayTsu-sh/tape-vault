@@ -310,7 +310,7 @@ impl<'a> SegmentedUpload<'a> {
                 intent,
                 control::reclaim::ReclaimProtocolContext::Single,
                 Some(&row.body),
-                false,
+                GroupVerification::Unverified,
             )
             .await
             .map_err(tape)?

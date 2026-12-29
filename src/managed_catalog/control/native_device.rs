@@ -932,7 +932,7 @@ pub(in crate::managed_catalog) async fn require_volume_quiescent_with_claim_at(
     volume: Uuid,
     claim: Option<&[u8]>,
 ) -> Result<()> {
-    require_volume_claims_at(tr, volume, claim).await?;
+    require_volume_claims_at(tr, namespace, volume, claim).await?;
     if requests::has_namespace_holds(tr, namespace).await? {
         return Err(CatalogError::PoolBusy);
     }
@@ -940,6 +940,7 @@ pub(in crate::managed_catalog) async fn require_volume_quiescent_with_claim_at(
 }
 async fn require_volume_claims_at(
     tr: &Transaction,
+    namespace: Uuid,
     volume: Uuid,
     claim: Option<&[u8]>,
 ) -> Result<()> {
@@ -971,7 +972,7 @@ async fn require_volume_claims_at(
     {
         return Err(CatalogError::PoolBusy);
     }
-    Ok(())
+    reservation::require_no_live_frontier_at(tr, namespace, volume).await
 }
 /// Only a fully checked original Selecting/Prepared group can exempt its
 /// exact retained history pins. Reservations and completion intents never
@@ -981,7 +982,7 @@ pub(in crate::managed_catalog) async fn require_prepared_reclaim_group_quiescent
     pins: &reclaim::PreparedGroupPins<'_>,
 ) -> Result<()> {
     pins.require_transaction(tr)?;
-    require_volume_claims_at(tr, pins.volume(), None).await?;
+    require_volume_claims_at(tr, pins.namespace(), pins.volume(), None).await?;
     require_exact_group_history_pins_at(tr, pins.namespace(), pins.keys()).await
 }
 pub(in crate::managed_catalog) async fn require_group_retirement_quiescent_at(
@@ -989,7 +990,7 @@ pub(in crate::managed_catalog) async fn require_group_retirement_quiescent_at(
     pins: &reclaim::GroupRetirementPins<'_>,
 ) -> Result<()> {
     pins.require_transaction(tr)?;
-    require_volume_claims_at(tr, pins.source(), None).await?;
+    require_volume_claims_at(tr, pins.namespace(), pins.source(), None).await?;
     require_exact_group_history_pins_at(tr, pins.namespace(), pins.keys()).await
 }
 async fn require_exact_group_history_pins_at(

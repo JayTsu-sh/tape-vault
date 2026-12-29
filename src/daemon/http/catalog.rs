@@ -36,12 +36,18 @@ mod drive_content;
 mod drive_upload;
 mod handoff;
 mod inventory;
+mod library_tasks;
 mod lifecycle;
 mod management;
 mod nodes;
 mod objects;
 mod prepare;
 mod queries;
+mod range_upload;
+#[cfg(test)]
+pub(in crate::daemon) use range_upload::fixture_range_body_with_window;
+#[cfg(test)]
+pub(crate) use range_upload::{fixture_range_body, fixture_range_reader_with_abort};
 mod readiness;
 mod renames;
 mod upload;
@@ -56,6 +62,7 @@ pub(super) struct Context {
     notify_requests: Arc<Semaphore>,
     admin_requests: Arc<Semaphore>,
     upload_budget: Option<crate::daemon::media_read::ReadStorageBudget>,
+    range_uploads: range_upload::Registry,
 }
 
 impl Context {
@@ -418,6 +425,12 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
             axum::routing::post(replicated_pools::resolve),
         )
         .route("/admin/libraries", get(queries::libraries))
+        .route("/admin/library-tasks", get(library_tasks::libraries))
+        .route("/admin/library-tasks/{id}", get(library_tasks::show))
+        .route(
+            "/admin/libraries/{serial}/lifecycle-tasks",
+            get(library_tasks::list),
+        )
         .route("/libraries/{serial}/admin/library", get(queries::library))
         .route("/libraries/{serial}/admin/drives", get(queries::drives))
         .route(
@@ -435,6 +448,10 @@ fn metadata_router(ctx: Arc<Context>) -> Router {
         .route(
             "/libraries/{serial}/admin/library/rescan",
             axum::routing::post(pools::rescan),
+        )
+        .route(
+            "/libraries/{serial}/admin/library/release-preview",
+            get(handoff::preview),
         )
         .route(
             "/libraries/{serial}/admin/library/handoffs/{operation}",
@@ -624,6 +641,7 @@ pub fn metadata_only_scoped_router(
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         upload_budget: None,
+        range_uploads: Default::default(),
     });
     metadata_router(ctx.clone()).layer(axum::middleware::from_fn_with_state(
         (ctx, scope),
@@ -673,6 +691,7 @@ pub fn loaded_drive_status_router(
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         upload_budget: None,
+        range_uploads: Default::default(),
     }))
 }
 
@@ -701,6 +720,7 @@ pub(super) fn owner_context_with_registry(
         registry,
         discover_replica_member_routes: false,
         upload_budget,
+        range_uploads: Default::default(),
         notify_requests: Arc::new(Semaphore::new(64)),
         admin_requests: Arc::new(Semaphore::new(32)),
         notify_streams: Arc::new(Semaphore::new(64)),
@@ -731,6 +751,13 @@ fn router_with_owner(ctx: Arc<Context>) -> std::io::Result<Router> {
                 .route(
                     "/v1/fdb/uploads/{serial}/prepare",
                     axum::routing::post(prepare::prepare),
+                )
+                .route(
+                    "/v1/fdb/range-uploads/{serial}",
+                    get(range_upload::capabilities)
+                        .post(range_upload::create)
+                        .put(range_upload::put)
+                        .delete(range_upload::cancel),
                 )
                 .with_state(ctx),
         ))
@@ -864,6 +891,16 @@ async fn content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_or_corrupt_catalog_reference_is_service_unavailable() {
+        for error in [CatalogError::Incomplete, CatalogError::Corrupt("测试损坏")] {
+            assert_eq!(
+                catalog_error(error).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
 
     #[test]
     fn content_requires_explicit_pool_and_unambiguous_path_and_range() {

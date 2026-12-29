@@ -110,6 +110,16 @@ async fn snapshot_stop_preserves_same_node_quiescence_for_both_actors() {
     for changer_scope in [false, true] {
         let (original, receive) = open_scope(changer_scope);
         start_drive(&original, &receive, 700);
+        let prior = DeviceClaim { node, round: 700 };
+        if changer_scope {
+            assert!(
+                control
+                    .catalog
+                    .changer_reentry_blocked(&control.serial, route, prior)
+                    .await
+                    .unwrap()
+            );
+        }
         original
             .exec
             .send(ExecRequest::Stop {
@@ -124,6 +134,15 @@ async fn snapshot_stop_preserves_same_node_quiescence_for_both_actors() {
             .unwrap();
         stopped.recv_timeout(Duration::from_secs(3)).unwrap();
 
+        if changer_scope {
+            assert!(
+                !control
+                    .catalog
+                    .changer_reentry_blocked(&control.serial, route, prior)
+                    .await
+                    .unwrap()
+            );
+        }
         let (successor, receive) = open_scope(changer_scope);
         start_drive(&successor, &receive, 701);
         let status = if changer_scope {

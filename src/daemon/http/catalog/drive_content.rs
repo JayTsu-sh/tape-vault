@@ -190,6 +190,7 @@ pub(super) async fn read(
         Some((start, end)) => {
             read_range_content(
                 &drive.context,
+                drive.read_control.as_ref(),
                 &path,
                 pool_id,
                 &owner,
@@ -211,6 +212,7 @@ pub(super) async fn read(
         None => {
             read_loaded_content(
                 drive.context.clone(),
+                drive.read_control.as_ref(),
                 owner.clone(),
                 LoadedRead::File {
                     path: path.clone(),

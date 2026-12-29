@@ -2,7 +2,7 @@
 use super::*;
 use uuid::Uuid;
 
-fn known_query(request: &Request, allowed: &[&str]) -> Result<(), Box<Response>> {
+pub(super) fn known_query(request: &Request, allowed: &[&str]) -> Result<(), Box<Response>> {
     for part in request
         .uri()
         .query()
@@ -164,6 +164,14 @@ pub(super) async fn library_view(
             active = json!(e.node);
         }
     }
+    if view["drive_level_ha"] == true
+        && let Some(handoff) = ctx.catalog.library_handoff(serial, route, None).await?
+    {
+        view["lifecycle_state"] = json!(handoff.phase);
+        if handoff.phase == crate::managed_catalog::LibraryHandoffPhase::Released {
+            active = Value::Null;
+        }
+    }
     view["nodes"] = json!(nodes);
     view["active_node"] = active;
     let local_attached = ctx.owner.as_ref().map(|_| ctx.contains_route(serial));
@@ -276,18 +284,26 @@ async fn resources(
     for item in source.as_array().into_iter().flatten() {
         let mut item = item.clone();
         if drives {
-            let Some(id) = item["serial"].as_str() else {
+            let Some(id) = item["serial"].as_str().map(str::to_owned) else {
                 return unavailable("驱动器观测缺少序列号");
             };
-            if target.as_ref().is_some_and(|target| target != id) {
+            if target.as_ref().is_some_and(|target| target != &id) {
                 continue;
             }
             item["policy"] = match ctx
                 .catalog
-                .active_resource_policy(&serial, route, "drive", id)
+                .active_resource_policy(&serial, route, "drive", &id)
                 .await
             {
                 Ok(policy) => policy,
+                Err(error) => return pools::failure(error),
+            };
+            item["write_restrictions"] = match ctx
+                .catalog
+                .active_drive_write_restrictions(&serial, route, &id)
+                .await
+            {
+                Ok(value) => value,
                 Err(error) => return pools::failure(error),
             };
         } else {

@@ -29,20 +29,22 @@ pub(in crate::managed_catalog) use retained::{
 };
 mod read_plan;
 pub use read_plan::{PhysicalPlanProvenance, PlanExtents, VerifiedPhysicalPlan};
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) mod paged_digests;
 mod range_checksums;
 #[cfg(test)]
 pub(in crate::managed_catalog) use range_checksums::range_key as fixture_range_key;
 pub(super) use range_checksums::store_upload_digests_at;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use range_checksums::{DeferredUploadDigests, VerifiedDeferredDigests};
 pub(crate) use range_checksums::{
-    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
-    UploadChunkDigests,
+    MAX_DEFERRED_UPLOAD_BYTES, MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder,
+    RangeChecksums, UploadChunkDigests,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use range_checksums::{
     deferred_digest_page_count, deferred_digest_page_fingerprints, load_deferred_digests_at,
-    prepare_deferred_digest_registration_at, require_deferred_digests_at,
+    prepare_deferred_digest_registration_at,
 };
 
 const CHUNK_BYTES: usize = 32_768;
@@ -58,6 +60,7 @@ const OBJECT_REFS_SUBTYPE: u8 = 6;
 // Reserved by the authority design: 7 = policy; 8 = migration/coverage.
 // Neither policy activation nor object GC is enabled by this producer slice.
 const READ_QUARANTINE_SUBTYPE: u8 = 9;
+const DEFERRED_INHERITANCE_SUBTYPE: u8 = 20;
 // ReadStorageBudget::index_bytes is a disk budget, not a heap admission. Keep
 // this compatibility decoder bounded. Managed reads use the paged fd plan.
 pub(super) const MAX_READ_LAYOUT_BYTES: u64 = 8 << 20;
@@ -284,6 +287,28 @@ impl<'layout> BodyLayout<'layout> {
     }
 }
 
+pub(in crate::managed_catalog) fn shared_deferred_layout_digest(
+    volume: Uuid,
+    node: &crate::ltfs::index::FileNode,
+    partition: char,
+) -> Result<[u8; 32]> {
+    let index = match partition {
+        'a' => 'b',
+        'b' => 'a',
+        _ => return Err(CatalogError::Invalid("共享布局分区不符")),
+    };
+    Ok(BodyLayout::borrowed(
+        volume,
+        node.meta.file_uid,
+        node.length,
+        crate::tape::commands::BATCH_RECORD_BYTES as u32,
+        [index, partition],
+        &node.extents,
+    )?
+    .manifest()?
+    .digest)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayoutManifest {
     digest: [u8; 32],
@@ -457,6 +482,7 @@ enum LayoutProvenance {
 /// A staged binding is private until the original catalog copy becomes visible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopyLayoutBinding {
+    shared_deferred: bool,
     namespace: Uuid,
     file: Uuid,
     copy: Uuid,
@@ -502,6 +528,10 @@ impl CopyLayoutBinding {
         ]
     }
 
+    pub(super) fn layout_chunk_key(&self, chunk: u32) -> Vec<u8> {
+        chunk_key(self.storage(), self.manifest, chunk)
+    }
+
     pub(crate) fn encoded_bytes(&self) -> u64 {
         u64::from(self.manifest.len)
     }
@@ -509,6 +539,7 @@ impl CopyLayoutBinding {
     fn from_verified(batch: Uuid, verified: &VerifiedCommittedBodyLayout<'_>) -> Result<Self> {
         let receipt = &verified.receipt;
         let binding = Self {
+            shared_deferred: false,
             namespace: receipt.namespace,
             file: receipt.file_id,
             copy: receipt.copy_id,
@@ -534,12 +565,12 @@ impl CopyLayoutBinding {
         Ok(binding)
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(in crate::managed_catalog) fn from_deferred(
         source: &reservation::DeferredBodySource,
     ) -> Result<(Self, BodyLayout<'static>)> {
         let receipt = &source.receipt;
-        let partition = source.extent.partition;
+        let partition = source.partition;
         let index_partition = match partition {
             'a' => 'b',
             'b' => 'a',
@@ -551,13 +582,17 @@ impl CopyLayoutBinding {
             receipt.size,
             source.block_size,
             [index_partition, partition],
-            vec![source.extent.clone()],
+            source.extents.clone(),
         )?;
+        let (copy, version) = source
+            .inherited_copy
+            .unwrap_or((receipt.copy_id, source.copy()?.version));
         let binding = Self {
+            shared_deferred: source.shared_deferred,
             namespace: receipt.namespace,
             file: receipt.file_id,
-            copy: receipt.copy_id,
-            version: source.copy()?.version,
+            copy,
+            version,
             scan: receipt.volume_scan_id,
             body_uid: receipt.ltfs_file_uid,
             length: receipt.size,
@@ -576,7 +611,7 @@ impl CopyLayoutBinding {
         Ok((binding, layout))
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(in crate::managed_catalog) fn matches_deferred(
         &self,
         source: &reservation::DeferredBodySource,
@@ -609,18 +644,27 @@ impl CopyLayoutBinding {
                 operation,
                 digest_pages,
             } => {
-                if !cfg!(any(test, feature = "hardware-fault-tests")) {
-                    return Err(CatalogError::Invalid("延迟正文布局协议尚未启用"));
-                }
+                let extent_count_valid = self.manifest.extents == u32::from(self.length != 0);
+                let extent_count_valid = if self.shared_deferred {
+                    self.length <= 1 << 20
+                        && if self.length == 0 {
+                            self.manifest.extents == 0
+                        } else {
+                            (1..=3).contains(&self.manifest.extents)
+                        }
+                } else {
+                    extent_count_valid
+                };
                 if *proof == [0; 32]
                     || *request_epoch == 0
                     || operation.is_nil()
-                    || self.length == 0
                     || !matches!(self.content_digest, ContentDigest::Sha256(_))
+                    || (self.length == 0
+                        && self.content_digest != ContentDigest::Sha256(Sha256::digest([]).into()))
                     || Some(digest_pages.len())
                         != range_checksums::deferred_digest_page_count(self.length)
                     || digest_pages.iter().any(|hash| *hash == [0; 32])
-                    || self.manifest.extents != 1
+                    || !extent_count_valid
                     || self.path == "/"
                     || self.path.starts_with("//")
                 {
@@ -674,7 +718,15 @@ impl CopyLayoutBinding {
         self.validate()?;
         let mut out = match &self.provenance {
             LayoutProvenance::CommittedReceipt { .. } => b"LB1".to_vec(),
-            LayoutProvenance::DeferredBody { .. } => b"LB3".to_vec(),
+            LayoutProvenance::DeferredBody { .. } => {
+                let format = if self.length > MAX_UPLOAD_DIGEST_BYTES {
+                    b"LB4"
+                } else {
+                    b"LB3"
+                };
+                let format = if self.shared_deferred { b"LB5" } else { format };
+                format.to_vec()
+            }
             LayoutProvenance::VerifiedCopySource {
                 source_identity, ..
             } => {
@@ -744,7 +796,8 @@ impl CopyLayoutBinding {
         let mut reader = BindingReader { bytes, at: 0 };
         let format = reader.take(3)?;
         let lb2 = match format {
-            b"LB1" | b"LB3" => false,
+            b"LB1" | b"LB3" | b"LB4" => false,
+            b"LB5" => false,
             b"LB2" => true,
             _ => return Err(CatalogError::Corrupt("正文布局绑定版本")),
         };
@@ -786,7 +839,10 @@ impl CopyLayoutBinding {
                 source_identity_sha,
                 source_identity,
             }
-        } else if format == b"LB3" {
+        } else if format == b"LB3" || format == b"LB4" || format == b"LB5" {
+            if (format == b"LB4") != (length > MAX_UPLOAD_DIGEST_BYTES) {
+                return Err(CatalogError::Corrupt("延迟正文布局摘要版本"));
+            }
             let proof = reader.fixed()?;
             let request_epoch = reader.u64()?;
             let operation = reader.uuid()?;
@@ -820,6 +876,7 @@ impl CopyLayoutBinding {
             return Err(CatalogError::Corrupt("正文布局绑定含多余尾部"));
         }
         let binding = Self {
+            shared_deferred: format == b"LB5",
             namespace,
             file,
             copy,
@@ -1195,6 +1252,28 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         let location = source.binding_location();
+                        if let Some(member) = location.paged_member_at(&tr, binding).await? {
+                            let ResolvedPath::File {
+                                id,
+                                head,
+                                copy,
+                                placement,
+                                ..
+                            } = member.metadata
+                            else {
+                                return Err(CatalogError::OwnerFenced);
+                            };
+                            let selected = source.metadata();
+                            if id != selected.id
+                                || head != selected.head
+                                || *copy != selected.copy
+                                || placement != selected.placement
+                            {
+                                return Err(CatalogError::OwnerFenced);
+                            }
+                            tr.set(&read_quarantine_key(binding), b"body_integrity");
+                            return Ok(());
+                        }
                         location.require_at(&tr).await?;
                         if location.selected_binding_at(&tr, binding).await?.as_ref()
                             != Some(binding)
@@ -1290,20 +1369,21 @@ pub(super) async fn binding_with_requirement_at(
         .transpose()?;
     Ok((binding, required))
 }
-async fn install_global_binding_at(
+async fn prepare_global_binding_at(
     tr: &Transaction,
     binding: &CopyLayoutBinding,
     raw: &[u8],
-) -> Result<()> {
-    // Validate an existing requirement before making either mutation.
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    // Validate existing immutable records before returning any new writes.
     binding_at(tr, binding.namespace, binding.file, binding.copy).await?;
+    let mut rows = Vec::new();
     let key = binding_key(binding.namespace, binding.file, binding.copy);
     if let Some(old) = tr.get(&key, false).await? {
         if old.as_ref() != raw {
             return Err(CatalogError::Corrupt("全局正文布局重试改变原绑定"));
         }
     } else {
-        tr.set(&key, raw);
+        rows.push((key, raw.to_vec()));
     }
     let key = required_copy_key(binding.namespace, binding.file, binding.copy);
     let expected = required_copy_value(raw);
@@ -1312,18 +1392,36 @@ async fn install_global_binding_at(
             return Err(CatalogError::Corrupt("全局正文布局 required 标记冲突"));
         }
     } else {
-        tr.set(&key, &expected);
+        rows.push((key, expected.to_vec()));
+    }
+    Ok(rows)
+}
+
+async fn install_global_binding_at(
+    tr: &Transaction,
+    binding: &CopyLayoutBinding,
+    raw: &[u8],
+) -> Result<()> {
+    for (key, value) in prepare_global_binding_at(tr, binding, raw).await? {
+        tr.set(&key, &value);
     }
     Ok(())
 }
 
-/// Stage the bounded single-extent deferred layout in the original logical
-/// publication transaction. Validate every immutable row before staging any
-/// mutation so a rejected domain result cannot leave a partial binding.
-#[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(in crate::managed_catalog) async fn stage_deferred_layout_at(
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) enum DeferredLayoutAction {
+    Stage,
+    Require,
+    CheckStage,
+}
+
+/// Publication and replay share the exact single-extent encoding. Only a
+/// first publication may install missing rows, after all checks have passed.
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) async fn deferred_layout_at(
     tr: &Transaction,
     source: &reservation::DeferredBodySource,
+    action: DeferredLayoutAction,
 ) -> Result<CopyLayoutBinding> {
     let (binding, layout) = CopyLayoutBinding::from_deferred(source)?;
     let namespace = binding.namespace;
@@ -1339,50 +1437,140 @@ pub(in crate::managed_catalog) async fn stage_deferred_layout_at(
     let binding_bytes = binding.encode()?;
     let required = required_copy_key(namespace, binding.file, binding.copy);
     let required_bytes = required_copy_value(&binding_bytes);
-    let rows: [(&[u8], &[u8]); 4] = [
-        (&chunk, &chunk_bytes),
-        (&marker, &marker_bytes),
-        (&binding_key, &binding_bytes),
-        (&required, &required_bytes),
-    ];
-    let mut exists = [false; 4];
-    for (index, (key, expected)) in rows.iter().enumerate() {
-        if let Some(saved) = tr.get(key, false).await? {
-            if saved.as_ref() != *expected {
-                return Err(CatalogError::Corrupt("延迟正文原布局或标记不可替换"));
+    // A non-snapshot range also protects against an extra or misnumbered
+    // chunk appearing before settlement. Read all three ranges concurrently.
+    let prefix = object_prefix(namespace, manifest);
+    let (object, saved_binding, saved_required) = tokio::join!(
+        read_page(tr, &prefix, None, 2, false),
+        tr.get(&binding_key, false),
+        tr.get(&required, false),
+    );
+    let object = object?;
+    let expected = [(marker, marker_bytes), (chunk, chunk_bytes)];
+    if object.next.is_some() || (!object.items.is_empty() && object.items != expected) {
+        return Err(CatalogError::Corrupt("延迟正文布局分片或进度与原发布不同"));
+    }
+    match (saved_binding?.as_deref(), saved_required?.as_deref()) {
+        (Some(raw), Some(mark))
+            if !object.items.is_empty() && raw == binding_bytes && mark == required_bytes => {}
+        (None, None) if matches!(action, DeferredLayoutAction::CheckStage) => {
+            if !object.items.is_empty() {
+                return Err(CatalogError::Corrupt("实验分页目录要求原布局尚未物化"));
             }
-            exists[index] = true;
         }
-    }
-    if exists[0] != exists[1] || exists[2] != exists[3] || (exists[2] && !exists[0]) {
-        return Err(CatalogError::Corrupt("延迟正文布局与标记缺少一方"));
-    }
-    for (index, (key, expected)) in rows.iter().enumerate() {
-        if !exists[index] {
-            tr.set(key, expected);
+        (None, None) if matches!(action, DeferredLayoutAction::Stage) => {
+            if object.items.is_empty() {
+                for (key, value) in expected {
+                    tr.set(&key, &value);
+                }
+            }
+            tr.set(&binding_key, &binding_bytes);
+            tr.set(&required, &required_bytes);
         }
+        _ => return Err(CatalogError::Corrupt("延迟正文布局或必需绑定缺失或不同")),
     }
     Ok(binding)
 }
 
-/// Metadata publication advances the catalog version while keeping the original tape body.
-pub(in crate::managed_catalog) async fn inherit_body_layout_at(
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) fn deferred_layout_rows(
+    source: &reservation::DeferredBodySource,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let (binding, layout) = CopyLayoutBinding::from_deferred(source)?;
+    let namespace = binding.namespace;
+    let manifest = binding.manifest;
+    let binding_bytes = binding.encode()?;
+    Ok(vec![
+        (progress_key(namespace, manifest), progress(manifest, 1)),
+        (
+            chunk_key(namespace, manifest, 0),
+            layout.chunk(manifest, 0)?,
+        ),
+        (
+            binding_key(namespace, binding.file, binding.copy),
+            binding_bytes.clone(),
+        ),
+        (
+            required_copy_key(namespace, binding.file, binding.copy),
+            required_copy_value(&binding_bytes).to_vec(),
+        ),
+    ])
+}
+
+/// A separate immutable publication marker binds each inherited copy to the
+/// exact original body proof and the target identity. It survives later node
+/// changes just as the initial publication does.
+#[cfg(feature = "fdb")]
+fn deferred_inheritance_key(namespace: Uuid, file: Uuid, copy: Uuid) -> Vec<u8> {
+    let mut key = namespace_prefix(namespace);
+    key.push(DEFERRED_INHERITANCE_SUBTYPE);
+    key.extend_from_slice(file.as_bytes());
+    key.extend_from_slice(copy.as_bytes());
+    key
+}
+
+#[cfg(feature = "fdb")]
+fn deferred_inheritance_value(
+    source: &reservation::DeferredBodySource,
+    copy: Uuid,
+    version: u64,
+) -> Result<[u8; 32]> {
+    let mut original = source.clone();
+    original.inherited_copy = None;
+    let (mut binding, _) = CopyLayoutBinding::from_deferred(&original)?;
+    let original_fingerprint = binding.fingerprint()?;
+    binding.copy = copy;
+    binding.version = version;
+    Ok(Sha256::new()
+        .chain_update(b"tape-rs/deferred-layout-inheritance/1")
+        .chain_update(original_fingerprint)
+        .chain_update(binding.fingerprint()?)
+        .finalize()
+        .into())
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) async fn require_deferred_inheritance_at(
+    tr: &Transaction,
+    source: &reservation::DeferredBodySource,
+    copy: Uuid,
+    version: u64,
+) -> Result<()> {
+    let key = deferred_inheritance_key(source.receipt.namespace, source.receipt.file_id, copy);
+    if tr.get(&key, false).await?.as_deref()
+        != Some(deferred_inheritance_value(source, copy, version)?.as_slice())
+    {
+        return Err(CatalogError::Corrupt("延迟正文继承缺少原发布证明"));
+    }
+    Ok(())
+}
+
+/// Validate inherited layout rows without staging any mutations. The node
+/// publication must install them together with the new head, copy and result
+/// after all its fallible validation has completed.
+pub(in crate::managed_catalog) async fn prepare_inherited_body_layout_at(
     tr: &Transaction,
     namespace: Uuid,
     file: Uuid,
     source: &(Uuid, PhysicalCopy),
     target: &(Uuid, PhysicalCopy),
-) -> Result<()> {
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let (source_id, source_copy) = source;
     let (target_id, target_copy) = target;
-    if matches!(source_copy.origin, CopyOrigin::DeferredBody { .. }) {
-        return Err(CatalogError::PoolBusy);
-    }
+    let deferred = matches!(source_copy.origin, CopyOrigin::DeferredBody { .. });
     let Some(mut binding) = binding_at(tr, namespace, file, *source_id).await? else {
-        return Ok(());
+        return if deferred {
+            Err(CatalogError::Incomplete)
+        } else {
+            Ok(Vec::new())
+        };
     };
     if !has_required_copy_at(tr, namespace, file, *source_id).await? {
-        return Ok(());
+        return if deferred {
+            Err(CatalogError::Incomplete)
+        } else {
+            Ok(Vec::new())
+        };
     }
     let mut expected = source_copy.clone();
     expected.version = target_copy.version;
@@ -1396,6 +1584,41 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
     {
         return Err(CatalogError::Corrupt("元数据发布的正文布局与原副本不同"));
     }
+    let mut rows = Vec::new();
+    #[cfg(feature = "fdb")]
+    if deferred {
+        let proof =
+            reservation::deferred_body_source_at(tr, namespace, file, *source_id, source_copy)
+                .await?;
+        if !binding.matches_deferred(&proof)?
+            || target_copy.version
+                != source_copy
+                    .version
+                    .checked_add(1)
+                    .ok_or(CatalogError::Incomplete)?
+        {
+            return Err(CatalogError::Corrupt("延迟正文继承与原布局或版本不同"));
+        }
+        let digests = load_deferred_digests_at(tr, &binding).await?;
+        let key = deferred_inheritance_key(namespace, file, *target_id);
+        let value = deferred_inheritance_value(&proof, *target_id, target_copy.version)?;
+        if tr.get(&key, false).await?.is_some() {
+            return Err(CatalogError::Corrupt("延迟正文目标继承记录已存在"));
+        }
+        let mut target_binding = binding.clone();
+        target_binding.copy = *target_id;
+        target_binding.version = target_copy.version;
+        rows.extend(
+            range_checksums::prepare_deferred_digest_registration_at(
+                tr,
+                &target_binding,
+                &digests,
+                false,
+            )
+            .await?,
+        );
+        rows.push((key, value.to_vec()));
+    }
     binding.copy = *target_id;
     binding.version = target_copy.version;
     if let LayoutProvenance::VerifiedCopySource {
@@ -1405,7 +1628,8 @@ pub(in crate::managed_catalog) async fn inherit_body_layout_at(
         *copy_record_sha = copy_record_digest(&encode_physical_copy(target_copy)?);
     }
     require_complete(tr, binding.storage(), binding.manifest).await?;
-    install_global_binding_at(tr, &binding, &binding.encode()?).await
+    rows.extend(prepare_global_binding_at(tr, &binding, &binding.encode()?).await?);
+    Ok(rows)
 }
 
 /// Called inside the original active batch preparation/publication transaction.

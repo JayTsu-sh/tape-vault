@@ -17,6 +17,17 @@ pub enum TapeError {
         sense: Option<Box<crate::scsi::sense::SenseInfo>>,
     },
 
+    /// An invalid signed SG residual must never become a successful WRITE.
+    #[error(
+        "SCSI write returned invalid residual: status={status:#04x}, requested={requested}, resid={residual}, sense={sense:?}"
+    )]
+    ScsiWriteResidual {
+        status: u8,
+        requested: u32,
+        residual: i32,
+        sense: Box<crate::scsi::sense::SenseInfo>,
+    },
+
     /// SCSI status 0x18: 另一个 initiator 持有 Persistent Reservation。
     /// 排查：`sg_persist --in -r /dev/sgX` 看 reservation holder key。
     #[error(
@@ -159,6 +170,7 @@ impl TapeError {
     pub fn sense_info(&self) -> Option<&crate::scsi::sense::SenseInfo> {
         match self {
             Self::ScsiCommand { sense, .. } => sense.as_deref(),
+            Self::ScsiWriteResidual { sense, .. } => Some(sense.as_ref()),
             Self::CommitFailed { source, .. } => source.sense_info(),
             _ => None,
         }

@@ -12,6 +12,7 @@ use crate::scsi::transport::{ScsiTransport, retry_unit_attention};
 // LTO-9 首次装带可能执行最长两小时的介质优化；实机 LE 的 LOAD 同样使用7200000ms。
 // IBM TS4300 Media optimization：不要用普通机械操作的五分钟限制中断初始化。
 const LOAD_TIMEOUT_MS: u32 = 7_200_000;
+pub(crate) const UNLOAD_TIMEOUT_MS: u32 = 300_000;
 
 /// LOG SENSE 响应缓冲区长度（大多数 log page ≤ 8 KiB）。
 const LOG_SENSE_BUF_LEN: usize = 8 * 1024;
@@ -140,7 +141,18 @@ impl<'a> TapeDrive<'a> {
     }
 
     pub fn read_position(&self) -> Result<TapePosition> {
+        Ok(Self::decode_position(self.read_position_data()?))
+    }
+
+    pub(crate) fn read_known_position(&self) -> Result<TapePosition> {
         let buf = self.read_position_data()?;
+        if buf[0] & 0x06 != 0 {
+            return Err(TapeError::Ltfs("驱动器未报告已知的磁带块位置".into()));
+        }
+        Ok(Self::decode_position(buf))
+    }
+
+    fn decode_position(buf: [u8; 20]) -> TapePosition {
         // READ POSITION Short Form（SSC-5 service action 0x00）:
         // byte 0: flags（BOP/EOP 等）
         // byte 1: 1 字节 partition number
@@ -150,12 +162,12 @@ impl<'a> TapeDrive<'a> {
         let partition = buf[1] as u32;
         let block_number = u64::from(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]));
 
-        Ok(TapePosition {
+        TapePosition {
             block_number,
             partition,
             at_bot,
             at_eot,
-        })
+        }
     }
 
     #[cfg(feature = "fdb")]
@@ -207,11 +219,11 @@ impl<'a> TapeDrive<'a> {
             self.device
                 .execute_read(&cdb::read_6(false, buf.len() as u32), buf, 120_000)?;
         let sense = &result.sense;
-        if result.status == 2 && !sense.eom {
+        if result.status == 2 && !sense.eom && result.valid_transfer_count() {
             if sense.filemark
                 && !sense.ili
                 && matches!(sense.current_condition(), Some((0, 0, 0 | 1)))
-                && result.transferred <= buf.len()
+                && result.transferred == 0
             {
                 return Ok(0);
             }
@@ -338,7 +350,7 @@ impl<'a> TapeDrive<'a> {
         let cdb_bytes = cdb::load_unload(false);
         retry_unit_attention("UNLOAD", || {
             self.device
-                .execute_no_data(&cdb_bytes, 300_000)?
+                .execute_no_data(&cdb_bytes, UNLOAD_TIMEOUT_MS)?
                 .require_good()
         })?;
         info!("弹出完成");
@@ -348,7 +360,11 @@ impl<'a> TapeDrive<'a> {
     /// A durable caller handles ambiguous completion without reissuing the CDB.
     #[cfg(feature = "fdb")]
     pub(crate) fn set_threaded_once(&self, load: bool) -> Result<()> {
-        let timeout = if load { LOAD_TIMEOUT_MS } else { 300_000 };
+        let timeout = if load {
+            LOAD_TIMEOUT_MS
+        } else {
+            UNLOAD_TIMEOUT_MS
+        };
         self.device
             .execute_no_data(&cdb::load_unload(load), timeout)?
             .require_good()
@@ -479,6 +495,34 @@ impl<'a> TapeDrive<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Select once for an already pinned, contiguous deferred body group.
+    /// Unsupported mode is a fallback only before any body command is issued.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn begin_deferred_fixed_group(&self) -> Result<Option<u8>> {
+        let Some((header, size)) = self.block_mode()? else {
+            return Ok(None);
+        };
+        if size != 0 {
+            return Err(TapeError::NotReady("传输前的驱动器变长块模式未确认".into()));
+        }
+        let selected = self.select_block_mode(header, BATCH_RECORD_BYTES);
+        if matches!(&selected, Ok(Some((observed, 0))) if *observed == header)
+            || (selected.as_ref().is_err_and(block_mode_rejected)
+                && self.block_mode()? == Some((header, 0)))
+        {
+            return Ok(None);
+        }
+        if selected? != Some((header, BATCH_RECORD_BYTES)) {
+            return Err(TapeError::NotReady("驱动器固定块模式未获回读确认".into()));
+        }
+        Ok(Some(header))
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn finish_deferred_fixed_group(&self, header: u8) -> Result<()> {
+        self.require_variable_blocks(header)
     }
 
     #[cfg(feature = "fdb")]
@@ -618,8 +662,15 @@ impl<'a> TapeDrive<'a> {
         }
         let cdb = cdb::read_6(true, records as u32);
         let result = self.device.execute_read(&cdb, buf, 120_000)?;
+        if !result.valid_transfer_count() {
+            return Err(TapeError::InvalidResponse {
+                expected: buf.len(),
+                actual: result.transferred,
+            });
+        }
         let sense = result.sense;
         if result.status == 0
+            && sense.sense_key == 0
             && !sense.ili
             && !sense.filemark
             && !sense.eom
@@ -1146,21 +1197,38 @@ pub(crate) fn strict_deferred_transfer(
     result: crate::scsi::device::ScsiResult,
     expected: usize,
 ) -> Result<()> {
+    require_strict_deferred_response(&result, expected)
+}
+
+pub(crate) fn require_strict_deferred_response(
+    result: &crate::scsi::device::ScsiResult,
+    expected: usize,
+) -> Result<()> {
     let sense = &result.sense;
     let clean = sense.received_len() == 0 || sense.current_condition() == Some((0, 0, 0));
-    if !clean || sense.ili || sense.filemark || sense.eom {
+    // SG may normalize an invalid negative residual into a full transfer on
+    // the generic READ path. A strict device position or body proof requires
+    // a valid raw byte count, including after a GOOD response.
+    if !clean
+        || !result.valid_transfer_count()
+        || sense.ili
+        || sense.filemark
+        || sense.eom
+        || result.status != crate::scsi::sg_io::SCSI_STATUS_GOOD
+    {
         return Err(TapeError::ScsiCommand {
             status: result.status,
             sense_key: sense.sense_key,
             asc: sense.asc,
             ascq: sense.ascq,
-            sense: Some(Box::new(result.sense)),
+            sense: Some(Box::new(sense.clone())),
         });
     }
-    let actual = result.transferred;
-    result.require_good()?;
-    if actual != expected {
-        return Err(TapeError::InvalidResponse { expected, actual });
+    if result.transferred != expected {
+        return Err(TapeError::InvalidResponse {
+            expected,
+            actual: result.transferred,
+        });
     }
     Ok(())
 }
@@ -1278,6 +1346,34 @@ mod monitor_response_tests {
         fn identity(&self) -> &str {
             "monitor-reply"
         }
+    }
+
+    #[test]
+    fn strict_position_rejects_normalized_negative_sg_residual() {
+        struct Position;
+        impl ScsiTransport for Position {
+            fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("position verification is read-only")
+            }
+            fn execute_write(&self, _: &[u8], _: &[u8], _: u32) -> Result<ScsiResult> {
+                panic!("position verification is read-only")
+            }
+            fn execute_read(&self, cdb: &[u8], out: &mut [u8], _: u32) -> Result<ScsiResult> {
+                assert_eq!(cdb, crate::scsi::cdb::read_position());
+                // An apparently valid position, but the SG byte count is invalid.
+                out[1] = 1;
+                let hdr = crate::scsi::sg_io::SgIoHdr {
+                    dxfer_len: out.len() as u32,
+                    resid: -1,
+                    ..Default::default()
+                };
+                crate::scsi::device::decode_completion(cdb, &hdr, &[], "test:position")
+            }
+            fn identity(&self) -> &str {
+                "test:position"
+            }
+        }
+        assert!(TapeDrive::new(&Position).deferred_position(1, 0).is_err());
     }
 
     #[test]

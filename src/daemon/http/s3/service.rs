@@ -29,6 +29,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod admission_tests;
 mod drive_write;
 mod rename;
 mod replica;
@@ -421,7 +423,14 @@ async fn buckets(s: &FdbS3) -> S3Result<BTreeMap<String, Bucket>> {
     Ok(all)
 }
 
-async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
+fn replica_pool(name: &str) -> Option<Uuid> {
+    let id = name.strip_prefix("replica-")?;
+    Uuid::parse_str(id)
+        .ok()
+        .filter(|pool| pool.to_string() == id)
+}
+
+fn require_ordinary_bucket_name(name: &str) -> S3Result<()> {
     if !name.strip_prefix("pool-").is_some_and(|hash| {
         hash.len() == 56
             && hash
@@ -430,6 +439,11 @@ async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
     }) {
         return Err(S3Error::new(404, "NoSuchBucket", "指定 bucket 不存在"));
     }
+    Ok(())
+}
+
+async fn ordinary_bucket(s: &mut FdbS3, name: &str) -> S3Result<Bucket> {
+    require_ordinary_bucket_name(name)?;
     let found = s
         .catalog
         .indexed_s3_bucket(name, (!s.dynamic_routes).then_some(s.routes.as_ref()))
@@ -516,7 +530,8 @@ async fn dispatch(State(s): State<FdbS3>, req: Request) -> Response {
         }
     }
 }
-async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
+async fn dispatch_inner(s: FdbS3, mut req: Request) -> S3Result<Response> {
+    let peer = req.extensions_mut().remove::<super::PutPeer>();
     let q = query(req.uri().query().unwrap_or(""))?;
     let is_rename = q.contains_key("renameObject");
     let drive_mutation = s.drive_writes && matches!(req.method().as_str(), "DELETE" | "PUT");
@@ -554,11 +569,107 @@ async fn dispatch_inner(s: FdbS3, req: Request) -> S3Result<Response> {
         .unwrap_or((req.uri().path().trim_start_matches('/'), ""));
     let bucket = bucket.to_owned();
     let key = key.to_owned();
-    let permit = s
-        .requests
-        .acquire()
-        .ok_or_else(|| S3Error::new(503, "SlowDown", "S3 并发请求已达上限"))?;
+    let forwarded = req.headers().contains_key(http::proxy::FORWARDED_HEADER);
+    let operation = req.headers().contains_key(replica::OPERATION);
+    let ordinary_put = req.method() == "PUT"
+        && !is_rename
+        && !forwarded
+        && !bucket.is_empty()
+        && replica_pool(&bucket).is_none();
+    if ordinary_put {
+        require_ordinary_bucket_name(&bucket)?;
+        if !s.drive_writes {
+            return Err(S3Error::new(405, "MethodNotAllowed", "此带库当前为只读"));
+        }
+        if key.is_empty() {
+            return Err(S3Error::new(
+                501,
+                "NotImplemented",
+                "对象请求需要对象键且不支持此查询参数",
+            ));
+        }
+        crate::managed_catalog::validate_pool_relative_path(object_path(&key)?.as_bytes())
+            .map_err(catalog_error)?;
+        write::preflight(&mut req, s.storage.download_bytes)?;
+    } else if req.method() == "PUT" && !is_rename && !key.is_empty() {
+        let limit = if replica_pool(&bucket).is_some() {
+            crate::managed_catalog::MAX_DEFERRED_UPLOAD_BYTES
+        } else {
+            s.storage.download_bytes
+        };
+        write::preflight(&mut req, limit)?;
+    }
+    if operation && req.method() == "PUT" && !is_rename && !key.is_empty() {
+        let invalid_message = if replica_pool(&bucket).is_some() {
+            "归档操作 UUID 无效"
+        } else {
+            "上传操作 UUID 无效"
+        };
+        supplied_upload_operation(req.headers(), invalid_message)?;
+    }
+    // A caller-supplied operation can identify an unresolved original PUT.
+    // Give only fresh ordinary uploads the short wait and safe retry hint.
+    let permit = if ordinary_put && !operation {
+        let Some(permit) = acquire_put(&s.requests, peer).await? else {
+            let mut response = error_response(503, "SlowDown", "S3 上传等待已达上限", false);
+            response.headers_mut().insert(header::RETRY_AFTER, 1.into());
+            return Ok(response);
+        };
+        permit
+    } else {
+        s.requests.acquire().ok_or_else(|| {
+            if req.method() == "PUT" && (forwarded || operation) {
+                unavailable("S3 并发请求已达上限，请核实原操作结果")
+            } else {
+                S3Error::new(503, "SlowDown", "S3 并发请求已达上限")
+            }
+        })?
+    };
     dispatch_bucket_request(s, req, q, bucket, key, permit).await
+}
+
+async fn acquire_put(
+    requests: &RequestLimit,
+    peer: Option<super::PutPeer>,
+) -> S3Result<Option<OwnedSemaphorePermit>> {
+    use futures_util::FutureExt;
+    use nix::libc;
+    let mut admission = std::pin::pin!(requests.acquire_put());
+    let Some(peer) = peer else {
+        return Ok(admission.await);
+    };
+    if let Some(immediate) = admission.as_mut().now_or_never() {
+        return Ok(immediate);
+    }
+    // Hyper deliberately stops reading while the body is unpolled (notably
+    // with Expect). Check only socket hangup, including before accepting a
+    // wakeup, without consuming any bytes or initiating 100 Continue.
+    let check = || {
+        let mut fd = libc::pollfd {
+            fd: peer.0,
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: fd is one writable pollfd. No socket ownership is taken.
+            match unsafe { libc::poll(&mut fd, 1, 0) } {
+                0 => return Ok(()),
+                -1 if nix::errno::Errno::last() == nix::errno::Errno::EINTR => continue,
+                -1 => return Err(unavailable("无法核实上传连接状态")),
+                _ => return Err(S3Error::new(400, "IncompleteBody", "上传连接已中断")),
+            }
+        }
+    };
+    loop {
+        check()?;
+        tokio::select! {
+            permit = &mut admission => {
+                check()?;
+                return Ok(permit);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+    }
 }
 
 async fn dispatch_bucket_request(
@@ -569,10 +680,7 @@ async fn dispatch_bucket_request(
     key: String,
     permit: OwnedSemaphorePermit,
 ) -> S3Result<Response> {
-    if let Some(id) = bucket.strip_prefix("replica-")
-        && let Ok(pool) = Uuid::parse_str(id)
-        && pool.to_string() == id
-    {
+    if let Some(pool) = replica_pool(&bucket) {
         s.refresh_replica_routes(pool).await?;
         if !key.is_empty() {
             s.refresh_devices(None);
@@ -584,11 +692,15 @@ async fn dispatch_bucket_request(
     } else {
         Some(ordinary_bucket(&mut s, &bucket).await?)
     };
-    if req.headers().contains_key(replica::OPERATION) {
+    if req.headers().contains_key(replica::OPERATION)
+        && (!s.drive_writes
+            || req.method() != "PUT"
+            || scope.as_ref().is_none_or(|bucket| bucket.serial.is_none()))
+    {
         return Err(S3Error::new(
             400,
             "InvalidArgument",
-            "归档操作 UUID 需要多副本池",
+            "上传操作 UUID 需要可写池 PUT",
         ));
     }
     if let Some(Bucket {
@@ -617,15 +729,26 @@ async fn dispatch_bucket_request(
                 "对象请求需要对象键且不支持此查询参数",
             ));
         }
+        let path = object_path(&key)?;
+        if s.drive_writes && req.method() == "PUT" {
+            s.refresh_devices(Some(serial));
+            let operation = write::operation_identity(&req, serial, *pool, &path)?;
+            let response =
+                drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
+            if let Some((operation, _)) = operation {
+                let mut response = response.unwrap_or_else(|error| error.response(false));
+                response.headers_mut().insert(
+                    replica::OPERATION,
+                    operation.to_string().parse().expect("UUID"),
+                );
+                return Ok(response);
+            }
+            return response;
+        }
         s.catalog
             .drive_ha_admitting(serial, s.routes[serial])
             .await
             .map_err(catalog_error)?;
-        let path = object_path(&key)?;
-        if s.drive_writes && req.method() == "PUT" {
-            s.refresh_devices(Some(serial));
-            return drive_write::dispatch_loaded_put(&s, serial, *pool, &path, req, permit).await;
-        }
         if req.method() == "DELETE" {
             return write::delete_on_drive(&s, serial, *pool, &path, req).await;
         }
@@ -1411,6 +1534,7 @@ async fn get(
         };
         let streamed = crate::daemon::http::drive_download::stream_loaded_content(
             &drive.context,
+            drive.read_control.as_ref(),
             owner,
             crate::daemon::executor::LoadedRead::File {
                 path: path.into(),
@@ -1431,6 +1555,7 @@ async fn get(
                 ReadDestination::Loaded(drive, owner) => {
                     crate::daemon::http::drive_download::read_loaded_content(
                         drive.context.clone(),
+                        drive.read_control.as_ref(),
                         owner.clone(),
                         crate::daemon::executor::LoadedRead::File {
                             path: path.into(),
@@ -1751,6 +1876,17 @@ fn decoded_object_path(key: &str) -> Result<String, S3Error> {
     Ok(format!("/{key}"))
 }
 
+fn supplied_upload_operation(headers: &HeaderMap, invalid_message: &str) -> S3Result<Option<Uuid>> {
+    header_text(headers, replica::OPERATION)?
+        .map(|value| {
+            Uuid::parse_str(value)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| S3Error::new(400, "InvalidArgument", invalid_message))
+        })
+        .transpose()
+}
+
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, S3Error> {
     headers
         .get(name)
@@ -1764,6 +1900,22 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_or_corrupt_catalog_reference_is_service_unavailable() {
+        for error in [CatalogError::Incomplete, CatalogError::Corrupt("测试损坏")] {
+            let error = catalog_error(error);
+            assert_eq!(error.code, "ServiceUnavailable");
+            assert_eq!(
+                error.response(false).status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                error.response(true).status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
 
     #[test]
     fn s3_object_metadata_is_stable_when_filesystem_attributes_materialize() {
@@ -1985,6 +2137,7 @@ mod tests {
                     library: format!("UNRELATED-{}", i / 64),
                     drive: format!("DRIVE-{i}"),
                     context: s.gateway.clone(),
+                    read_control: None,
                 })
                 .collect();
             unattached.registry = http::DynamicLibraryRegistry::from_static(

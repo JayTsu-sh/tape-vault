@@ -1041,13 +1041,18 @@ pub(super) async fn matches_changer_inventory_at(
     }))
 }
 
-/// Return the sorted drive serials and sample time for the current changer claim.
+/// Return drive occupancy keyed by serial, and sample time for the current changer claim.
 pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
     tr: &Transaction,
     ns: Uuid,
     serial: &str,
     claim: DeviceClaim,
-) -> Result<Option<(Vec<String>, chrono::DateTime<chrono::FixedOffset>)>> {
+) -> Result<
+    Option<(
+        BTreeMap<String, bool>,
+        chrono::DateTime<chrono::FixedOffset>,
+    )>,
+> {
     let Some(record) = inventory_at(tr, ns, serial).await? else {
         return Ok(None);
     };
@@ -1059,13 +1064,12 @@ pub(in crate::managed_catalog) async fn changer_inventory_scope_at(
     }
     let observed_at = chrono::DateTime::parse_from_rfc3339(&record.observation.observed_at)
         .map_err(|_| CatalogError::Corrupt("机械手库存观测时间无效"))?;
-    let mut drives: Vec<String> = record
+    let drives = record
         .observation
         .drives
         .into_iter()
-        .map(|d| d.serial)
+        .map(|d| (d.serial, d.barcode.is_some()))
         .collect();
-    drives.sort();
     Ok(Some((drives, observed_at)))
 }
 
@@ -1542,6 +1546,23 @@ pub(super) async fn current_barcode_location_at(
         }))
 }
 
+pub(super) async fn current_loaded_drive_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    barcode: &str,
+) -> Result<Option<String>> {
+    let Some((_, inventory)) = current_changer_inventory_at(tr, ns, serial).await? else {
+        return Err(CatalogError::PoolBusy);
+    };
+    Ok(inventory
+        .observation
+        .drives
+        .into_iter()
+        .find(|drive| drive.barcode.as_deref() == Some(barcode))
+        .map(|drive| drive.serial))
+}
+
 /// Require the generation of the *current* empty I/E slot, attested by the
 /// current changer claim and published with the same complete inventory.
 pub(super) async fn current_ie_generation_at(
@@ -1972,24 +1993,39 @@ async fn move_source_proof(
 }
 
 impl ManagedCatalog {
-    pub(crate) async fn can_observe_changer_inventory(
+    pub(crate) async fn begin_changer_inventory_observation(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         claim: DeviceClaim,
-    ) -> Result<bool> {
-        let tr = self.db.create_trx()?;
-        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        match crate::managed_catalog::library_registry::require_device_onboard_advance_at(
-            &tr, serial, serial,
-        )
-        .await
-        {
-            Err(CatalogError::OnboardPaused) => return Ok(false),
-            result => result?,
-        }
-        Ok(routing::drive_mode_at(&tr, serial).await?
-            && inventory_changer_at(&tr, ns, serial).await? == Some(claim))
+    ) -> Result<Option<Vec<u8>>> {
+        let operation = Uuid::new_v4();
+        self.db
+            .run(|tr, _| async move {
+                requests::retry_result(
+                    async {
+                        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+                        match crate::managed_catalog::library_registry::require_device_onboard_advance_at(
+                            &tr, serial, serial,
+                        )
+                        .await
+                        {
+                            Err(CatalogError::OnboardPaused) => return Ok(None),
+                            result => result?,
+                        }
+                        if !routing::drive_mode_at(&tr, serial).await?
+                            || inventory_changer_at(&tr, ns, serial).await? != Some(claim)
+                        {
+                            return Ok(None);
+                        }
+                        Ok(Some(management::handoff::read_activity::record_at(
+                            &tr, ns, serial, serial, claim, operation,
+                        )))
+                    }
+                    .await,
+                )
+            })
+            .await?
     }
 
     #[cfg(test)]
@@ -2049,7 +2085,8 @@ impl ManagedCatalog {
                         }
                         crate::managed_catalog::library_registry::require_device_onboard_advance_at(&tr,serial,serial).await?;
                         use crate::managed_catalog::library_registry as registry;
-                        if registry::pending_onboard_at(&tr,serial).await?.is_some() {
+                        let onboarding = registry::pending_onboard_at(&tr,serial).await?.is_some();
+                        if onboarding {
                             let raw=tr.get(&registry::library_key(serial),false).await?.ok_or(CatalogError::OwnerFenced)?;
                             let library=registry::decode_library(&raw)?;
                             if !library.device_models.get(serial).is_some_and(|(vendor, product)| {
@@ -2059,7 +2096,9 @@ impl ManagedCatalog {
                                 return Err(CatalogError::Invalid("首次库存机械手厂商或型号与登记不一致"));
                             }
                             for row in rows.iter().filter(|row| row.element_type==crate::changer::element::ElementType::DataTransfer) {
-                                if !row.confirmed_empty() { return Err(CatalogError::Invalid("首次库存无法确认驱动器空载")); }
+                                if row.exception || row.disabled {
+                                    return Err(CatalogError::Invalid("首次库存存在异常或禁用的驱动器元素"));
+                                }
                                 let drive=row.drive_serial().ok_or(CatalogError::Invalid("首次库存缺少驱动器身份"))?;
                                 if let Some((vendor,product))=row.drive_identifier.as_ref().and_then(|id|id.t10_model())
                                     && !library.device_models.get(drive).is_some_and(|(v,p)|v==vendor && p==product)
@@ -2076,6 +2115,11 @@ impl ManagedCatalog {
                             )
                             .await
                             .map_err(notifications::atomic_error)?;
+                        }
+                        if onboarding {
+                            management::moves::onboard_homes::record_at(&tr, ns, serial, value, rows)
+                                .await
+                                .map_err(notifications::atomic_error)?;
                         }
                         record_inventory(&tr, serial, ns, claim.round, value, CHANGER_INVENTORY, InventoryElements::Captured(placements))
                             .await

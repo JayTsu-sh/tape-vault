@@ -1323,11 +1323,15 @@ pub(super) enum Phase {
         prior: Option<DeviceClaim>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prior_volume: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prior_unassigned: bool,
     },
     Reading {
         volume: Uuid,
     },
     Idle,
+    /// A present cartridge has no managed volume or read owner.
+    UnassignedLoaded,
     Inspecting {
         volume: Uuid,
     },
@@ -1373,7 +1377,7 @@ impl Record {
             Phase::Fencing { prior_volume, .. } => {
                 prior_volume.or(self.recall_mount.map(|m| m.volume))
             }
-            Phase::Idle => None,
+            Phase::Idle | Phase::UnassignedLoaded => None,
         }
     }
 }
@@ -1516,6 +1520,7 @@ async fn legacy_fencing_without_dispatch_marker_cannot_reuse_only_the_prior_hold
             phase: Phase::Fencing {
                 prior: Some(prior),
                 prior_volume: None,
+                prior_unassigned: false,
             },
             identity_wait: false,
             recall_mount: None,
@@ -1574,6 +1579,7 @@ pub(crate) struct ReadFence {
     pub(crate) reclaim: bool,
     pub(crate) paused: bool,
     pub(crate) returning_source: bool,
+    pub(crate) may_retain_unassigned: bool,
 }
 
 fn reclaim_owner(original: Record, volume: Uuid, verified_pause: Option<Uuid>) -> Result<Record> {
@@ -1604,6 +1610,7 @@ fn paused_reclaim_takeover_requires_bound_label_before_draining() {
         phase: Phase::Fencing {
             prior: Some(DeviceClaim { node: 1, round: 41 }),
             prior_volume: Some(volume),
+            prior_unassigned: false,
         },
         densities: 1,
         write_densities: 1,
@@ -1661,6 +1668,10 @@ async fn require_inflight_at(tr: &Transaction, ns: Uuid, serial: &str) -> Result
 
 pub(super) async fn require_read_role(tr: &Transaction, ns: Uuid, drive: &str) -> Result<()> {
     let policy = control::management::extensions::settings(tr, ns, drive).await?;
+    require_read_role_policy(&policy)
+}
+
+pub(super) fn require_read_role_policy(policy: &serde_json::Value) -> Result<()> {
     if policy["enabled"] != true
         || !policy["role"]
             .as_str()
@@ -1679,10 +1690,23 @@ pub(super) async fn require_volume(
 ) -> Result<()> {
     let (role, placement) = tokio::join!(
         require_read_role(tr, ns, &owner.drive),
-        control::verified_placement(tr, owner.volume),
+        require_volume_placement(tr, ns, serial, owner),
     );
     role?;
-    let placement = placement?.ok_or(CatalogError::Incomplete)?;
+    placement
+}
+
+// The caller still checks the drive's read policy, but can reuse a policy
+// it has already fetched in this same transaction for another role check.
+pub(super) async fn require_volume_placement(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: &DriveReadOwner,
+) -> Result<()> {
+    let placement = control::verified_placement(tr, owner.volume)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
     if placement.namespace != ns || placement.library_serial != serial {
         return Err(CatalogError::Invalid("驱动器装载卷不属于当前带库"));
     }
@@ -1724,6 +1748,8 @@ pub(in crate::managed_catalog) async fn require_at(
         return Err(CatalogError::OwnerFenced);
     }
     require_volume(tr, ns, serial, owner).await?;
+    write_isolation::require_drive_at(tr, owner).await?;
+    write_isolation::require_volume_at(tr, owner.volume).await?;
     Ok(ns)
 }
 
@@ -2274,7 +2300,12 @@ impl ManagedCatalog {
                                 &tr, ns, serial, route, drive,
                             )
                             .await?;
-                        let Phase::Fencing { prior, .. } = record.phase else {
+                        let Phase::Fencing {
+                            prior,
+                            prior_unassigned,
+                            ..
+                        } = record.phase
+                        else {
                             return Err(CatalogError::OwnerFenced);
                         };
                         finish_device_fence(&tr, ns, serial, drive, claim, prior).await?;
@@ -2284,6 +2315,10 @@ impl ManagedCatalog {
                             reclaim,
                             paused: record.identity_wait,
                             returning_source,
+                            may_retain_unassigned: prior_unassigned
+                                || library_registry::pending_onboard_at(&tr, serial)
+                                    .await?
+                                    .is_some_and(|onboard| onboard.namespace == ns),
                         })
                     }
                     .await,
@@ -2320,7 +2355,12 @@ impl ManagedCatalog {
                             let owner = current(&tr, &owner_key(ns, serial, device)).await?;
                             if !owner.is_some_and(|owner| {
                                 owner.claim == claim
-                                    && matches!(owner.phase, Phase::Idle | Phase::Reading { .. })
+                                    && matches!(
+                                        owner.phase,
+                                        Phase::Idle
+                                            | Phase::Reading { .. }
+                                            | Phase::UnassignedLoaded
+                                    )
                             }) {
                                 return Err(CatalogError::OwnerFenced);
                             }
@@ -2399,7 +2439,7 @@ impl ManagedCatalog {
                             ).await?,
                             Some(Record {
                                 claim: saved,
-                                phase: Phase::Reading { .. } | Phase::Inspecting { .. } | Phase::Idle,
+                                phase: Phase::Reading { .. } | Phase::Inspecting { .. } | Phase::Idle | Phase::UnassignedLoaded,
                                 ..
                             }) => {
                                 let prior = if saved.node == claim.node {
@@ -2438,7 +2478,13 @@ impl ManagedCatalog {
                             &key,
                             Record {
                                 claim,
-                                phase: Phase::Fencing { prior: plan.prior(), prior_volume: previous.and_then(Record::loaded_volume) },
+                                phase: Phase::Fencing {
+                                    prior: plan.prior(),
+                                    prior_volume: previous.and_then(Record::loaded_volume),
+                                    prior_unassigned: previous.is_some_and(|record| matches!(
+                                        record.phase, Phase::UnassignedLoaded | Phase::Fencing { prior_unassigned: true, .. }
+                                    )),
+                                },
                                 densities: 0,
                                 write_densities: 0,
                                 write_after_unix_ms: None,
@@ -2691,16 +2737,25 @@ impl ManagedCatalog {
         serial: &str,
         drive: &str,
     ) -> Result<Option<DriveReadOwner>> {
-        Ok(current(tr, &owner_key(ns, serial, drive))
-            .await?
-            .and_then(|record| match record.phase {
-                Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
-                    drive: drive.into(),
-                    claim: record.claim,
-                    volume,
-                }),
-                _ => None,
-            }))
+        let record = current(tr, &owner_key(ns, serial, drive)).await?;
+        if let Some(record) = record {
+            if !write_isolation::drive_eligible_at(tr, drive, record.claim.node).await? {
+                return Ok(None);
+            }
+            if let Some(volume) = record.loaded_volume()
+                && !write_isolation::volume_eligible_at(tr, volume).await?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(record.and_then(|record| match record.phase {
+            Phase::Reading { volume } if !record.identity_wait => Some(DriveReadOwner {
+                drive: drive.into(),
+                claim: record.claim,
+                volume,
+            }),
+            _ => None,
+        }))
     }
 
     // Inspection must remain possible while a mechanical gate prevents new
@@ -2959,4 +3014,39 @@ async fn loaded_read_owners_preserve_order_and_exclude_paused_drives() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[cfg(test)]
+impl ManagedCatalog {
+    /// Establish a new simulator owner, like the existing original-attempt
+    /// takeover fixtures, without changing any original reservation.
+    pub(crate) async fn fixture_later_paged_drive_owner(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        previous: &DriveReadOwner,
+    ) -> Result<DriveReadOwner> {
+        let mut owner = previous.clone();
+        owner.claim.round += 1;
+        let tr = self.db.create_trx()?;
+        let namespace =
+            routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        store(
+            &tr,
+            &owner_key(namespace, serial, &owner.drive),
+            Record {
+                claim: owner.claim,
+                phase: Phase::Reading {
+                    volume: owner.volume,
+                },
+                densities: 1,
+                write_densities: 1,
+                write_after_unix_ms: None,
+                recall_mount: None,
+                identity_wait: false,
+            },
+        )?;
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(owner)
+    }
 }

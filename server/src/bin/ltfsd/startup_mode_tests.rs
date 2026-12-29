@@ -160,6 +160,8 @@ fn verify_release_requires_original_identity_and_offline_peers() {
         "--verify-release-operation",
         "dc3f4c57-44dd-4eb1-a98d-1f9ad41b6e76",
     ]);
+    assert!(Args::try_parse_from(&args).is_err());
+    args.push("--confirm-release-commands-drained");
     assert!(Args::try_parse_from(&args).is_ok());
     args.extend(["--fdb-owner-writable", "--client-listen", "127.0.0.1:7500"]);
     assert!(Args::try_parse_from(&args).is_err());

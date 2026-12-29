@@ -24,7 +24,7 @@ pub enum UploadReceiptOutcome {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+pub(super) struct Record {
     version: u8,
     intent: String,
     barcode: String,
@@ -32,7 +32,7 @@ struct Record {
     attributes_digest: [u8; 32],
 }
 
-fn record_key(namespace: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
+pub(super) fn record_key(namespace: Uuid, epoch: u64, operation: Uuid) -> Vec<u8> {
     let mut out = management::prefix(namespace, b'u');
     out.extend_from_slice(&epoch.to_be_bytes());
     out.extend_from_slice(operation.as_bytes());
@@ -109,6 +109,15 @@ pub(super) struct Preparation {
 }
 
 impl Preparation {
+    pub(super) fn captured_rows(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut rows = Vec::new();
+        if let Some(inline) = self.inline {
+            rows.push((inline_key(&self.key), inline));
+        }
+        rows.push((self.key, self.value));
+        rows
+    }
+
     pub(super) fn apply(self, tr: &Transaction) {
         if let Some(inline) = self.inline {
             tr.set(&inline_key(&self.key), &inline);
@@ -208,9 +217,56 @@ pub(super) async fn require_at(
     Ok(())
 }
 
+/// The caller has matched this terminal row against the original request
+/// fingerprint and version at the same read version.
+pub(super) async fn retained_at(
+    tr: &Transaction,
+    intent: &ActiveFileRequest,
+    terminal: &[u8],
+    version: u64,
+    #[cfg(test)] projection: Option<(
+        ActiveLibraryRoute,
+        &reservation::directory_overlay::VerifiedReadGroup<'_>,
+    )>,
+) -> Result<(Record, CommitReceipt)> {
+    let namespace = intent.namespace;
+    let raw = tr
+        .get(
+            &record_key(namespace, intent.request_epoch, intent.operation_id),
+            false,
+        )
+        .await?
+        .ok_or(CatalogError::Corrupt("上传终态缺少原回执"))?;
+    let (record, receipt) =
+        Record::decode(&raw, namespace, intent.request_epoch, intent.operation_id)?;
+    if receipt_fingerprint(&receipt) != terminal[1..33]
+        || receipt.expected_version.unwrap_or(0).checked_add(1) != Some(version)
+    {
+        return Err(CatalogError::Corrupt("原上传回执与终态不一致"));
+    }
+    #[cfg(test)]
+    if let Some((route, group)) = projection {
+        if terminal.first() != Some(&2) {
+            return Err(CatalogError::Corrupt("实验分页目录原终态类型不同"));
+        }
+        group.require_member(tr, route, intent, &receipt)?;
+        return Ok((record, receipt));
+    }
+    #[cfg(feature = "fdb")]
+    if terminal.first() == Some(&2) {
+        Box::pin(reservation::confirmed_deferred_receipt_at(
+            tr, intent, &receipt,
+        ))
+        .await?;
+    } else {
+        reservation::DeferredBodySource::require_ordinary_receipt_at(tr, &receipt).await?;
+    }
+    Ok((record, receipt))
+}
+
 impl ManagedCatalog {
     /// Capture the terminal fingerprint and original evidence at one read version.
-    /// Never resolve the current pathname, inode head, placement or owner.
+    /// Settled receipts remain valid independent of the current pathname or head.
     pub async fn active_upload_receipt(
         &self,
         intent: &ActiveFileRequest,
@@ -236,32 +292,42 @@ impl ManagedCatalog {
                 PublishOutcome::RequestEpochClosed,
             ));
         }
-        let Some(terminal) = tr
-            .get(
-                &op_key(namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?
-        else {
+        let terminal_key = op_key(namespace, intent.request_epoch, intent.operation_id);
+        let Some(terminal) = tr.get(&terminal_key, false).await? else {
             return Ok(UploadReceiptOutcome::Unconfirmed);
         };
+        if let Some(reference) = target_reference::paged_result(&terminal_key, &terminal)? {
+            let Some(member) =
+                reservation::directory_overlay::typed::read_member_at(&tr, reference).await?
+            else {
+                return Ok(UploadReceiptOutcome::Unconfirmed);
+            };
+            if !member.matches_request(intent) {
+                return Ok(UploadReceiptOutcome::Rejected(
+                    PublishOutcome::OperationConflict,
+                ));
+            }
+            return Ok(UploadReceiptOutcome::Committed(Box::new(
+                member.upload_receipt(max_attributes_bytes)?,
+            )));
+        }
+        target_reference::require_legacy_result(&terminal_key, &terminal)?;
         let version = match requests::reservation_terminal_result(&terminal, &intent.fingerprint())?
         {
             PublishOutcome::AlreadyApplied(version) => version,
+            PublishOutcome::AttemptDiscarded => return Ok(UploadReceiptOutcome::Unconfirmed),
             result => return Ok(UploadReceiptOutcome::Rejected(result)),
         };
         let key = record_key(namespace, intent.request_epoch, intent.operation_id);
-        let raw = tr
-            .get(&key, false)
-            .await?
-            .ok_or(CatalogError::Corrupt("上传终态缺少原回执"))?;
-        let (record, receipt) =
-            Record::decode(&raw, namespace, intent.request_epoch, intent.operation_id)?;
-        if receipt_fingerprint(&receipt) != terminal[1..33]
-            || receipt.expected_version.unwrap_or(0) + 1 != version
-        {
-            return Err(CatalogError::Corrupt("原上传回执与终态不一致"));
-        }
+        let (record, receipt) = retained_at(
+            &tr,
+            intent,
+            &terminal,
+            version,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
         if record.attributes_len as usize > max_attributes_bytes {
             return Err(CatalogError::Invalid("原上传属性超过读取预算"));
         }
@@ -329,12 +395,16 @@ pub(super) async fn replica_commit_at(
     // Require the exact proof and layout before recognizing that distinction.
     let attempt = reservation::active_file_attempt_at(tr, intent).await?;
     if terminal.first() == Some(&2) {
-        #[cfg(any(test, feature = "hardware-fault-tests"))]
+        #[cfg(feature = "fdb")]
         reservation::confirmed_deferred_member_at(tr, intent, &receipt, attempt.as_ref()).await?;
-        #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+        #[cfg(not(feature = "fdb"))]
         return Err(CatalogError::Incomplete);
-    } else if attempt.is_some() {
-        return Ok(None);
+    } else {
+        #[cfg(feature = "fdb")]
+        reservation::DeferredBodySource::require_ordinary_receipt_at(tr, &receipt).await?;
+        if attempt.is_some() {
+            return Ok(None);
+        }
     }
     Ok(Some((receipt, record.barcode)))
 }

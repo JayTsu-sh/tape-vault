@@ -1493,7 +1493,10 @@ fn attach_runtimes_batch(
             cfg.cooldown,
             &runtime.exec,
         )?;
-        coordinator.set_scope(runtime.id.clone());
+        coordinator.set_scope(
+            runtime.id.clone(),
+            next_config.uses_changer_runtime(&runtime.id),
+        );
         let mut local_cfg = cfg.clone();
         local_cfg.coordination = Some(coordination);
         local_cfg.drives = runtime.drives;
@@ -1617,7 +1620,7 @@ pub fn run_with_library_hook(
             cfg.cooldown,
             &runtime.exec,
         )?;
-        coordinator.set_scope(runtime.id.clone());
+        coordinator.set_scope(runtime.id.clone(), config.uses_changer_runtime(&runtime.id));
         coordinator.set_activity_waker(self_tx.clone());
         let mut directory = runtime
             .directory_file
@@ -2019,7 +2022,7 @@ pub fn run_with_library_hook(
                         },
                         cfg.cooldown,
                     );
-                    scheduler.set_scope(id.clone());
+                    scheduler.set_scope(id.clone(), config.uses_changer_runtime(id));
                     scheduler
                 });
                 scheduler.observe(control, true);

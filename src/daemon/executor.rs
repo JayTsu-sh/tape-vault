@@ -232,10 +232,19 @@ pub enum ExecRequest {
         epoch: u64,
         intent: Box<crate::managed_catalog::ActiveFileRequest>,
         body: write_queue::WriteBody,
+        queue: write_queue::WriteArrival,
+        reply: Sender<std::result::Result<u64, ReadError>>,
+    },
+    #[cfg(feature = "fdb")]
+    ResumeRange {
+        admission: DeviceActivityAdmission,
+        target: Box<crate::managed_catalog::RangeResumeTarget>,
+        body: write_queue::WriteBody,
         reply: Sender<std::result::Result<u64, ReadError>>,
     },
     #[cfg(feature = "fdb")]
     ReadLoadedDrive {
+        admission: Option<DeviceActivityAdmission>,
         round: u64,
         volume: uuid::Uuid,
         target: LoadedRead,
@@ -243,6 +252,7 @@ pub enum ExecRequest {
     },
     #[cfg(feature = "fdb")]
     FdbStreamLoaded {
+        admission: Option<DeviceActivityAdmission>,
         target: LoadedRead,
         owner: (u64, uuid::Uuid),
         request: super::media_read::range::StreamReadRequest,
@@ -467,6 +477,110 @@ pub struct DeviceCatalog {
     pub serial: String,
     pub route: crate::managed_catalog::ActiveLibraryRoute,
     pub storage: super::media_read::ReadStorageBudget,
+}
+
+/// An FDB marker for queued work and active or unconfirmed device commands.
+#[cfg(feature = "fdb")]
+pub struct DeviceActivityAdmission {
+    catalog: crate::managed_catalog::ManagedCatalog,
+    key: Vec<u8>,
+    commands_confirmed: bool,
+    runtime: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "fdb")]
+impl std::fmt::Debug for DeviceActivityAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceActivityAdmission")
+            .field("commands_confirmed", &self.commands_confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl DeviceActivityAdmission {
+    pub(super) async fn begin(
+        control: &DeviceCatalog,
+        owner: &crate::managed_catalog::DriveReadOwner,
+    ) -> crate::managed_catalog::Result<Self> {
+        Self::begin_on_route(&control.catalog, &control.serial, control.route, owner).await
+    }
+
+    pub(super) async fn begin_on_route(
+        catalog: &crate::managed_catalog::ManagedCatalog,
+        serial: &str,
+        route: crate::managed_catalog::ActiveLibraryRoute,
+        owner: &crate::managed_catalog::DriveReadOwner,
+    ) -> crate::managed_catalog::Result<Self> {
+        // The booking task owns the guard even if the HTTP caller is cancelled
+        // while FDB commits. An unclaimed result drops the marker without I/O.
+        let catalog = catalog.clone();
+        let serial = serial.to_owned();
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            let key = catalog
+                .begin_release_read_activity(&serial, route, &owner)
+                .await?;
+            Ok(Self::with_key(catalog, key))
+        })
+        .await
+        .map_err(|_| crate::managed_catalog::CatalogError::OwnerFenced)?
+    }
+
+    pub(super) async fn begin_inventory(
+        control: &DeviceCatalog,
+        claim: crate::managed_catalog::DeviceClaim,
+    ) -> crate::managed_catalog::Result<Option<Self>> {
+        let control = control.clone();
+        tokio::spawn(async move {
+            let key = control
+                .catalog
+                .begin_changer_inventory_observation(&control.serial, control.route, claim)
+                .await?;
+            Ok(key.map(|key| Self::with_key((*control.catalog).clone(), key)))
+        })
+        .await
+        .map_err(|_| crate::managed_catalog::CatalogError::OwnerFenced)?
+    }
+
+    fn with_key(catalog: crate::managed_catalog::ManagedCatalog, key: Vec<u8>) -> Self {
+        Self {
+            catalog,
+            key,
+            commands_confirmed: true,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    pub(super) fn run<T>(
+        mut self,
+        operation: impl FnOnce() -> std::result::Result<T, ReadError>,
+    ) -> std::result::Result<T, ReadError> {
+        self.set_commands_confirmed(false);
+        let result = operation();
+        self.set_commands_confirmed(!matches!(result, Err(ReadError::Lost(_))));
+        result
+    }
+
+    pub(super) fn set_commands_confirmed(&mut self, confirmed: bool) {
+        self.commands_confirmed = confirmed;
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl Drop for DeviceActivityAdmission {
+    fn drop(&mut self) {
+        if !self.commands_confirmed {
+            return;
+        }
+        let key = std::mem::take(&mut self.key);
+        let catalog = self.catalog.clone();
+        self.runtime.spawn(async move {
+            if let Err(error) = catalog.finish_release_read_activity(&key).await {
+                log::warn!("带库读活动记录仍待结清：{error}");
+            }
+        });
+    }
 }
 
 // 仅用于转移 Box 所有权，不会执行设备命令。

@@ -71,12 +71,66 @@ impl From<PathBuf> for UploadSource {
     }
 }
 
+fn write_batch_cap_mib() -> usize {
+    match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        _ => 8,
+    }
+}
+
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn paged_fixed_request_selected(
+    request: &crate::managed_catalog::ActiveFileRequest,
+) -> bool {
+    request.expected_version.is_none()
+        && request.parent_path == b"/"
+        && request.name.len() <= 128
+        && matches!(
+            request.expected_digest,
+            crate::managed_catalog::ContentDigest::Sha256(_)
+        )
+        && paged_route_size_selected(request.expected_size, false)
+}
+
+/// A shared-record qualified lane can queue a small ordinary upload for
+/// ready-only packing. The actual actor still requires a complete ready group.
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) fn paged_route_size_selected(size: u64, shared: bool) -> bool {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    (shared && size > 0 && size < BATCH_RECORD_BYTES as u64)
+        || (size > 0
+            && size <= crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+            && size.is_multiple_of(BATCH_RECORD_BYTES as u64)
+            && crate::ltfs::volume::managed_write_batch_bytes(
+                BATCH_RECORD_BYTES as u32,
+                size,
+                write_batch_cap_mib(),
+            )
+            .is_some())
+}
+
+pub(in crate::daemon) fn direct_transfer_bytes(length: u64) -> usize {
+    use crate::tape::commands::BATCH_RECORD_BYTES;
+    let fixed = crate::ltfs::volume::managed_write_batch_bytes(
+        BATCH_RECORD_BYTES as u32,
+        length,
+        write_batch_cap_mib(),
+    );
+    upload_prefetch::batch_bytes(BATCH_RECORD_BYTES, length, fixed)
+}
+
 impl UploadSource {
-    pub(in crate::daemon) fn is_direct(&self) -> bool {
+    fn direct(&self) -> Option<&crate::daemon::executor::write_queue::DirectBody> {
         match self {
-            Self::Spool(_) => false,
-            Self::Direct(_) => true,
+            Self::Spool(_) => None,
+            Self::Direct(body) => Some(body),
         }
+    }
+
+    pub(in crate::daemon) fn is_direct(&self) -> bool {
+        self.direct().is_some()
     }
 
     // Reclaim only accepts rewindable local input.
@@ -378,6 +432,81 @@ fn recover_sealed_phase<'a: 'b, 'b>(
             volume: committed.volume,
         })
     })
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) enum WriterBodyRecovery {
+    Ordinary,
+    Deferred(ActiveFileIntent),
+    Shared(ActiveIndexIdentity),
+    StandaloneShared(crate::managed_catalog::shared_records::PendingSharedRecovery),
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) async fn discover_writer_body_recovery(
+    catalog: &ManagedCatalog,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume: Uuid,
+    key: ReservationKey,
+) -> Result<WriterBodyRecovery> {
+    use crate::managed_catalog::PendingWriterBody;
+    match catalog
+        .pending_writer_body(serial, route, epoch, volume, key)
+        .await
+        .map_err(|error| catalog_error("接任读取原正文预约", error))?
+    {
+        PendingWriterBody::Ordinary => Ok(WriterBodyRecovery::Ordinary),
+        PendingWriterBody::Deferred(intent) => Ok(WriterBodyRecovery::Deferred(intent)),
+        PendingWriterBody::LegacyShared => {
+            let index = catalog
+                .pending_confirmed_shared_recovery(serial, route, epoch, volume, key)
+                .await
+                .map_err(|error| catalog_error("接任读取原共享预约", error))?
+                .ok_or(TapeError::ReadIntegrity("原共享接管预约发生变化"))?;
+            Ok(WriterBodyRecovery::Shared(index))
+        }
+        PendingWriterBody::DeferredShared(pending)
+            if pending.phase
+                != crate::managed_catalog::shared_records::SharedBodyPhase::Reserved =>
+        {
+            Ok(WriterBodyRecovery::StandaloneShared(pending))
+        }
+        PendingWriterBody::DeferredShared(pending) => Err(TapeError::Refused {
+            reason: format!(
+                "延迟共享原组 {} ({}) 等待专用恢复通道",
+                pending.group,
+                pending.phase.description()
+            ),
+        }),
+    }
+}
+
+/// Shared takeover has a single read-only destination. Never let an unknown
+/// SRR1 or inconsistent mount fall through to tail repair or node mutation.
+#[cfg(feature = "fdb")]
+pub(crate) async fn recover_confirmed_shared_writer<'a>(
+    catalog: &ManagedCatalog,
+    mut volume: LtfsVolume<'a>,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    expected: ActiveIndexIdentity,
+) -> Result<ActiveMediaRecovered<'a>> {
+    if ActiveIndexIdentity::from(volume.verified_committed_index_construct()?) != expected
+        || volume.recovery().dp.tail != TailKind::Complete
+    {
+        return Err(TapeError::ReadIntegrity("共享接管介质未确认原 S4"));
+    }
+    if !catalog
+        .verify_acquired_drive_volume(serial, route, epoch, expected, true)
+        .await
+        .map_err(|error| catalog_error("接任核对重新加载共享卷", error))?
+    {
+        return Err(TapeError::ReadIntegrity("共享接管重新加载卷尚未核验"));
+    }
+    recover_sealed_phase(catalog, volume, serial, epoch).await
 }
 
 /// The takeover decision for one PR-fenced mounted volume. Select the
@@ -711,8 +840,22 @@ pub async fn recover_sealed_active_media_batch<'a>(
     if ActiveIndexIdentity::from(volume.verified_committed_index_construct()?) != current {
         return Err(TapeError::Catalog("登记前介质索引或设备预留已改变".into()));
     }
-    expect_outcome(
-        "接任登记已提交索引",
+    #[cfg(feature = "fdb")]
+    let shared = catalog
+        .recover_shared_s4_observation(
+            &mut volume,
+            serial,
+            owner_epoch,
+            batch.batch_id,
+            previous,
+            current,
+        )
+        .await?;
+    #[cfg(not(feature = "fdb"))]
+    let shared = None;
+    let outcome = if let Some(outcome) = shared {
+        outcome
+    } else {
         catalog
             .record_active_volume_index(
                 serial,
@@ -724,7 +867,11 @@ pub async fn recover_sealed_active_media_batch<'a>(
                 index_file_count(volume.index()),
             )
             .await
-            .map_err(|error| catalog_error("接任登记已提交索引", error))?,
+            .map_err(|error| catalog_error("接任登记已提交索引", error))?
+    };
+    expect_outcome(
+        "接任登记已提交索引",
+        outcome,
         &[
             ActiveIndexOutcome::Recorded,
             ActiveIndexOutcome::AlreadyRecorded,
@@ -1483,60 +1630,13 @@ async fn capture_replacement_metadata(
     Ok(replacements)
 }
 
-/// Append an already spooled batch and record the exact committed index in FDB.
-/// The caller must hold the drive PR and set the volume reservation guard.
-/// This method intentionally stops at index observation: visibility, request
-/// finalization, and compaction are resumed from the durable sealed batch.
-/// Replacement attributes share one encoded-byte budget and are captured
-/// before appending; each reservation rechecks the original inode/version.
-pub async fn commit_active_media_batch<'a>(
-    catalog: &ManagedCatalog,
-    volume: LtfsVolume<'a>,
-    batch_id: Uuid,
-    uploads: &[ActiveMediaUpload],
-    max_attributes_bytes: usize,
-) -> Result<ActiveMediaCommit<'a>> {
-    commit_active_media_batch_in(
-        catalog,
-        volume,
-        batch_id,
-        uploads,
-        max_attributes_bytes,
-        false,
-    )
-    .await
-}
-
-/// The development field run explicitly selects one mounted test volume.
-#[cfg(feature = "hardware-fault-tests")]
-pub(in crate::daemon) fn deferred_put_enabled(volume: Uuid) -> bool {
-    std::env::var("TAPE_RS_DEFERRED_PUT_VOLUME")
-        .ok()
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|id| Uuid::parse_str(id).ok() == Some(volume))
-        })
-}
-
-/// Optional field-only key prefix allows a paired ordinary upload of the same
-/// size on the same drive and tape without restarting the service.
-#[cfg(feature = "hardware-fault-tests")]
-pub(in crate::daemon) fn deferred_put_selected(intent: &ActiveFileIntent) -> bool {
-    deferred_put_name_selected(intent.volume_id, &intent.name)
-}
-
-#[cfg(feature = "hardware-fault-tests")]
-pub(in crate::daemon) fn deferred_put_name_selected(volume: Uuid, name: &[u8]) -> bool {
-    deferred_put_enabled(volume)
-        && std::env::var("TAPE_RS_DEFERRED_PUT_PREFIX")
-            .ok()
-            .is_none_or(|prefix| !prefix.is_empty() && name.starts_with(prefix.as_bytes()))
-}
+#[cfg(feature = "fdb")]
+pub(in crate::daemon) const DEFERRED_GROUP_FILE_LIMIT: usize =
+    crate::managed_catalog::MAX_DEFERRED_GROUP_FILES;
 
 /// Single aligned new-file path. The returned identity is the unchanged
 /// physical base; the logical success has already been confirmed in FDB.
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) struct PreparedRollingUpload {
     pub admission: BodyAppendAdmission,
     intent: ActiveFileIntent,
@@ -1545,19 +1645,35 @@ pub(in crate::daemon) struct PreparedRollingUpload {
     metadata: Option<crate::ltfs::volume::FileMetadata>,
     metadata_bytes: usize,
     reader: crate::managed_catalog::DeferredUploadDigests<Box<dyn std::io::Read + Send>>,
+    first: Option<crate::scsi::buffer::TransferBuffer>,
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 impl PreparedRollingUpload {
     fn new(
         upload: &ActiveMediaUpload,
         admission: BodyAppendAdmission,
         path: String,
         metadata: Option<crate::ltfs::volume::FileMetadata>,
+        block_size: u32,
+        cap: usize,
     ) -> Result<Self> {
+        let size = upload.intent.expected_size;
+        let fixed = crate::ltfs::volume::managed_write_batch_bytes(block_size, size, cap);
+        let (body, first) = if let Some(direct) = upload.source.direct()
+            && block_size as usize == crate::tape::commands::BATCH_RECORD_BYTES
+        {
+            direct.open_deferred_transfer(
+                size,
+                upload_prefetch::batch_bytes(block_size as usize, size, fixed),
+                fixed.is_some(),
+            )?
+        } else {
+            (upload.source.open_body()?, None)
+        };
         let reader = crate::managed_catalog::DeferredUploadDigests::new(
-            upload.source.open_body()?,
-            upload.intent.expected_size,
+            body,
+            size,
             upload.intent.expected_digest,
         )
         .map_err(|e| catalog_error("延迟正文摘要", e))?;
@@ -1579,6 +1695,7 @@ impl PreparedRollingUpload {
             metadata,
             metadata_bytes,
             reader,
+            first,
         })
     }
 
@@ -1587,7 +1704,8 @@ impl PreparedRollingUpload {
         volume: &mut LtfsVolume<'_>,
         previous_view: &crate::ltfs::index::LtfsIndex,
         cap: usize,
-        reservation: crate::scsi::reservation::ReservationKey,
+        catalog: &ManagedCatalog,
+        group: &[BodyAppendAdmission],
     ) -> Result<crate::managed_catalog::PreparedDeferredMember> {
         if self.source.is_direct() {
             volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
@@ -1596,39 +1714,89 @@ impl PreparedRollingUpload {
             });
         }
         self.source.require_live()?;
-        volume.append_deferred_managed_file(
-            &self.path,
-            &mut self.reader,
-            self.metadata.as_ref(),
+        let fixed = crate::ltfs::volume::managed_write_batch_bytes(
+            volume.block_size(),
             self.intent.expected_size,
             cap,
-            reservation,
-        )?;
-        let digests = self
-            .reader
-            .finish()
-            .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
-        let prepared = prepare_active_file(volume, &self.path, &self.intent)
-            .map_err(|e| catalog_error("延迟正文物理收据", e))?;
-        let written = self
-            .admission
-            .require_written(volume, &self.path, &prepared.receipt)?;
-        crate::managed_catalog::PreparedDeferredMember::capture(
-            written,
-            volume,
-            previous_view,
-            digests,
-        )
+        );
+        if let Some(direct) = self.source.direct()
+            && (fixed.is_some() || self.first.is_some())
+        {
+            catalog.append_group_member_with(
+                volume,
+                group,
+                &mut self.reader,
+                self.metadata.as_ref(),
+                cap,
+                self.first.take(),
+                |volume, path, source, first, metadata, size, cap, reservation| {
+                    let record = volume.block_size() as usize;
+                    upload_prefetch::append_deferred(
+                        source,
+                        size,
+                        direct,
+                        record,
+                        fixed,
+                        first,
+                        |reader| {
+                            volume.append_deferred_managed_blocks(
+                                path,
+                                reader,
+                                metadata,
+                                size,
+                                cap,
+                                reservation,
+                            )
+                        },
+                    )?;
+                    Ok(size)
+                },
+            )?;
+        } else {
+            catalog.append_group_member(
+                volume,
+                group,
+                &mut self.reader,
+                self.metadata.as_ref(),
+                cap,
+            )?;
+        }
+        let member_finish = std::time::Instant::now();
+        let captured = (|| {
+            let digests = self
+                .reader
+                .finish()
+                .map_err(|e| catalog_error("延迟正文摘要确认", e))?;
+            let prepared = prepare_active_file(volume, &self.path, &self.intent)
+                .map_err(|e| catalog_error("延迟正文物理收据", e))?;
+            let written = self
+                .admission
+                .require_written(volume, &self.path, &prepared.receipt)?;
+            crate::managed_catalog::PreparedDeferredMember::capture(
+                written,
+                volume,
+                previous_view,
+                digests,
+            )
+        })();
+        log::debug!(
+            "延迟正文成员收据计时 bytes={} finish_us={} ok={}",
+            self.intent.expected_size,
+            member_finish.elapsed().as_micros(),
+            captured.is_ok(),
+        );
+        captured
     }
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) async fn prepare_rolling_upload(
     catalog: &ManagedCatalog,
     volume: &LtfsVolume<'_>,
     route: ActiveLibraryRoute,
     batch: Uuid,
     start: &crate::ltfs::volume::BodyBatchStart,
+    previous: &[BodyAppendAdmission],
     upload: &ActiveMediaUpload,
     max_attributes_bytes: usize,
 ) -> Result<PreparedRollingUpload> {
@@ -1636,43 +1804,58 @@ pub(in crate::daemon) async fn prepare_rolling_upload(
     let path = intent
         .ltfs_path()
         .map_err(|e| catalog_error("滚动正文路径", e))?;
-    if !deferred_put_selected(intent)
-        || upload.source.is_direct()
-        || volume.staged_index().find_file(&path).is_some()
-    {
+    if volume.staged_index().find_file(&path).is_some() {
         return Err(TapeError::Refused {
-            reason: "滚动正文必须是已暂存的新文件".into(),
+            reason: "滚动正文必须是已就绪的新文件".into(),
         });
     }
-    catalog
-        .check_active_upload_intent_gate(route, intent)
-        .await
-        .map_err(|e| catalog_error("滚动正文池准入", e))?;
-    catalog
-        .check_s3_volume_parents(intent, volume.index())
-        .await
-        .map_err(|e| catalog_error("滚动正文父目录", e))?;
-    let metadata = capture_replacement_metadata(
-        catalog,
-        route,
-        std::slice::from_ref(upload),
-        max_attributes_bytes,
-    )
-    .await?
-    .pop()
-    .expect("one metadata row");
+    // All three operations are read-only. The subsequent original
+    // reservation transaction still validates the complete admission.
+    let (gate, parents, metadata) = tokio::join!(
+        catalog.check_active_upload_intent_gate(route, intent),
+        catalog.check_s3_volume_parents(intent, volume.staged_index()),
+        capture_replacement_metadata(
+            catalog,
+            route,
+            std::slice::from_ref(upload),
+            max_attributes_bytes,
+        ),
+    );
+    gate.map_err(|e| catalog_error("滚动正文池准入", e))?;
+    parents.map_err(|e| catalog_error("滚动正文父目录", e))?;
+    let metadata = metadata?.pop().expect("one metadata row");
     crate::managed_catalog::PreparedDeferredMember::require_budget(
         volume,
         &path,
         metadata.as_ref(),
         intent.expected_size,
     )?;
-    let admission = BodyAppendAdmission::new_deferred_group(route, batch, start, intent)
-        .map_err(|e| catalog_error("滚动正文原范围", e))?;
-    PreparedRollingUpload::new(upload, admission, path, metadata)
+    let leader = previous
+        .first()
+        .ok_or_else(|| TapeError::Catalog("滚动正文组为空".into()))?;
+    let sequence = leader
+        .sequence()
+        .ok_or_else(|| TapeError::Catalog("滚动正文组缺少原成员顺序".into()))?;
+    let admission = BodyAppendAdmission::new_ordered_deferred_group(
+        route,
+        batch,
+        start,
+        intent,
+        sequence + previous.len(),
+        true,
+    )
+    .map_err(|e| catalog_error("滚动正文原范围", e))?;
+    PreparedRollingUpload::new(
+        upload,
+        admission,
+        path,
+        metadata,
+        volume.block_size(),
+        write_batch_cap_mib(),
+    )
 }
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) type RollingDeferredInput<'a> = dyn FnMut(
         &LtfsVolume<'_>,
         Uuid,
@@ -1682,7 +1865,7 @@ pub(in crate::daemon) type RollingDeferredInput<'a> = dyn FnMut(
     ) -> Result<Option<PreparedRollingUpload>>
     + 'a;
 
-#[cfg(feature = "hardware-fault-tests")]
+#[cfg(feature = "fdb")]
 pub(in crate::daemon) async fn append_deferred_active_group(
     catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'_>,
@@ -1690,25 +1873,78 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     uploads: &[ActiveMediaUpload],
     max_attributes_bytes: usize,
     mut rolling: Option<&mut RollingDeferredInput<'_>>,
+    prior: Option<&crate::managed_catalog::PublishedDeferredGroup>,
+    paged_selected: bool,
+    queue_shared: Option<bool>,
     armed: impl FnOnce(),
 ) -> Result<(
     ActiveIndexIdentity,
     Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
+    Vec<u64>,
 )> {
     let intent = &uploads
         .first()
         .ok_or_else(|| TapeError::Catalog("延迟正文组为空".into()))?
         .intent;
-    if uploads
-        .iter()
-        .any(|upload| !deferred_put_selected(&upload.intent))
+    let paged = paged_selected || prior.is_some_and(|proof| proof.is_paged());
+    if (uploads.len() > DEFERRED_GROUP_FILE_LIMIT && !paged)
+        || uploads
+            .iter()
+            .any(|upload| !BodyAppendAdmission::eligible_deferred(&upload.intent))
         || !volume.supports_deferred_execution()
     {
         return Err(TapeError::Refused {
-            reason: "延迟正文未取得实验卷及当前执行许可".into(),
+            reason: "延迟正文不满足原成员范围及当前执行许可".into(),
         });
     }
-    let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    let cap = write_batch_cap_mib();
+    if paged
+        && (uploads.len()
+            > crate::managed_catalog::DeferredManifestFormat::PagedRegistration.group_file_limit()
+            || prior.is_some_and(|proof| !proof.is_paged() || proof.group_count() == 0)
+            || rolling.is_some()
+            || volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
+            || uploads.iter().any(|upload| {
+                let intent = &upload.intent;
+                // The bounded producer uses existing root directory, short
+                // names and exact captured new-file metadata. Every body uses the
+                // ordinary fixed-transfer policy; no fallback after first WRITE.
+                !upload.source.is_direct()
+                    || intent.expected_version.is_some()
+                    || intent.parent_path.as_slice() != b"/"
+                    || intent.name.len() > 128
+                    || intent.expected_size > crate::managed_catalog::MAX_UPLOAD_DIGEST_BYTES
+                    || !intent
+                        .expected_size
+                        .is_multiple_of(u64::from(volume.block_size()))
+                    || crate::ltfs::volume::managed_write_batch_bytes(
+                        volume.block_size(),
+                        intent.expected_size,
+                        cap,
+                    )
+                    .is_none()
+            })
+            || uploads
+                .iter()
+                .try_fold(0u64, |sum, upload| {
+                    sum.checked_add(upload.intent.expected_size)
+                })
+                .is_none_or(|sum| sum > crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES))
+    {
+        return Err(TapeError::Refused {
+            reason: "分页正文不满足预声明固定写入组预算".into(),
+        });
+    }
+    let format = if paged {
+        crate::managed_catalog::DeferredManifestFormat::PagedRegistration
+    } else {
+        crate::managed_catalog::DeferredManifestFormat::Frontier
+    };
+    let previous = ActiveIndexIdentity::from(if let Some(prior) = prior {
+        volume.next_deferred_body_start(prior)?.index
+    } else {
+        volume.verified_committed_index_construct()?
+    });
     let batch = Uuid::new_v4();
     let paths = paths_for_batch(intent.volume_id, previous.generation, batch, uploads)?;
     if catalog
@@ -1751,12 +1987,14 @@ pub(in crate::daemon) async fn append_deferred_active_group(
         .await
         .map_err(|e| catalog_error("延迟正文文件数", e))?;
     if count != index_file_count(volume.index())
-        || count
-            .checked_add(uploads.len() as u64)
+        || index_file_count(volume.staged_index())
+            .checked_add(
+                paths
+                    .iter()
+                    .filter(|path| volume.staged_index().find_file(path).is_none())
+                    .count() as u64,
+            )
             .is_none_or(|total| total > policy.file_limit)
-        || paths
-            .iter()
-            .any(|path| volume.index().find_file(path).is_some())
     {
         return Err(TapeError::Refused {
             reason: "延迟正文现有目录或文件数不满足准入".into(),
@@ -1764,12 +2002,43 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     }
     for upload in uploads {
         catalog
-            .check_s3_volume_parents(&upload.intent, volume.index())
+            .check_s3_volume_parents(&upload.intent, volume.staged_index())
             .await
             .map_err(|e| catalog_error("延迟正文父目录", e))?;
     }
-    let metadata =
-        capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?;
+    let (metadata, paged_digests) = if paged {
+        let requests = uploads
+            .iter()
+            .map(|upload| upload.intent.request())
+            .collect::<Vec<_>>();
+        let captured = catalog
+            .capture_paged_upload_metadata(route, &requests)
+            .await
+            .map_err(|error| catalog_error("读取分页原 S3 上传属性", error))?;
+        let mut remaining = max_attributes_bytes;
+        let mut attrs = Vec::with_capacity(captured.len());
+        let mut digests = Vec::with_capacity(captured.len());
+        for source in captured {
+            if let Some(attributes) = &source.attributes {
+                let bytes = serde_json::to_vec(&(&attributes.meta, &attributes.xattrs))
+                    .map_err(|error| catalog_error("分页 S3 属性预算", error))?
+                    .len();
+                remaining = remaining
+                    .checked_sub(bytes)
+                    .ok_or_else(|| TapeError::Refused {
+                        reason: "分页 S3 属性超过批次预算".into(),
+                    })?;
+            }
+            attrs.push(source.attributes);
+            digests.push(source.digest);
+        }
+        (attrs, digests)
+    } else {
+        (
+            capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?,
+            Vec::new(),
+        )
+    };
     for ((upload, path), attributes) in uploads.iter().zip(&paths).zip(&metadata) {
         crate::managed_catalog::PreparedDeferredMember::require_budget(
             &volume,
@@ -1778,18 +2047,43 @@ pub(in crate::daemon) async fn append_deferred_active_group(
             upload.intent.expected_size,
         )?;
     }
-    let mut start = volume.body_append_start()?;
+    let (mut start, _first_group_lane) = if let Some(prior) = prior {
+        (volume.next_deferred_body_start(prior)?, None)
+    } else {
+        volume.first_deferred_body_start()?
+    };
     let reservation = start.reservation;
     let mut admissions = Vec::with_capacity(uploads.len());
     let mut inputs = Vec::with_capacity(uploads.len());
     for ((upload, path), attributes) in uploads.iter().zip(paths).zip(metadata) {
-        let admission =
-            BodyAppendAdmission::new_deferred_group(route, batch, &start, &upload.intent)
-                .map_err(|e| catalog_error("延迟正文原范围", e))?;
+        let admission = if paged {
+            BodyAppendAdmission::new_deferred_paged_visibility_group(
+                route,
+                batch,
+                &start,
+                &upload.intent,
+            )
+            .and_then(|admission| admission.with_paged_metadata(paged_digests[admissions.len()]))
+        } else {
+            BodyAppendAdmission::new_ordered_deferred_group(
+                route,
+                batch,
+                &start,
+                &upload.intent,
+                prior.map_or(0, |proof| proof.files()) + admissions.len(),
+                true,
+            )
+        }
+        .map_err(|e| catalog_error("延迟正文原范围", e))?;
         start.block = admission.end_block();
         admissions.push(admission.clone());
         inputs.push(PreparedRollingUpload::new(
-            upload, admission, path, attributes,
+            upload,
+            admission,
+            path,
+            attributes,
+            volume.block_size(),
+            cap,
         )?);
     }
     let used_attributes = inputs
@@ -1802,27 +2096,70 @@ pub(in crate::daemon) async fn append_deferred_active_group(
     for upload in uploads {
         upload.source.require_live()?;
     }
-    catalog
-        .reserve_active_deferred_group(&admissions)
+    let queue_shared = queue_shared.filter(|_| paged);
+    let reserved = if let Some(prior) = prior.filter(|prior| prior.is_paged()) {
+        Box::pin(catalog.reserve_next_paged_deferred_group_queueable(
+            &admissions,
+            prior,
+            queue_shared,
+        ))
         .await
-        .map_err(|e| catalog_error("延迟正文组原预约", e))?;
-    armed();
-    let cap = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        Ok("4") => 4,
-        _ => 8,
+    } else {
+        catalog
+            .reserve_active_deferred_group_queueable(&admissions, queue_shared)
+            .await
     };
+    reserved.map_err(|e| pool_gate_error("延迟正文组原预约", pool, e))?;
+    armed();
     let result = async {
-        let mut previous_view = volume.index().clone();
+        if paged {
+            if let Some(prior) = prior {
+                volume.begin_next_deferred_group(prior)?;
+            }
+            volume.begin_paged_fixed_group()?;
+        } else if let Some(prior) = prior {
+            volume.begin_next_deferred_group(prior)?;
+        } else if (inputs.len() > 1 || rolling.is_some())
+            && inputs.iter().all(|member| {
+                member
+                    .intent
+                    .expected_size
+                    .is_multiple_of(u64::from(volume.block_size()))
+                    && crate::ltfs::volume::managed_write_batch_bytes(
+                        volume.block_size(),
+                        member.intent.expected_size,
+                        cap,
+                    )
+                    .is_some()
+            })
+        {
+            volume.begin_deferred_fixed_group()?;
+        }
+        let mut previous_view = volume.staged_index().clone();
         let mut members = Vec::with_capacity(uploads.len());
         for prepared in inputs {
-            members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
+            members.push(prepared.append(
+                &mut volume,
+                &previous_view,
+                cap,
+                catalog,
+                &admissions[..=members.len()],
+            )?);
             previous_view = volume.staged_index().clone();
         }
-        while let Some(next) = rolling.as_deref_mut() {
-            let Some(prepared) = next(&volume, batch, &start, &admissions, remaining_attributes)?
-            else {
+        while admissions.len() < format.group_file_limit()
+            && let Some(next) = rolling.as_deref_mut()
+        {
+            let admission_started = std::time::Instant::now();
+            let prepared = next(&volume, batch, &start, &admissions, remaining_attributes);
+            log::debug!(
+                "滚动正文成员准入计时 member={} admission_us={} accepted={} ok={}",
+                admissions.len() + 1,
+                admission_started.elapsed().as_micros(),
+                prepared.as_ref().is_ok_and(|member| member.is_some()),
+                prepared.is_ok(),
+            );
+            let Some(prepared) = prepared? else {
                 break;
             };
             remaining_attributes = remaining_attributes
@@ -1830,124 +2167,602 @@ pub(in crate::daemon) async fn append_deferred_active_group(
                 .ok_or_else(|| TapeError::Catalog("滚动正文组属性预算不足".into()))?;
             start.block = prepared.admission.end_block();
             admissions.push(prepared.admission.clone());
-            members.push(prepared.append(&mut volume, &previous_view, cap, reservation)?);
+            members.push(prepared.append(
+                &mut volume,
+                &previous_view,
+                cap,
+                catalog,
+                &admissions[..=members.len()],
+            )?);
             previous_view = volume.staged_index().clone();
         }
-        catalog
-            .register_deferred_group(&mut volume, &members)
-            .await?;
-        let outcomes = catalog
-            .publish_deferred_group(intent)
-            .await
-            .map_err(|e| catalog_error("延迟正文组 FDB 发布", e))?;
+        let outcomes = if paged {
+            let witness = volume.finish_paged_fixed_group()?;
+            catalog
+                .register_and_publish_finished_paged_group(&mut volume, &members, witness, prior)
+                .await?
+        } else {
+            volume.finish_deferred_fixed_group()?;
+            catalog
+                .register_deferred_group_with_manifest(&mut volume, &members, format)
+                .await?;
+            catalog
+                .publish_deferred_group(intent)
+                .await
+                .map_err(|e| catalog_error("延迟正文组 FDB 发布", e))?
+        };
         if outcomes.len() != admissions.len() {
             return Err(TapeError::Catalog("延迟正文组发布成员数不同".into()));
         }
-        for outcome in outcomes {
-            expect_outcome(
-                "延迟正文 FDB 发布",
-                outcome,
-                &[
-                    PublishOutcome::Applied(1),
-                    PublishOutcome::AlreadyApplied(1),
-                ],
-            )?;
-        }
-        Ok(())
+        outcomes
+            .into_iter()
+            .zip(&admissions)
+            .map(|(outcome, admission)| match outcome {
+                PublishOutcome::Applied(version) | PublishOutcome::AlreadyApplied(version)
+                    if Some(version)
+                        == admission
+                            .original()
+                            .expected_version
+                            .unwrap_or(0)
+                            .checked_add(1) =>
+                {
+                    Ok(version)
+                }
+                _ => Err(TapeError::Catalog(format!(
+                    "延迟正文 FDB 发布结果异常：{outcome:?}"
+                ))),
+            })
+            .collect::<Result<Vec<_>>>()
     }
     .await;
-    if let Err(error) = result {
-        volume.retain_deferred_body_attempt(reservation);
-        return Err(error);
-    }
-    Ok((previous, volume.into_deferred_session().map(Box::new)))
+    let versions = result.inspect_err(|_| volume.retain_deferred_body_attempt(reservation))?;
+    let total_bytes = admissions
+        .iter()
+        .try_fold(
+            prior.map_or(0, |proof| proof.bytes()),
+            |total, admission| total.checked_add(admission.original().expected_size),
+        )
+        .ok_or_else(|| TapeError::Catalog("延迟正文组字节数溢出".into()))?;
+    let total_files = prior.map_or(0, |proof| proof.files()) + admissions.len();
+    let session = volume.into_deferred_session().map(|mut session| {
+        if paged {
+            session.mark_paged();
+        }
+        session.record_first_group_usage(total_files, total_bytes);
+        Box::new(session)
+    });
+    Ok((previous, session, versions))
 }
 
-/// Ordinary drive owners use the durable body range for eligible single-file
-/// appends. Reclaim destinations retain their distinct admission protocol.
-pub(in crate::daemon) async fn commit_active_drive_media_batch<'a>(
+/// Shared-record S4 execution for a budgeted in-memory group. The caller has
+/// exclusive device authority and must obtain a bounded final-buffer grant
+/// before packing. The experimental selector remains disabled pending
+/// takeover and independent LTFS compatibility acceptance.
+#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[allow(dead_code)]
+pub(crate) async fn commit_shared_media_group<'a>(
     catalog: &ManagedCatalog,
-    volume: LtfsVolume<'a>,
-    batch_id: Uuid,
-    uploads: &[ActiveMediaUpload],
-    max_attributes_bytes: usize,
+    mut volume: LtfsVolume<'a>,
+    packed: &crate::managed_catalog::shared_records::PackedSharedRecords,
 ) -> Result<ActiveMediaCommit<'a>> {
-    commit_active_media_batch_in(
+    let plan = packed.plan();
+    let first = plan
+        .members()
+        .first()
+        .ok_or(TapeError::ReadIntegrity("共享记录组为空"))?
+        .intent();
+    let serial = &first.library_serial;
+    let previous = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    let route = catalog
+        .active_library_route(serial)
+        .await
+        .map_err(|e| catalog_error("共享记录路由", e))?
+        .ok_or_else(|| TapeError::NotReady("共享记录带库不存在".into()))?;
+    require_media_io(catalog, serial, route, first.owner_epoch, first.volume_id).await?;
+    let pool = catalog
+        .active_pool_for_route(
+            serial,
+            route,
+            first
+                .pool_id
+                .ok_or(TapeError::ReadIntegrity("共享记录缺少池"))?,
+        )
+        .await
+        .map_err(|e| catalog_error("共享记录池", e))?
+        .ok_or_else(|| TapeError::NotReady("共享记录池不存在".into()))?;
+    let count = catalog
+        .active_volume_file_count(serial, route, first.owner_epoch, first.volume_id)
+        .await
+        .map_err(|e| catalog_error("共享记录卷文件数", e))?;
+    if count != index_file_count(volume.index())
+        || count
+            .checked_add(plan.members().len() as u64)
+            .is_none_or(|count| count > pool.file_limit)
+    {
+        return Err(TapeError::NotReady("共享组超出原卷文件数限制".into()));
+    }
+    let mut physical_paths = HashMap::new();
+    for member in plan.members() {
+        let intent = member.intent();
+        catalog
+            .check_active_upload_intent_gate(route, intent)
+            .await
+            .map_err(|e| catalog_error("共享成员准入", e))?;
+        let path = intent
+            .ltfs_path()
+            .map_err(|e| catalog_error("共享成员原路径", e))?;
+        physical_paths.insert(intent.file_id, path);
+    }
+    let files = catalog.append_shared_group(&mut volume, packed).await?;
+    let current = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
+    Ok(ActiveMediaCommit {
+        volume,
+        batch_id: plan.group(),
+        previous,
+        current,
+        files,
+        physical_paths,
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_rolling_direct(
+    catalog: &ManagedCatalog,
+    volume: LtfsVolume<'_>,
+    route: ActiveLibraryRoute,
+    first: ActiveFileIntent,
+    second: ActiveFileIntent,
+    root: &std::path::Path,
+) {
+    use crate::daemon::executor::{
+        ExecRequest,
+        write_queue::{AdaptiveQueue, QueuedWrite, RollingWriteQueue, WriteArrival, WriteBody},
+    };
+    use crate::managed_catalog::ActiveUploadProgress;
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+    let path = root.join("rolling-first");
+    std::fs::write(&path, vec![0x11; first.expected_size as usize]).unwrap();
+    let (body, sender) = WriteBody::stream();
+    let (ready, received) = channel();
+    let producer = std::thread::spawn(move || {
+        futures_executor::block_on(async {
+            for index in 0..4 {
+                sender
+                    .send_record(vec![0x22; crate::tape::commands::BATCH_RECORD_BYTES])
+                    .await
+                    .unwrap();
+                if index == 1 {
+                    ready.send(()).unwrap();
+                }
+            }
+            sender.finish().await.unwrap();
+        });
+    });
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let drive = (101, first.owner_epoch);
+    let first_source = File::open(path).unwrap().into();
+    let mut group = vec![QueuedWrite {
+        request: first.request(),
+        queue: WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        },
+        body: first_source,
+        reply: channel().0,
+    }];
+    let uploads = [ActiveMediaUpload {
+        intent: first.clone(),
+        source: group[0].body.media_source(),
+    }];
+    let (tx, rx) = channel();
+    tx.send(ExecRequest::WriteLoadedDrive {
+        round: drive.0,
+        epoch: drive.1,
+        intent: Box::new(second.request()),
+        body,
+        queue: WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        },
+        reply: channel().0,
+    })
+    .unwrap();
+    let mut state = AdaptiveQueue::default();
+    let mut queue = RollingWriteQueue::new(
+        &rx,
+        &mut state,
+        crate::daemon::file_service::BatchPolicy::default(),
+        drive,
+    );
+    let mut next = |volume: &LtfsVolume<'_>,
+                    batch,
+                    start: &crate::ltfs::volume::BodyBatchStart,
+                    admissions: &[BodyAppendAdmission],
+                    attributes| {
+        let Some(write) =
+            queue.take_ready_with_member_limit(&group, admissions[0].group_file_limit(), |_| true)
+        else {
+            return Ok(None);
+        };
+        assert_eq!(write.request, second.request());
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(volume.append_position(), admissions[0].end_block());
+        write.body.prime_direct().unwrap();
+        futures_executor::block_on(async {
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&first.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Pending
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&second.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Ready
+            );
+            let upload = ActiveMediaUpload {
+                intent: second.clone(),
+                source: write.body.media_source(),
+            };
+            let prepared = prepare_rolling_upload(
+                catalog, volume, route, batch, start, admissions, &upload, attributes,
+            )
+            .await?;
+            assert_eq!(
+                catalog
+                    .extend_active_deferred_group(admissions, &prepared.admission)
+                    .await
+                    .unwrap(),
+                PublishOutcome::Registered
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&second.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Pending
+            );
+            group.push(write);
+            Ok(Some(prepared))
+        })
+    };
+    let (_, _, published) = Box::pin(append_deferred_active_group(
         catalog,
         volume,
-        batch_id,
-        uploads,
-        max_attributes_bytes,
-        true,
-    )
+        route,
+        &uploads,
+        8 << 20,
+        Some(&mut next),
+        None,
+        false,
+        None,
+        || {
+            futures_executor::block_on(async {
+                assert_eq!(
+                    catalog
+                        .active_upload_progress(&first.request(), route)
+                        .await
+                        .unwrap(),
+                    ActiveUploadProgress::Pending
+                );
+                assert_eq!(
+                    catalog
+                        .active_upload_progress(&second.request(), route)
+                        .await
+                        .unwrap(),
+                    ActiveUploadProgress::Ready
+                );
+            });
+        },
+    ))
     .await
+    .unwrap();
+    assert_eq!(published, vec![1, 1]);
+    producer.join().unwrap();
+    assert_eq!(
+        catalog
+            .active_upload_result(&first.request(), route)
+            .await
+            .unwrap(),
+        Some(PublishOutcome::AlreadyApplied(1))
+    );
+    assert_eq!(
+        catalog
+            .active_upload_result(&second.request(), route)
+            .await
+            .unwrap(),
+        Some(PublishOutcome::AlreadyApplied(1))
+    );
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_mixed_range_group(
+    catalog: &ManagedCatalog,
+    volume: LtfsVolume<'_>,
+    route: ActiveLibraryRoute,
+    inputs: &[(ActiveFileIntent, bytes::Bytes, usize)],
+) {
+    use crate::daemon::executor::{
+        ExecRequest,
+        write_queue::{
+            AdaptiveQueue, QueuedWrite, RollingWriteQueue, UploadWindow, WriteArrival, WriteBody,
+        },
+    };
+    use crate::managed_catalog::ActiveUploadProgress;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    let drive = (101, inputs[0].0.owner_epoch);
+    let (tx, rx) = channel();
+    let mut producers = Vec::new();
+    let mut first = None;
+    for (index, (intent, data, ranged)) in inputs.iter().enumerate() {
+        let window = UploadWindow::acquire(*ranged).unwrap();
+        let (body, sender) = WriteBody::stream_with_window(window.clone());
+        let data = data.clone();
+        let ranged = *ranged;
+        let ContentDigest::Sha256(digest) = intent.expected_digest else {
+            unreachable!()
+        };
+        producers.push(std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let size = data.len() as u64;
+                    let body = if ranged != 0 {
+                        crate::daemon::http::catalog::fixture_range_body_with_window(
+                            data, window, ranged,
+                        )
+                    } else {
+                        let mut data = data;
+                        let frames = std::iter::from_fn(move || {
+                            (!data.is_empty()).then(|| {
+                                Ok::<_, std::io::Error>(data.split_to(65539.min(data.len())))
+                            })
+                        });
+                        axum::body::Body::from_stream(futures_util::stream::iter(frames))
+                    };
+                    crate::daemon::http::receive_stream(
+                        body,
+                        sender,
+                        size,
+                        digest,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
+                });
+        }));
+        body.prime_direct().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !body.ready_for(intent.expected_size) {
+            assert!(Instant::now() < deadline, "contiguous prefix missing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let queue = WriteArrival {
+            independent: true,
+            parent_plan_free: false,
+            at: Instant::now(),
+        };
+        if index == 0 {
+            first = Some(QueuedWrite {
+                request: intent.request(),
+                queue,
+                body,
+                reply: channel().0,
+            });
+        } else {
+            tx.send(ExecRequest::WriteLoadedDrive {
+                round: drive.0,
+                epoch: drive.1,
+                intent: Box::new(intent.request()),
+                queue,
+                body,
+                reply: channel().0,
+            })
+            .unwrap();
+        }
+    }
+    let mut group = vec![first.unwrap()];
+    let uploads = [ActiveMediaUpload {
+        intent: inputs[0].0.clone(),
+        source: group[0].body.media_source(),
+    }];
+    let mut state = AdaptiveQueue::default();
+    let mut queue = RollingWriteQueue::new(
+        &rx,
+        &mut state,
+        crate::daemon::file_service::BatchPolicy::default(),
+        drive,
+    );
+    let mut next = |volume: &LtfsVolume<'_>,
+                    batch,
+                    start: &crate::ltfs::volume::BodyBatchStart,
+                    admissions: &[BodyAppendAdmission],
+                    attributes| {
+        let Some(write) =
+            queue.take_ready_with_member_limit(&group, admissions[0].group_file_limit(), |_| true)
+        else {
+            return Ok(None);
+        };
+        let intent = &inputs[admissions.len()].0;
+        assert_eq!(write.request, intent.request());
+        assert_eq!(
+            volume.append_position(),
+            admissions.last().unwrap().end_block()
+        );
+        write.body.prime_direct().unwrap();
+        futures_executor::block_on(async {
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&intent.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Ready
+            );
+            for prior in &inputs[..admissions.len()] {
+                assert_eq!(
+                    catalog
+                        .active_upload_progress(&prior.0.request(), route)
+                        .await
+                        .unwrap(),
+                    ActiveUploadProgress::Pending
+                );
+            }
+            let upload = ActiveMediaUpload {
+                intent: intent.clone(),
+                source: write.body.media_source(),
+            };
+            let prepared = prepare_rolling_upload(
+                catalog, volume, route, batch, start, admissions, &upload, attributes,
+            )
+            .await?;
+            assert_eq!(
+                catalog
+                    .extend_active_deferred_group(admissions, &prepared.admission)
+                    .await
+                    .unwrap(),
+                PublishOutcome::Registered
+            );
+            assert_eq!(
+                catalog
+                    .active_upload_progress(&intent.request(), route)
+                    .await
+                    .unwrap(),
+                ActiveUploadProgress::Pending
+            );
+            group.push(write);
+            Ok(Some(prepared))
+        })
+    };
+    let (_, _, versions) = Box::pin(append_deferred_active_group(
+        catalog,
+        volume,
+        route,
+        &uploads,
+        8 << 20,
+        Some(&mut next),
+        None,
+        false,
+        None,
+        || {},
+    ))
+    .await
+    .unwrap();
+    assert_eq!(versions, vec![1; inputs.len()]);
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    for (intent, _, _) in inputs {
+        assert_eq!(
+            catalog
+                .active_upload_result(&intent.request(), route)
+                .await
+                .unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
+    }
 }
 
 #[cfg(test)]
 pub(crate) async fn fixture_stream_commit(
     catalog: &ManagedCatalog,
-    volume: LtfsVolume<'_>,
+    mut volume: LtfsVolume<'_>,
     intent: ActiveFileIntent,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     route: crate::managed_catalog::ActiveLibraryRoute,
+    range_mode: bool,
 ) {
     use crate::daemon::executor::write_queue::WriteBody;
     let (body, sender) = WriteBody::stream();
+    let ContentDigest::Sha256(expected) = intent.expected_digest else {
+        unreachable!()
+    };
     let producer = std::thread::spawn(move || {
-        futures_executor::block_on(async {
-            for chunk in data.chunks(crate::tape::commands::BATCH_RECORD_BYTES) {
-                sender.send_chunk(chunk.to_vec()).await.unwrap();
-            }
-            sender.finish().await.unwrap();
-        });
+        // Exercise overflow on the first records and typical frame sizes
+        // afterwards. Both sizes cross physical and digest boundaries.
+        let size = data.len() as u64;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let body = if range_mode {
+                    crate::daemon::http::catalog::fixture_range_body(data)
+                } else {
+                    let mut data = data;
+                    let frames = std::iter::from_fn(move || {
+                        let len = if size - (data.len() as u64) < 2 << 20 {
+                            2039
+                        } else {
+                            65539
+                        };
+                        (!data.is_empty())
+                            .then(|| Ok::<_, std::io::Error>(data.split_to(len.min(data.len()))))
+                    });
+                    axum::body::Body::from_stream(futures_util::stream::iter(frames))
+                };
+                crate::daemon::http::receive_stream(
+                    body,
+                    sender,
+                    size,
+                    expected,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            });
     });
     body.prime_direct().unwrap();
-    let file_id = intent.file_id;
+    let base = ActiveIndexIdentity::from(volume.verified_committed_index_construct().unwrap());
     let uploads = [ActiveMediaUpload {
         intent,
         source: body.media_source(),
     }];
-    let commit = Box::pin(commit_active_drive_media_batch(
+    let (observed, session, versions) = Box::pin(append_deferred_active_group(
         catalog,
         volume,
-        Uuid::new_v4(),
+        route,
         &uploads,
         8 << 20,
+        None,
+        None,
+        false,
+        None,
+        || {},
     ))
     .await
     .unwrap();
     producer.join().unwrap();
+    assert_eq!(base, observed);
+    assert!(session.is_some());
+    assert_eq!(versions, vec![1]);
     assert_eq!(
         catalog
             .active_upload_progress(&uploads[0].intent.request(), route)
             .await
             .unwrap(),
-        crate::managed_catalog::ActiveUploadProgress::Pending
+        crate::managed_catalog::ActiveUploadProgress::Terminal(PublishOutcome::AlreadyApplied(1))
     );
-    let node = commit
-        .volume
-        .index()
-        .find_file(&commit.physical_paths[&file_id])
-        .unwrap();
-    assert_eq!(node.length, uploads[0].intent.expected_size);
-    for key in [
-        crate::ltfs::index::XATTR_MD5,
-        crate::ltfs::index::XATTR_SHA256,
-    ] {
-        assert!(node.xattrs.iter().any(|attr| attr.key == key));
-    }
-    Box::pin(publish_active_drive_media_batch(catalog, commit))
-        .await
-        .unwrap();
 }
 
-async fn commit_active_media_batch_in<'a>(
+/// Append a reclaim batch and record its exact committed index in FDB.
+/// The caller must hold the drive PR and set the volume reservation guard.
+pub async fn commit_active_media_batch<'a>(
     catalog: &ManagedCatalog,
     mut volume: LtfsVolume<'a>,
     batch_id: Uuid,
     uploads: &[ActiveMediaUpload],
     max_attributes_bytes: usize,
-    allow_body_admission: bool,
 ) -> Result<ActiveMediaCommit<'a>> {
     if max_attributes_bytes == 0 {
         return Err(TapeError::Catalog("覆盖属性字节预算必须大于零".into()));
@@ -2031,56 +2846,19 @@ async fn commit_active_media_batch_in<'a>(
         capture_replacement_metadata(catalog, route, uploads, max_attributes_bytes).await?;
     let mut files = Vec::with_capacity(uploads.len());
     for ((upload, path), metadata) in uploads.iter().zip(&physical_paths).zip(replacements) {
-        let body = if allow_body_admission
-            && uploads.len() == 1
-            && volume.block_size() as usize == crate::tape::commands::BATCH_RECORD_BYTES
-            && BodyAppendAdmission::eligible(&upload.intent)
-        {
-            Some(
-                BodyAppendAdmission::new(
-                    route,
-                    batch_id,
-                    &volume.body_append_start()?,
-                    &upload.intent,
-                )
-                .map_err(|error| catalog_error("正文原范围准入", error))?,
-            )
-        } else {
-            None
-        };
-        if upload.source.is_direct() && body.is_none() {
-            return Err(TapeError::Catalog("流式 PUT 缺少精确正文范围准入".into()));
-        }
-        upload.source.require_live()?;
-        let reserved = match &body {
-            Some(body) => catalog.reserve_active_body_file(&upload.intent, body).await,
-            None => catalog.reserve_active_file(&upload.intent).await,
-        };
+        let reader = upload.source.open_spool()?;
+        let reserved = catalog.reserve_active_file(&upload.intent).await;
         expect_outcome(
             "写前预约",
             reserved.map_err(|error| pool_gate_error("写前预约", pool_id, error))?,
             &[PublishOutcome::Registered],
         )?;
         let mut spool = UploadChunkDigests::new(
-            upload.source.open_body()?,
+            BufReader::new(reader),
             upload.intent.expected_size,
             upload.intent.expected_digest,
         );
-        let batch_cap_mib = match std::env::var("TAPE_RS_WRITE_BATCH_MIB").as_deref() {
-            Ok("0") => 0,
-            Ok("2") => 2,
-            Ok("4") => 4,
-            _ => 8,
-        };
-        // S3 streams do not know MD5 until EOF. Compute it on the exact
-        // written bytes even when no Content-MD5 header was supplied.
-        let original_hashes = volume.hash_policy();
-        if upload.source.is_direct() {
-            volume.set_hash_policy(crate::ltfs::volume::HashPolicy {
-                md5: true,
-                sha256: true,
-            });
-        }
+        let batch_cap_mib = write_batch_cap_mib();
         let digests = if upload.intent.expected_size >= upload_prefetch::PREFETCH_MIN_BYTES
             && (volume.block_size() as usize) <= 8 << 20
         {
@@ -2090,7 +2868,7 @@ async fn commit_active_media_batch_in<'a>(
                 upload.intent.expected_size,
                 batch_cap_mib,
             );
-            upload_prefetch::append(spool, record as usize, fixed, |reader| {
+            upload_prefetch::append(spool, None, record as usize, fixed, None, |reader| {
                 volume.append_managed_blocks(
                     path,
                     reader,
@@ -2111,21 +2889,12 @@ async fn commit_active_media_batch_in<'a>(
                 .finish()
                 .map_err(|error| catalog_error("确认上传分块摘要", error))?
         };
-        volume.set_hash_policy(original_hashes);
         upload.source.require_live()?;
         let prepared = prepare_active_file(&volume, path, &upload.intent)
             .map_err(|error| catalog_error("核对物理收据", error))?;
-        let completed = match &body {
-            Some(body) => {
-                let proof = body.require_written(&volume, path, &prepared.receipt)?;
-                catalog.complete_active_body_file(proof, &digests).await
-            }
-            None => {
-                catalog
-                    .complete_active_file_with_digests(&prepared.receipt, &digests)
-                    .await
-            }
-        };
+        let completed = catalog
+            .complete_active_file_with_digests(&prepared.receipt, &digests)
+            .await;
         expect_outcome(
             "升级物理收据",
             completed.map_err(|error| catalog_error("升级物理收据", error))?,
@@ -2159,11 +2928,6 @@ async fn commit_active_media_batch_in<'a>(
         ],
     )?;
     volume.sync_batch()?;
-    let actual_eod = if allow_body_admission {
-        Some(volume.confirm_drive_tail()?)
-    } else {
-        None
-    };
     let current = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
     if let [receipt] = receipts.as_slice() {
         catalog
@@ -2186,7 +2950,7 @@ async fn commit_active_media_batch_in<'a>(
                 previous,
                 current,
                 index_file_count(volume.index()),
-                actual_eod,
+                None,
             )
             .await
             .map_err(|error| catalog_error("登记已提交索引", error))?,
@@ -2262,22 +3026,7 @@ async fn stage_required_read_layouts<'a>(
 /// durable batch, index and page records rather than appending again.
 pub async fn publish_active_media_batch<'a>(
     catalog: &ManagedCatalog,
-    committed: ActiveMediaCommit<'a>,
-) -> Result<ActiveMediaCommit<'a>> {
-    publish_active_media_batch_in(catalog, committed, 1).await
-}
-
-pub(in crate::daemon) async fn publish_active_drive_media_batch<'a>(
-    catalog: &ManagedCatalog,
-    committed: ActiveMediaCommit<'a>,
-) -> Result<ActiveMediaCommit<'a>> {
-    publish_active_media_batch_in(catalog, committed, 4).await
-}
-
-async fn publish_active_media_batch_in<'a>(
-    catalog: &ManagedCatalog,
     mut committed: ActiveMediaCommit<'a>,
-    materialization_width: usize,
 ) -> Result<ActiveMediaCommit<'a>> {
     let current = ActiveIndexIdentity::from(committed.volume.verified_committed_index_construct()?);
     if current != committed.current {
@@ -2415,7 +3164,7 @@ async fn publish_active_media_batch_in<'a>(
                 ActiveFinalizationOutcome::AlreadyFinalized,
             ],
         )?;
-        materialize_published_page(files, materialization_width, |file| {
+        materialize_published_page(files, 1, |file| {
             catalog.materialize_published_active_file(
                 serial,
                 owner_epoch,
@@ -2797,7 +3546,7 @@ pub(crate) async fn fixture_segments(
         files: vec![prepared],
         physical_paths: HashMap::from([(intent.file_id, path)]),
     };
-    Box::pin(publish_active_drive_media_batch(c, commit))
+    Box::pin(publish_active_media_batch(c, commit))
         .await
         .unwrap();
     let mounted = LtfsVolume::mount(device).unwrap();

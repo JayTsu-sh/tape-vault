@@ -137,6 +137,10 @@ pub(super) async fn require_maintenance_drive_at(
         .await?
         .ok_or(CatalogError::Incomplete)?;
     require_original_mount(record, binding)?;
+    if !write_isolation::drive_eligible_at(tr, &binding.drive_serial, record.claim.node).await? {
+        return Err(CatalogError::OwnerFenced);
+    }
+    write_isolation::require_volume_at(tr, binding.volume).await?;
     match record.phase {
         Phase::Idle => {}
         Phase::Reading { volume } | Phase::Draining { volume } if volume == binding.volume => {}

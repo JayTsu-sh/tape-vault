@@ -307,6 +307,7 @@ impl Worker {
                                 upload: None,
                                 node_epoch: Some(task.request_epoch),
                                 rotate_writer: true,
+                                capacity_required: None,
                             }),
                         },
                         &drives,
@@ -349,6 +350,11 @@ impl Worker {
         let serial = &control.serial;
         let route = control.route;
         let id = placement.volume_id;
+        // A retained synchronous node plan must start from a settled legacy
+        // index boundary. Ordinary idle checkpoints intentionally preserve IP
+        // debt, so waiting for the periodic worker cannot make this task ready.
+        // Finish the original deferred proofs before admitting any node WRITE.
+        Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true)).await?;
         let key = active.claim.reservation();
         let _activity = permit.begin_device_activity(active.claim.round)?;
         let checked = Guard::new(&active.device, || {

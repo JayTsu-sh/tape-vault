@@ -3,8 +3,13 @@
 use crate::managed_catalog::{
     ActiveFileRequest, ActiveLibraryRoute, ManagedCatalog, PublishOutcome,
 };
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, Read};
+#[cfg(test)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -23,6 +28,7 @@ pub(super) struct DeferredUpload {
     pub body: PathBuf,
 }
 
+#[cfg(test)]
 pub(super) fn defer(scratch: &Path, request: &ActiveFileRequest, volume: Uuid) -> io::Result<()> {
     let path = upload_directory(scratch).join(request.operation_id.to_string());
     // Only the drive actor can mark a queued write that never entered a batch.
@@ -41,6 +47,7 @@ pub(super) fn defer(scratch: &Path, request: &ActiveFileRequest, volume: Uuid) -
 
 /// The sealed request must still be locally available. The drive actor
 /// checks FDB again on dequeue before admitting this original operation.
+#[cfg(test)]
 pub(super) async fn defer_unadmitted(
     catalog: &ManagedCatalog,
     route: ActiveLibraryRoute,
@@ -159,6 +166,7 @@ impl DriveSpool {
         })
     }
 }
+#[cfg(test)]
 fn reopen(scratch: &Path, request: &ActiveFileRequest) -> io::Result<File> {
     let path = upload_directory(scratch).join(request.operation_id.to_string());
     let manifest = File::open(path.join("request.json"))?;

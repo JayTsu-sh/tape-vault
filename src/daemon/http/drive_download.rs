@@ -11,7 +11,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::{download, json_reply as reply, with_permit};
 use crate::daemon::{
-    executor::{ExecRequest, ReadError},
+    executor::{DeviceActivityAdmission, DeviceCatalog, ExecRequest, ReadError},
     runtime::RuntimeContext,
 };
 
@@ -43,6 +43,7 @@ pub(super) fn held_file<P: Send + Unpin + 'static>(
 
 pub(super) async fn read_range_content(
     context: &Arc<RuntimeContext>,
+    control: Option<&DeviceCatalog>,
     path: &str,
     pool: uuid::Uuid,
     owner: &crate::managed_catalog::DriveReadOwner,
@@ -53,6 +54,7 @@ pub(super) async fn read_range_content(
     use crate::daemon::media_read::range::StreamReadRequest;
     stream_loaded_content(
         context,
+        control,
         owner,
         crate::daemon::executor::LoadedRead::File {
             path: path.into(),
@@ -69,6 +71,7 @@ pub(super) async fn read_range_content(
 
 pub(super) async fn stream_loaded_content(
     context: &Arc<RuntimeContext>,
+    control: Option<&DeviceCatalog>,
     owner: &crate::managed_catalog::DriveReadOwner,
     target: crate::daemon::executor::LoadedRead,
     request: crate::daemon::media_read::range::StreamReadRequest,
@@ -77,12 +80,17 @@ pub(super) async fn stream_loaded_content(
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Option<Response> {
     use crate::daemon::media_read::range::{RangeBody, RangeFrame, StreamReadRequest, pipe};
+    let admission = match admit_read(control, owner).await {
+        Ok(admission) => admission,
+        Err(error) => return Some(unavailable(&error.to_string())),
+    };
     let (output, mut receiver) = pipe(permit.clone(), context.wait_timeout);
     if context
         .exec
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .send(ExecRequest::FdbStreamLoaded {
+            admission,
             target,
             owner: (owner.claim.round, owner.volume),
             request,
@@ -138,11 +146,16 @@ pub(super) async fn stream_loaded_content(
 
 pub(super) async fn read_loaded_content<P: Send + Unpin + 'static>(
     drive: Arc<RuntimeContext>,
+    control: Option<&DeviceCatalog>,
     owner: crate::managed_catalog::DriveReadOwner,
     target: crate::daemon::executor::LoadedRead,
     range: Option<String>,
     permit: P,
 ) -> Response {
+    let admission = match admit_read(control, &owner).await {
+        Ok(admission) => admission,
+        Err(error) => return unavailable(&error.to_string()),
+    };
     let timeout = drive.wait_timeout;
     let pending = tokio::task::spawn_blocking(move || {
         let (reply, received) = std::sync::mpsc::channel();
@@ -151,6 +164,7 @@ pub(super) async fn read_loaded_content<P: Send + Unpin + 'static>(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .send(ExecRequest::ReadLoadedDrive {
+                admission,
                 round: owner.claim.round,
                 volume: owner.volume,
                 target,
@@ -165,6 +179,18 @@ pub(super) async fn read_loaded_content<P: Send + Unpin + 'static>(
         (result, permit)
     });
     read_completion(timeout, pending, range).await
+}
+
+async fn admit_read(
+    control: Option<&DeviceCatalog>,
+    owner: &crate::managed_catalog::DriveReadOwner,
+) -> crate::managed_catalog::Result<Option<DeviceActivityAdmission>> {
+    match control {
+        Some(control) => DeviceActivityAdmission::begin(control, owner)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
 }
 
 async fn read_completion<P: Send + Unpin + 'static>(
@@ -219,6 +245,7 @@ mod tests {
             };
             let response = read_loaded_content(
                 library,
+                None,
                 owner,
                 crate::daemon::executor::LoadedRead::File {
                     path: "/a".into(),

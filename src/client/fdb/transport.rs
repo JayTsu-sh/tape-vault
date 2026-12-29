@@ -431,7 +431,8 @@ async fn exchange(
     let discovery_unavailable = status == 503 && path == "/admin/libraries/discover";
     let transient_onboard = status == 503
         && (path == "/admin/libraries/discover"
-            || path.starts_with("/admin/libraries/") && path.ends_with("/onboarding"));
+            || path.starts_with("/admin/libraries/")
+                && (path.ends_with("/onboarding") || path.ends_with("/acquisition")));
     let writer_unavailable = status == 503
         && matches!(method, "POST" | "DELETE" | "PUT" | "PATCH")
         && (path.starts_with("/v1/fdb/nodes/")

@@ -9,12 +9,13 @@ use uuid::Uuid;
 
 mod attribute_objects;
 mod body_layouts;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+pub(crate) mod library_task_history;
+#[cfg(feature = "fdb")]
 pub(crate) use body_layouts::DeferredUploadDigests;
 pub(crate) use body_layouts::{
-    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_UPLOAD_DIGEST_BYTES,
-    RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums, UploadChunkDigests,
-    VerifiedExistingCopyLayout,
+    BodyLayout, CommittedLayoutSource, CopyLayoutBinding, MAX_DEFERRED_UPLOAD_BYTES,
+    MAX_UPLOAD_DIGEST_BYTES, RANGE_CHUNK_BYTES, RangeChecksumBuilder, RangeChecksums,
+    UploadChunkDigests, VerifiedExistingCopyLayout,
 };
 mod upload_receipts;
 pub use upload_receipts::{ActiveUploadReceipt, UploadReceiptOutcome};
@@ -23,11 +24,16 @@ mod object_metadata;
 pub use attributes::NodeAttributes;
 use attributes::{AttributeManifest, CHUNK_SIZE, INLINE_LIMIT, MAX_REPRESENTABLE};
 pub use object_metadata::ObjectMetadata;
+mod drive_qualification;
+pub use drive_qualification::{
+    DriveWriteQualification, PhysicalWriteEvidence, PhysicalWriteScope, WRITE_QUALIFICATION_PROFILE,
+};
 mod active_volume;
 pub use active_volume::{
     ActiveIndexIdentity, ActiveIndexOutcome, ActiveLoadedVolumeHead, ActiveRecoveryOutcome,
 };
 mod active_batch;
+mod target_reference;
 #[cfg(test)]
 pub(crate) use active_batch::GroupStageRouteConflict;
 pub use active_batch::{
@@ -68,12 +74,13 @@ mod device_claim;
 pub(crate) use device_claim::DeviceClaim;
 mod drive_ownership;
 mod volume_write_binding;
+mod write_isolation;
 pub(crate) use control::management::handoff::drive::{
     DeviceAcquireEvidence, DeviceAcquireWork, DeviceReleaseWork,
 };
 pub(crate) use control::management::moves::{
-    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, RejectedUnload, UnloadAdmission,
-    UnloadHold,
+    ChangerMove, DriveMoveRecovery, LegacyMoveReconciliation, OnboardHome, RejectedUnload,
+    UnloadAdmission, UnloadAdmissionOutcome, UnloadHold, UnloadObservation,
 };
 pub(crate) use control::management::shared_ie::{
     CleanupReason, DispatchPhase, DoorDecision, DoorPhase, DoorRequest, DoorScope,
@@ -84,14 +91,15 @@ pub(crate) use control::management::shared_ie::{
     SharedIeLayoutIntent, SharedIeObservation, StationTask,
 };
 pub(crate) use drive_ownership::recall::{
-    DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan, RecallRequest,
-    WriteRecall,
+    ChangerMoveIntent, DriveRecall, RecallCandidate, RecallCandidateKind, RecallPhase, RecallPlan,
+    RecallRequest, WriteRecall,
 };
 pub(crate) use drive_ownership::{
     DeviceFencePlan, DriveReadOwner, InitialPrMutation, InitialRegistrationUpdate,
     ReadCatalogFence, RecallMount,
 };
 pub(crate) use volume_write_binding::DriveAppendBoundary;
+pub(crate) use write_isolation::{WriteFault, WriteTransferEvidence};
 mod ee_internal;
 mod history;
 mod import_materialize;
@@ -131,14 +139,19 @@ pub use library_registry::{
 };
 mod requests;
 mod reservation;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(crate) use reservation::MAX_DEFERRED_GROUP_FILES;
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::shared_records;
 pub(crate) use reservation::{ActiveUploadProgress, BodyAppendAdmission};
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(crate) use reservation::{
-    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
-    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+    DeferredBodyRecovery, DeferredManifestFormat, PendingWriterBody, PreparedDeferredMember,
+    PublishedDeferredGroup, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
+    SettledDeferredCheckpoint,
 };
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+#[cfg(feature = "fdb")]
+pub(crate) use reservation::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
 mod retired_nodes;
 mod upload;
 pub use upload::ActiveUploadSpec;
@@ -285,6 +298,10 @@ pub enum CatalogError {
     LogicalInventoryBlocked(String),
     #[error("带库存在未结清操作: {0:?}")]
     LibraryHandoffBusy(Vec<Uuid>),
+    #[error("交还目标或多副本影响已改变，请重新预览")]
+    ReleasePreviewChanged,
+    #[error("交还核验尝试 {0} 尚未结清")]
+    ReleaseProofAttemptUnresolved(Uuid),
     #[error("管理任务队列已满，请稍后重试")]
     ManagementQueueFull,
     #[error("池正在接入介质，目录暂不可用")]
@@ -319,15 +336,22 @@ impl CatalogError {
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
 
-/// Public paths are relative to a pool's virtual root. Pool IDs are never
-/// written as physical LTFS directory components.
-pub fn pool_catalog_path(pool: Uuid, path: &[u8]) -> Result<Vec<u8>> {
-    if pool.is_nil()
-        || path.len() > MAX_POOL_PATH_BYTES
+pub(crate) fn validate_pool_relative_path(path: &[u8]) -> Result<()> {
+    if path.len() > MAX_POOL_PATH_BYTES
         || lookup::path_components(path)?.len() >= usize::from(MAX_DEPTH)
     {
         return Err(CatalogError::Invalid("池或池内路径无效"));
     }
+    Ok(())
+}
+
+/// Public paths are relative to a pool's virtual root. Pool IDs are never
+/// written as physical LTFS directory components.
+pub fn pool_catalog_path(pool: Uuid, path: &[u8]) -> Result<Vec<u8>> {
+    if pool.is_nil() {
+        return Err(CatalogError::Invalid("池或池内路径无效"));
+    }
+    validate_pool_relative_path(path)?;
     let mut full = format!("/{pool}").into_bytes();
     if path != b"/" {
         full.extend_from_slice(path);
@@ -1122,7 +1146,7 @@ impl ManagedCatalog {
         let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
             == Some(&[NamespaceState::Active as u8][..]);
         let published = if active {
-            lookup::published_file_receipt_at(&tr, namespace, id).await?
+            lookup::published_file_at(&tr, namespace, id).await?
         } else {
             None
         };
@@ -1137,16 +1161,32 @@ impl ManagedCatalog {
             }
             return Ok(None);
         }
-        if let Some((locator, receipt, _)) = published {
-            let attributes = active_batch::prepared_attributes_at(&tr, locator.batch_id, &receipt)
-                .await?
-                .ok_or(CatalogError::Corrupt("已发布活动 inode 缺少属性"))?;
+        if let Some(published) = published {
+            let (parent, name, attributes) = match published {
+                lookup::PublishedFile::S4(locator, receipt) => {
+                    let attributes =
+                        active_batch::prepared_attributes_at(&tr, locator.batch_id, &receipt)
+                            .await?
+                            .ok_or(CatalogError::Corrupt("已发布活动 inode 缺少属性"))?;
+                    (receipt.parent, receipt.name, attributes)
+                }
+                lookup::PublishedFile::Paged(member) => {
+                    let ResolvedPath::File {
+                        attributes: Some(attributes),
+                        ..
+                    } = member.metadata
+                    else {
+                        return Err(CatalogError::Corrupt("分页原 inode 缺少属性"));
+                    };
+                    (member.receipt.parent, member.receipt.name, attributes)
+                }
+            };
             drop(tr);
             return Ok(Some(Node {
                 kind: NodeKind::File,
                 directory_version: None,
-                parent: receipt.parent,
-                name: receipt.name,
+                parent,
+                name,
                 attributes: Some(self.hydrate_attributes(namespace, attributes).await?),
             }));
         }
@@ -1827,7 +1867,7 @@ impl ManagedCatalog {
         let active = tr.get(&namespace_key(namespace), true).await?.as_deref()
             == Some(&[NamespaceState::Active as u8][..]);
         let published = if active {
-            lookup::published_file_receipt_at(&tr, namespace, file_id).await?
+            lookup::published_file_at(&tr, namespace, file_id).await?
         } else {
             None
         };
@@ -1841,8 +1881,16 @@ impl ManagedCatalog {
             }
             return Ok(None);
         }
-        if let Some((_, receipt, _)) = published {
-            return lookup::candidate_head(&receipt).map(Some);
+        if let Some(published) = published {
+            return match published {
+                lookup::PublishedFile::S4(_, receipt) => lookup::candidate_head(&receipt).map(Some),
+                lookup::PublishedFile::Paged(member) => {
+                    let ResolvedPath::File { head, .. } = member.metadata else {
+                        return Err(CatalogError::Corrupt("分页原 inode 缺少文件 head"));
+                    };
+                    Ok(Some(head))
+                }
+            };
         }
         let value = tr.get(&head_key(namespace, file_id), true).await?;
         value.map(|bytes| decode_head(&bytes)).transpose()
@@ -1862,12 +1910,32 @@ impl ManagedCatalog {
         require_namespace_readable(&tr, namespace).await?;
         if tr.get(&namespace_key(namespace), true).await?.as_deref()
             == Some(&[NamespaceState::Active as u8][..])
-            && let Some((_, receipt, _)) =
-                lookup::published_file_receipt_at(&tr, namespace, file_id).await?
-            && receipt.copy_id == copy_id
+            && let Some(published) = lookup::published_file_at(&tr, namespace, file_id).await?
         {
-            let head = lookup::candidate_head(&receipt)?;
-            return Ok(Some(lookup::candidate_copy(&receipt, head.version)));
+            match published {
+                lookup::PublishedFile::S4(_, receipt) if receipt.copy_id == copy_id => {
+                    let head = lookup::candidate_head(&receipt)?;
+                    return Ok(Some(lookup::candidate_copy(&receipt, head.version)));
+                }
+                lookup::PublishedFile::Paged(member) => {
+                    let ResolvedPath::File { head, copy, .. } = member.metadata else {
+                        return Err(CatalogError::Corrupt("分页原 inode 缺少物理副本"));
+                    };
+                    if head.copy_id == copy_id {
+                        return Ok(Some(*copy));
+                    }
+                    // A live typed original admits only a new file.
+                    if tr
+                        .get(&copy_key(namespace, file_id, copy_id), true)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(CatalogError::Corrupt("分页原新文件存在额外物理副本"));
+                    }
+                    return Ok(None);
+                }
+                _ => {}
+            }
         }
         let value = tr.get(&copy_key(namespace, file_id, copy_id), true).await?;
         let copy = match value.as_deref().map(decode_stored_copy).transpose()? {
@@ -1890,7 +1958,16 @@ impl ManagedCatalog {
             None => None,
         };
         if let Some(copy) = &copy {
-            lookup::require_serving_copy_at(&tr, namespace, copy).await?;
+            if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+                // This direct catalog reader must use the immutable original
+                // deferred source: its copy has no ordinary index generation.
+                let source =
+                    reservation::deferred_body_source_at(&tr, namespace, file_id, copy_id, copy)
+                        .await?;
+                lookup::verify_deferred_body_baseline_at(&tr, &source).await?;
+            } else {
+                lookup::require_serving_copy_at(&tr, namespace, copy).await?;
+            }
         }
         Ok(copy)
     }

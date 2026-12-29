@@ -392,6 +392,7 @@ mod tests {
             let (output, receiver) = pipe(permit, Duration::from_secs(30));
             (
                 ExecRequest::FdbStreamLoaded {
+                    admission: None,
                     target: LoadedRead::File {
                         path: name.into(),
                         pool,

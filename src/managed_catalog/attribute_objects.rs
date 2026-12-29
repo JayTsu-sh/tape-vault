@@ -339,7 +339,7 @@ impl ManagedCatalog {
     ) -> Result<bool> {
         let tr = self.db.create_trx()?;
         require_namespace_readable(&tr, namespace).await?;
-        let published = lookup::published_file_receipt_at(&tr, namespace, id).await?;
+        let published = lookup::published_file_at(&tr, namespace, id).await?;
         let raw = tr.get(&node_key(namespace, id), true).await?;
         if let Some(bytes) = raw.as_deref()
             && retired_nodes::from_node_record(namespace, id, bytes)?.is_some()
@@ -353,13 +353,22 @@ impl ManagedCatalog {
             }
             return Ok(false);
         }
-        let attributes = if let Some((locator, receipt, _)) = published {
-            active_batch::prepared_attributes_at(&tr, locator.batch_id, &receipt).await?
-        } else {
-            let Some(raw) = raw else {
-                return Ok(false);
-            };
-            decode_node(&raw)?.attributes
+        let attributes = match published {
+            Some(lookup::PublishedFile::S4(locator, receipt)) => {
+                active_batch::prepared_attributes_at(&tr, locator.batch_id, &receipt).await?
+            }
+            Some(lookup::PublishedFile::Paged(member)) => {
+                let ResolvedPath::File { attributes, .. } = member.metadata else {
+                    return Err(CatalogError::Corrupt("分页原 inode 缺少属性"));
+                };
+                attributes
+            }
+            None => {
+                let Some(raw) = raw else {
+                    return Ok(false);
+                };
+                decode_node(&raw)?.attributes
+            }
         };
         drop(tr);
         let Some(attributes) = attributes else {

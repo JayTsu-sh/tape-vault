@@ -587,6 +587,13 @@ pub(in crate::managed_catalog) async fn require_data_writable(
     serial: &str,
     barcode: &str,
 ) -> Result<()> {
+    if let Some(volume) = ManagedCatalog::verified_assignment(tr, serial, barcode)
+        .await?
+        .filter(|a| a.namespace == ns)
+        .and_then(|a| a.volume_id)
+    {
+        write_isolation::require_volume_at(tr, volume).await?;
+    }
     if read_at(tr, ns, serial, barcode)
         .await?
         .is_some_and(|r| !r.data_write_allowed())

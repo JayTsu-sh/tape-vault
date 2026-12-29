@@ -3,9 +3,14 @@ use super::*;
 use crate::managed_catalog::DeviceClaim;
 use crate::managed_catalog::drive_ownership::recall::{pending, ready_changer_at};
 mod drive;
-pub(crate) use drive::{DriveMoveRecovery, RejectedUnload, UnloadAdmission, UnloadHold};
+pub(crate) use drive::{
+    DriveMoveRecovery, RejectedUnload, UnloadAdmission, UnloadAdmissionOutcome, UnloadHold,
+    UnloadObservation,
+};
 mod legacy_reconciliation;
 pub(crate) use legacy_reconciliation::LegacyMoveReconciliation;
+pub(in crate::managed_catalog::control) mod onboard_homes;
+pub(crate) use onboard_homes::OnboardHome;
 mod plan;
 pub(in crate::managed_catalog) use drive::require_move_drive_record;
 pub(super) use drive::require_prepare_at;
@@ -105,6 +110,16 @@ fn require_request(
     }
     Ok(())
 }
+
+fn unscoped_home_request(request: &ManagementRequest) -> bool {
+    let change = &request.value()["change"];
+    change["kind"] == "media-move"
+        && change["destination"] == "homeslot"
+        && change["pool"].is_null()
+        && change["volume"].is_null()
+        && change["revision"].is_null()
+        && request.logical_library().is_none()
+}
 async fn original(tr: &Transaction, serial: &str, request: &ManagementRequest) -> Result<Value> {
     let task = read_task_at(
         tr,
@@ -120,6 +135,47 @@ async fn original(tr: &Transaction, serial: &str, request: &ManagementRequest) -
     }
     Ok(task)
 }
+/// A timed-out probe is never evidence that this MOVE ran or succeeded.
+pub(in crate::managed_catalog) async fn matches_interrupted_move(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    prior: DeviceClaim,
+    intent: crate::managed_catalog::ChangerMoveIntent,
+    command: Uuid,
+) -> Result<bool> {
+    let Some(task) = pending_at(tr, ns, serial).await? else {
+        return Ok(false);
+    };
+    matching_checkpoint(&task, prior, intent, command)
+}
+
+fn matching_checkpoint(
+    task: &Value,
+    prior: DeviceClaim,
+    intent: crate::managed_catalog::ChangerMoveIntent,
+    command: Uuid,
+) -> Result<bool> {
+    if task["request"]["change"]["kind"] != "media-move"
+        || task["owner_epoch"] != prior.round
+        || task["status"] != "running"
+    {
+        return Ok(false);
+    }
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
+    Ok(request.operation() == intent.operation
+        && intent.command == Some(command)
+        && (execution.plan.source.kind != MoveLocationKind::Drive || execution.unload_settled())
+        && execution.phase == MovePhase::Moving
+        && execution.command == Some(command)
+        && execution.unissued_move.is_none()
+        && !execution.cancel_requested
+        && execution.error.is_none()
+        && execution.plan.source.address == intent.source
+        && execution.plan.destination.address == intent.destination)
+}
+
 pub(in crate::managed_catalog::control) async fn pending_at(
     tr: &Transaction,
     ns: Uuid,
@@ -239,7 +295,7 @@ pub(in crate::managed_catalog::control) async fn home_claims_in(
         return Ok(Vec::new());
     }
     let prefix = home_prefix(ns, serial);
-    let mut claims = Vec::new();
+    let mut claims = onboard_homes::claims_in(tr, ns, serial, slots).await?;
     let mut after = None;
     loop {
         let page = read_page(tr, &prefix, after.as_deref(), 100, false).await?;
@@ -559,6 +615,30 @@ async fn require_move_scope(
     request: &ManagementRequest,
     plan: &MovePlan,
 ) -> Result<()> {
+    let physical_home = unscoped_home_request(request);
+    if physical_home
+        && let Some(home) = onboard_homes::home_at(tr, ns, serial, &plan.barcode).await?
+        && !home.matches_plan(plan)
+    {
+        return Err(CatalogError::Invalid(
+            "归槽计划与纳管时指派的原驱动器或槽位不符",
+        ));
+    }
+    if physical_home && logical_libraries::logical_business_enabled_at(tr, serial).await? {
+        let source = plan
+            .source
+            .drive_serial
+            .as_deref()
+            .ok_or(CatalogError::Invalid(
+                "物理库归槽只适用于未划分的有带驱动器",
+            ))?;
+        if plan.destination.kind != MoveLocationKind::Storage {
+            return Err(CatalogError::Invalid("物理库归槽必须指向可信存储槽"));
+        }
+        drive::require_unassigned_loaded(tr, ns, serial, source).await?;
+        return logical_libraries::recheck_unclaimed_drive_return_at(tr, ns, serial, request, plan)
+            .await;
+    }
     logical_libraries::recheck_mechanical_locations(
         tr,
         ns,
@@ -775,6 +855,7 @@ pub(crate) struct ChangerMove {
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) execution: Option<MoveExecution>,
     pub(crate) home: Option<MovePlan>,
+    pub(crate) onboard_home: Option<OnboardHome>,
     pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
     pub(crate) shared_ie_addresses: Vec<u16>,
 }
@@ -791,6 +872,29 @@ enum MoveObservation<'a> {
         placements: Option<&'a std::collections::BTreeMap<u16, [u8; 24]>>,
         arrival: Option<Uuid>,
     },
+}
+
+pub(in crate::managed_catalog) async fn queued_move_identity(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Option<(u64, Uuid)>> {
+    Ok(rescan::queued_changer_task_at(tr, ns, serial, "media-move")
+        .await?
+        .map(|(request, _)| (request.epoch(), request.operation())))
+}
+
+pub(in crate::managed_catalog) async fn move_still_queued(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    epoch: u64,
+    operation: Uuid,
+) -> Result<bool> {
+    Ok(tr
+        .get(&identity_key(ns, serial, b'q', epoch, operation), false)
+        .await?
+        .is_some())
 }
 
 impl ManagedCatalog {
@@ -835,15 +939,32 @@ impl ManagedCatalog {
                         }
                         selected_pool::require_tape_available(&tr, ns, serial, barcode).await?;
                         require_command_assignment_at(&tr, ns, serial, request, None).await?;
-                        logical_libraries::require_business_scope_at(
-                            &tr,
-                            ns,
-                            serial,
-                            request.logical_library(),
-                        )
-                        .await?;
-                        logical_libraries::mechanical_resources_at(&tr, ns, serial, request)
+                        if unscoped_home_request(request)
+                            && logical_libraries::logical_business_enabled_at(&tr, serial).await?
+                        {
+                            let drive = library_observations::current_loaded_drive_at(
+                                &tr, ns, serial, barcode,
+                            )
+                            .await?
+                            .ok_or(CatalogError::Invalid("当前库存没有确认磁带位于驱动器"))?;
+                            drive::require_unassigned_loaded(&tr, ns, serial, &drive).await?;
+                            if logical_libraries::drive_library_at(&tr, ns, serial, &drive)
+                                .await?
+                                .is_some()
+                            {
+                                return Err(CatalogError::Invalid("驱动器已划分，须指定逻辑带库"));
+                            }
+                        } else {
+                            logical_libraries::require_business_scope_at(
+                                &tr,
+                                ns,
+                                serial,
+                                request.logical_library(),
+                            )
                             .await?;
+                            logical_libraries::mechanical_resources_at(&tr, ns, serial, request)
+                                .await?;
+                        }
                         enqueue_at(&tr, serial, request).await
                     }
                     .await
@@ -872,6 +993,11 @@ impl ManagedCatalog {
             let request = ManagementRequest::parse(task["request"].clone())?;
             let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
             let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+            let onboard_home = if unscoped_home_request(&request) {
+                onboard_homes::home_at(&tr, ns, serial, &execution.plan.barcode).await?
+            } else {
+                None
+            };
             let recall_mount = if execution.unload_settled() {
                 drive::settled_owner_at(&tr, ns, serial, &execution)
                     .await?
@@ -889,6 +1015,7 @@ impl ManagedCatalog {
                 drive_return,
                 execution: Some(execution),
                 home: None,
+                onboard_home,
                 resources: None,
                 shared_ie_addresses: Vec::new(),
             }));
@@ -908,8 +1035,18 @@ impl ManagedCatalog {
             .as_str()
             .expect("barcode");
         let home = home_at(&tr, ns, serial, barcode).await?;
-        let resources =
-            logical_libraries::mechanical_resources_at(&tr, ns, serial, &request).await?;
+        let onboard_home = if unscoped_home_request(&request) {
+            onboard_homes::home_at(&tr, ns, serial, barcode).await?
+        } else {
+            None
+        };
+        let resources = if unscoped_home_request(&request) {
+            // First planning still captures fresh inventory. The preparation
+            // transaction rechecks the exact drive and home resource claims.
+            None
+        } else {
+            logical_libraries::mechanical_resources_at(&tr, ns, serial, &request).await?
+        };
         let shared_ie_addresses = shared_ie::configured_ie_at(&tr, serial).await?;
         let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
         Ok(Some(ChangerMove {
@@ -919,6 +1056,7 @@ impl ManagedCatalog {
             drive_return,
             execution: None,
             home,
+            onboard_home,
             resources,
             shared_ie_addresses,
         }))
@@ -1769,13 +1907,23 @@ impl ManagedCatalog {
                         if matches!(authority, MoveAuthority::Changer(_))
                             && execution.plan.source.kind == MoveLocationKind::Drive
                         {
-                            if let Some(mount)=drive::settled_owner_at(&tr,ns,serial,&execution).await?.recall_mount
+                            let record = drive::settled_owner_at(&tr, ns, serial, &execution).await?;
+                            if let Some(mount) = record.recall_mount
                                 && (mount.address!=plan.source.address ||
                                     mount.identity.is_some_and(|id| !matches!(sample,MoveObservation::Changer{arrival:Some(actual),..} if id==actual)))
                             {
                                 return Err(CatalogError::Invalid("归槽到位实物与原召回装载不符"));
                             }
                             drive::settle_source_at(&tr, ns, serial, &execution).await?;
+                            if unscoped_home_request(request)
+                                && record.phase == crate::managed_catalog::drive_ownership::Phase::UnassignedLoaded
+                            {
+                                // Arrival in storage replaces the original drive home.
+                                // Keeping the move's reservation would block allocating
+                                // this unassigned tape and storage slot to a logical library.
+                                clear_home_at(&tr, ns, serial, &plan.barcode);
+                                onboard_homes::release_at(&tr, ns, serial, plan).await?;
+                            }
                         }
                         task["status"] = json!("succeeded");
                         task["result"] = result;

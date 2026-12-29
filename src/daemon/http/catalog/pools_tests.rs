@@ -87,7 +87,7 @@ fn native_pool_discovery_uses_physical_scope_before_logical_activation() {
             )])),
             discover_replica_member_routes: false,
             owner: None,
-            upload_budget: None, notify_streams: Arc::new(Semaphore::new(1)),
+            upload_budget: None, range_uploads: Default::default(), notify_streams: Arc::new(Semaphore::new(1)),
             notify_requests: Arc::new(Semaphore::new(1)), admin_requests: Arc::new(Semaphore::new(32)),
         });
         let (address, server) = serve(ctx).await;
@@ -278,6 +278,7 @@ async fn replicated_pool_publishes_two_physical_members_together_and_replays() {
             requests: Arc::new(Semaphore::new(1)),
         }),
         upload_budget: None,
+        range_uploads: Default::default(),
         notify_streams: Arc::new(Semaphore::new(1)),
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),

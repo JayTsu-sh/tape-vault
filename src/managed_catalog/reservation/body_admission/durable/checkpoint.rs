@@ -1,8 +1,5 @@
 //! Experimental immutable Full checkpoint plan for one published original body.
-use super::debt::{
-    IndexDebt, load_ordered_group, ordered_source_proof, recover_ordered_members,
-    require_same_group,
-};
+use super::debt::{IndexDebt, checkpoint_common, require_same_group};
 use super::*;
 use crate::ltfs::volume::{
     CommittedIndexConstruct, DeferredCheckpointDescription, DeferredIncrementalProof,
@@ -10,8 +7,13 @@ use crate::ltfs::volume::{
 };
 use crate::scsi::reservation::ReservationKey;
 
+mod interrupted;
 mod ip_maintenance;
-pub(in crate::managed_catalog) use ip_maintenance::require_deferred_maintenance_history_at;
+pub(in crate::managed_catalog) use ip_maintenance::shared_ip_catchup_description_at;
+pub(in crate::managed_catalog) use ip_maintenance::{
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
+    require_deferred_maintenance_history_at,
+};
 
 const SUBTYPE: u8 = 13;
 const DOMAIN: &[u8] = b"tape-rs/deferred-full-checkpoint/2";
@@ -25,6 +27,16 @@ pub(crate) struct SealedDeferredCheckpoint {
 }
 
 impl SealedDeferredCheckpoint {
+    pub(in crate::managed_catalog) fn from_shared_issue(
+        prepared: PreparedDeferredCheckpoint,
+    ) -> Self {
+        Self { prepared }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(prepared: PreparedDeferredCheckpoint) -> Self {
+        Self { prepared }
+    }
+
     pub(crate) fn prepared(&self) -> &PreparedDeferredCheckpoint {
         &self.prepared
     }
@@ -37,6 +49,15 @@ pub(crate) struct RecordedDeferredCheckpoint {
     reservation: ReservationKey,
 }
 impl RecordedDeferredCheckpoint {
+    pub(in crate::managed_catalog) fn from_shared_issue(
+        description: DeferredCheckpointDescription,
+        reservation: ReservationKey,
+    ) -> Self {
+        Self {
+            description,
+            reservation,
+        }
+    }
     pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
         &self.description
     }
@@ -62,6 +83,15 @@ pub(crate) struct SettledDeferredCheckpoint {
     reservation: ReservationKey,
 }
 impl SettledDeferredCheckpoint {
+    pub(in crate::managed_catalog) fn from_shared_settlement(
+        description: DeferredCheckpointDescription,
+        reservation: ReservationKey,
+    ) -> Self {
+        Self {
+            description,
+            reservation,
+        }
+    }
     pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
         &self.description
     }
@@ -84,6 +114,40 @@ fn key_for(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, SUBTYPE)
 }
 
+/// A sealed original plan (or issued/settled typed marker) blocks routing
+/// another ordinary append; the existing physical recovery owns the lane.
+pub(in crate::managed_catalog::reservation::body_admission) async fn original_checkpoint_exists_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<bool> {
+    let (plan, issue, settled) = futures_util::try_join!(
+        tr.get(&key_for(intent), false),
+        tr.get(&typed_checkpoint::issue_key(intent), false),
+        tr.get(&typed_checkpoint::settled_key(intent), false),
+    )?;
+    Ok(plan.is_some() || issue.is_some() || settled.is_some())
+}
+
+/// No physical checkpoint phase may precede a complete original registration.
+pub(super) async fn require_no_unregistered_checkpoint_at(
+    tr: &Transaction,
+    intent: &ActiveFileIntent,
+) -> Result<()> {
+    if original_checkpoint_exists_at(tr, intent).await?
+        || tr
+            .get(&typed_checkpoint::common_settlement_key(intent), false)
+            .await?
+            .is_some()
+        || tr
+            .get(&typed_checkpoint::scalable::cursor_key(intent), false)
+            .await?
+            .is_some()
+    {
+        return Err(CatalogError::Corrupt("未登记分页正文出现原检查点证据"));
+    }
+    Ok(())
+}
+
 fn member_refs(
     members: &[(DurableBodyEvidence, IndexDebt)],
 ) -> Vec<(&DurableBodyEvidence, &IndexDebt)> {
@@ -100,13 +164,13 @@ fn validate_plan(
     let (first, _) = members.first().ok_or(CatalogError::Incomplete)?;
     let (last, debt) = members.last().ok_or(CatalogError::Incomplete)?;
     let original = &first.admission;
-    let proof = ordered_source_proof(&member_refs(members))?;
+    let proof = checkpoint_common::source_proof(&member_refs(members))?;
     if plan.source_proof != proof
         || plan.after_view != debt.after_view
         || ActiveIndexIdentity::from(plan.base) != original.index
         || plan.dp.volume_uuid != original.index.volume_uuid
-        || (plan.dp.incremental == plan.updates_ip())
-        || (plan.dp.incremental != plan.incremental_proof.is_some())
+        || (plan.dp.incremental && plan.updates_ip())
+        || (!plan.updates_ip() != plan.incremental_proof.is_some())
         || plan.dp.sha256 == [0; 32]
         || plan.body_end != last.admission.end_block
         || plan.dp.location.partition != original.partition
@@ -147,7 +211,45 @@ fn encode(
 ) -> Result<Vec<u8>> {
     validate_plan(members, plan)?;
     let evidence = &members[0].0;
-    let mut payload = vec![if plan.dp.incremental { 3 } else { 2 }];
+    let ordinary_version = if plan.dp.incremental {
+        3
+    } else if plan.updates_ip() {
+        2
+    } else {
+        4
+    };
+    let group_count = checkpoint_common::groups(members).count();
+    let version = if evidence.admission.paged_visibility {
+        if !matches!(ordinary_version, 2 | 4)
+            || !matches!(group_count, 1 | 2)
+            || members
+                .iter()
+                .any(|(member, _)| !member.admission.paged_visibility)
+        {
+            // The controlled common settlement verifies all rows and their
+            // original claims in one bounded transaction. Larger prefixes
+            // require the separately sealed, bounded retirement protocol.
+            return Err(CatalogError::Invalid("分页原检查点前缀超出已验证结清范围"));
+        }
+        match (group_count, plan.updates_ip()) {
+            (1, true) => typed_checkpoint::VERSION,
+            (1, false) => typed_checkpoint::DP_ONLY_VERSION,
+            (2, true) => typed_checkpoint::COMMON_VERSION,
+            (2, false) => typed_checkpoint::COMMON_DP_ONLY_VERSION,
+            _ => unreachable!("validated typed prefix count"),
+        }
+    } else {
+        ordinary_version + if group_count == 2 { 3 } else { 0 }
+    };
+    Ok(encode_raw_plan(&evidence.admission.original, version, plan))
+}
+
+fn encode_raw_plan(
+    leader: &ActiveFileIntent,
+    version: u8,
+    plan: &DeferredCheckpointDescription,
+) -> Vec<u8> {
+    let mut payload = vec![version];
     payload.extend_from_slice(&plan.source_proof);
     active_volume::encode_index(&mut payload, plan.base.into());
     active_volume::encode_index(&mut payload, plan.dp.into());
@@ -162,11 +264,11 @@ fn encode(
     }
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
-    hash.update(key_for(&evidence.admission.original));
+    hash.update(key_for(leader));
     hash.update(&payload);
     let mut raw = hash.finalize().to_vec();
     raw.extend_from_slice(&payload);
-    Ok(raw)
+    raw
 }
 
 fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
@@ -180,7 +282,22 @@ fn committed(identity: ActiveIndexIdentity) -> CommittedIndexConstruct {
 }
 
 fn valid_plan_encoding(raw: &[u8]) -> bool {
-    matches!((raw.len(), raw.get(32)), (267, Some(2)) | (379, Some(3)))
+    if matches!(
+        (raw.len(), raw.get(32)),
+        (
+            267,
+            Some(&typed_checkpoint::VERSION | &typed_checkpoint::COMMON_VERSION)
+        ) | (
+            379,
+            Some(&typed_checkpoint::DP_ONLY_VERSION | &typed_checkpoint::COMMON_DP_ONLY_VERSION)
+        )
+    ) {
+        return true;
+    }
+    matches!(
+        (raw.len(), raw.get(32)),
+        (267, Some(2 | 5)) | (379, Some(3 | 4 | 6 | 7))
+    )
 }
 
 fn decode(
@@ -188,18 +305,33 @@ fn decode(
     raw: &[u8],
 ) -> Result<DeferredCheckpointDescription> {
     let evidence = &members.first().ok_or(CatalogError::Incomplete)?.0;
+    let plan = parse_raw_plan(&evidence.admission.original, raw)?;
+    if encode(members, &plan)? != raw {
+        return Err(CatalogError::Corrupt("原延迟索引检查点计划无效"));
+    }
+    Ok(plan)
+}
+
+fn parse_raw_plan(leader: &ActiveFileIntent, raw: &[u8]) -> Result<DeferredCheckpointDescription> {
     let corrupt = || CatalogError::Corrupt("原延迟索引检查点计划无效");
     // 32-byte digest + version + source proof + two 50-byte identities +
     // IP digest + ending block + canonical 30-byte LTFS UTC timestamp.
     if !valid_plan_encoding(raw) {
         return Err(corrupt());
     }
-    let volume = evidence.receipt.volume_id;
+    let volume = leader.volume_id;
     let plan = DeferredCheckpointDescription {
         base: committed(active_volume::decode_index(volume, &raw[65..115])?),
         dp: committed(active_volume::decode_index(volume, &raw[115..165])?),
         ip_sha256: raw[165..197].try_into().expect("fixed IP digest"),
-        incremental_proof: if raw[32] == 3 {
+        incremental_proof: if matches!(
+            raw[32],
+            3 | 4
+                | 6
+                | 7
+                | typed_checkpoint::DP_ONLY_VERSION
+                | typed_checkpoint::COMMON_DP_ONLY_VERSION
+        ) {
             Some(DeferredIncrementalProof {
                 retained_ip: committed(active_volume::decode_index(volume, &raw[267..317])?),
                 materialized_sha256: raw[317..349].try_into().expect("fixed materialized digest"),
@@ -217,9 +349,6 @@ fn decode(
         source_proof: raw[33..65].try_into().expect("fixed source proof"),
         after_view: raw[235..267].try_into().expect("fixed recovered view"),
     };
-    if encode(members, &plan)? != raw {
-        return Err(corrupt());
-    }
     Ok(plan)
 }
 
@@ -230,6 +359,7 @@ async fn require_member_at(
     route: ActiveLibraryRoute,
     writer_epoch: u64,
     reservation: ReservationKey,
+    window: RequestWindow,
 ) -> Result<()> {
     let intent = &evidence.admission.original;
     let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
@@ -259,7 +389,7 @@ async fn require_member_at(
         return Err(CatalogError::Corrupt("原延迟索引检查点预约或卷范围缺失"));
     }
     require_available(tr, intent, Some(&evidence.admission), true).await?;
-    require_published_at(tr, evidence, debt, ns).await
+    require_published_at(tr, evidence, debt, ns, Some(window)).await
 }
 
 async fn require_at(
@@ -269,21 +399,40 @@ async fn require_at(
     writer_epoch: u64,
     reservation: ReservationKey,
 ) -> Result<()> {
-    ordered_source_proof(&member_refs(members))?;
+    checkpoint_common::source_proof(&member_refs(members))?;
     if members[0].0.admission.is_grouped() {
-        super::super::require_exact_group_at(
-            tr,
-            &members
-                .iter()
-                .map(|(evidence, _)| &evidence.admission)
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let groups = checkpoint_common::groups(members)
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|(evidence, _)| &evidence.admission)
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        super::super::require_checkpoint_groups_at(tr, &groups).await?;
     }
+    let window = requests::window(tr, members[0].0.receipt.namespace).await?;
     for (evidence, debt) in members {
-        require_member_at(tr, evidence, debt, route, writer_epoch, reservation).await?;
+        require_member_at(tr, evidence, debt, route, writer_epoch, reservation, window).await?;
     }
     Ok(())
+}
+
+async fn group_published_at(
+    tr: &Transaction,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<bool> {
+    let mut count = 0;
+    for (evidence, debt) in members {
+        let source = DeferredBodySource::from_evidence(evidence, debt)?;
+        if tr.get(&source.publication_key(), false).await?.is_some() {
+            count += 1;
+        }
+    }
+    if count != 0 && count != members.len() {
+        return Err(CatalogError::Corrupt("原延迟正文组仅发布部分成员"));
+    }
+    Ok(count == members.len())
 }
 
 async fn require_recovered_group_at(
@@ -293,21 +442,31 @@ async fn require_recovered_group_at(
     epoch: u64,
     reservation: ReservationKey,
 ) -> Result<()> {
-    ordered_source_proof(&member_refs(members))?;
+    checkpoint_common::source_proof(&member_refs(members))?;
     if members[0].0.admission.is_grouped() {
-        super::super::require_exact_group_at(
-            tr,
-            &members
-                .iter()
-                .map(|(evidence, _)| &evidence.admission)
-                .collect::<Vec<_>>(),
-        )
-        .await?;
+        let groups = checkpoint_common::groups(members)
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|(evidence, _)| &evidence.admission)
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        super::super::require_checkpoint_groups_at(tr, &groups).await?;
     }
-    for (evidence, _) in members {
-        evidence
-            .require_recovered_registration_at(tr, route, epoch, reservation)
-            .await?;
+    let window = requests::window(tr, members[0].0.receipt.namespace).await?;
+    for group in checkpoint_common::groups(members) {
+        if group_published_at(tr, group).await? {
+            for (evidence, debt) in group {
+                require_member_at(tr, evidence, debt, route, epoch, reservation, window).await?;
+            }
+        } else {
+            for (evidence, _) in group {
+                evidence
+                    .require_recovered_registration_at(tr, route, epoch, reservation)
+                    .await?;
+            }
+        }
     }
     Ok(())
 }
@@ -317,7 +476,10 @@ pub(super) async fn require_published_at(
     evidence: &DurableBodyEvidence,
     debt: &IndexDebt,
     ns: Uuid,
+    live_window: Option<RequestWindow>,
 ) -> Result<()> {
+    #[cfg(test)]
+    super::debt::directory_overlay::count_member_validation();
     let source = DeferredBodySource::from_evidence(evidence, debt)?;
     let copy = source.copy()?;
     if tr
@@ -354,7 +516,7 @@ pub(super) async fn require_published_at(
     if decode_copy(&raw_copy)? != copy {
         return Err(CatalogError::Corrupt("原延迟索引检查点副本不同"));
     }
-    lookup::deferred_serving_source_at(
+    let (placement, _, _) = lookup::deferred_serving_source_at(
         tr,
         ns,
         source.receipt.file_id,
@@ -362,26 +524,39 @@ pub(super) async fn require_published_at(
         &copy,
     )
     .await?;
-    let binding = body_layouts::binding_at(tr, ns, source.receipt.file_id, source.receipt.copy_id)
-        .await?
-        .ok_or(CatalogError::Incomplete)?;
-    if !binding.matches_deferred(&source)?
-        || !body_layouts::has_required_copy_at(
-            tr,
-            ns,
-            source.receipt.file_id,
-            source.receipt.copy_id,
-        )
-        .await?
-    {
-        return Err(CatalogError::Corrupt("原延迟索引检查点缺少原正文布局"));
+    if let Some(window) = live_window {
+        // A Q reservation prevents advancing the retention floor. Settled
+        // history has no such pin and must survive terminal compaction.
+        if !(window.first_retained..=window.accepting).contains(&source.receipt.request_epoch) {
+            return Err(CatalogError::Corrupt("未结清原预约不在请求保留窗口内"));
+        }
+        debt.require_receipt_at(tr, evidence, copy.version, &placement.barcode)
+            .await?;
     }
+    let binding =
+        body_layouts::deferred_layout_at(tr, &source, body_layouts::DeferredLayoutAction::Require)
+            .await?;
     let digests = body_layouts::load_deferred_digests_at(tr, &binding).await?;
     debt.require_digest_root(evidence, &digests)?;
     Ok(())
 }
 
+async fn verify_large_checkpoint_pages(
+    catalog: &ManagedCatalog,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+) -> Result<()> {
+    for (proof, debt) in members {
+        if proof.receipt.size > MAX_UPLOAD_DIGEST_BYTES {
+            let source = DeferredBodySource::from_evidence(proof, debt)?;
+            let (binding, _) = body_layouts::CopyLayoutBinding::from_deferred(&source)?;
+            body_layouts::paged_digests::verify(catalog, &binding).await?;
+        }
+    }
+    Ok(())
+}
+
 impl ManagedCatalog {
+    #[cfg(test)]
     async fn seal_deferred_full_checkpoint(
         &self,
         intent: &ActiveFileIntent,
@@ -389,12 +564,42 @@ impl ManagedCatalog {
         writer_epoch: u64,
         prepared: &PreparedDeferredCheckpoint,
     ) -> Result<SealedDeferredCheckpoint> {
+        self.seal_deferred_full_checkpoint_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            prepared,
+            || true,
+        )
+        .await?
+        .ok_or(CatalogError::Incomplete)
+    }
+
+    async fn seal_deferred_full_checkpoint_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        prepared: &PreparedDeferredCheckpoint,
+        mut admit: impl FnMut() -> bool,
+    ) -> Result<Option<SealedDeferredCheckpoint>> {
+        // The large-object pages are immutable across short verification
+        // transactions. Recheck the original group below in the actual seal
+        // transaction before issuing the first physical checkpoint command.
+        if intent.expected_size > MAX_UPLOAD_DIGEST_BYTES {
+            let tr = self.db.create_trx()?;
+            let (members, _) = checkpoint_common::load_at(&tr, intent)
+                .await?
+                .ok_or(CatalogError::Incomplete)?;
+            drop(tr);
+            verify_large_checkpoint_pages(self, &members).await?;
+        }
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         require_at(&tr, &members, route, writer_epoch, prepared.reservation()).await?;
-        let key = key_for(intent);
+        let key = key_for(&members[0].0.admission.original);
         let raw = encode(&members, prepared.description())?;
         if let Some(saved) = tr.get(&key, false).await? {
             let original = decode(&members, &saved)?;
@@ -402,12 +607,17 @@ impl ManagedCatalog {
                 return Err(CatalogError::Corrupt("原延迟索引检查点计划不可替换"));
             }
         } else {
+            // Re-arbitrate after reconstruction, immutable page verification,
+            // and original authority checks, immediately before a new seal.
+            if !admit() {
+                return Ok(None);
+            }
             tr.set(&key, &raw);
         }
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(SealedDeferredCheckpoint {
+        Ok(Some(SealedDeferredCheckpoint {
             prepared: prepared.clone(),
-        })
+        }))
     }
 
     async fn load_deferred_full_checkpoint(
@@ -418,21 +628,28 @@ impl ManagedCatalog {
         reservation: ReservationKey,
     ) -> Result<Option<DeferredCheckpointDescription>> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
+        #[cfg(not(test))]
+        if members
+            .iter()
+            .any(|(proof, _)| proof.admission.paged_registration)
+        {
+            return Err(CatalogError::Incomplete);
+        }
         require_at(&tr, &members, route, writer_epoch, reservation).await?;
-        tr.get(&key_for(intent), false)
+        tr.get(&key_for(&members[0].0.admission.original), false)
             .await?
             .map(|raw| decode(&members, &raw))
             .transpose()
     }
 }
 
-async fn read_history_plan_at(
+pub(super) async fn read_optional_history_plan_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let key = record_key_for_identity(
         history.namespace,
         history.index.volume_uuid,
@@ -440,9 +657,18 @@ async fn read_history_plan_at(
         history.operation,
         SUBTYPE,
     );
-    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let Some(raw) = tr.get(&key, false).await? else {
+        return Ok(None);
+    };
+    let full = raw.get(32).is_some_and(|version| matches!(version, 2 | 5));
+    let full = full
+        || matches!(
+            raw.get(32),
+            Some(&typed_checkpoint::VERSION | &typed_checkpoint::COMMON_VERSION)
+        );
     if !valid_plan_encoding(&raw)
-        || history.index.incremental != (raw[32] == 3)
+        || history.index.incremental != matches!(raw[32], 3 | 6)
+        || (history.ip_sha != [0; 32]) != full
         || <[u8; 32]>::from(Sha256::digest(&raw)) != history.plan_sha
         || raw[33..65] != history.source_proof
         || raw[165..197] != history.ip_sha
@@ -450,14 +676,65 @@ async fn read_history_plan_at(
     {
         return Err(CatalogError::Corrupt("延迟索引历史未绑定原封存检查点"));
     }
-    Ok(raw.to_vec())
+    Ok(Some(raw.to_vec()))
 }
 
 pub(in crate::managed_catalog) async fn require_history_plan_at(
     tr: &Transaction,
     history: &active_volume::DeferredCheckpointHistory,
 ) -> Result<()> {
-    read_history_plan_at(tr, history).await.map(|_| ())
+    if let Some(raw) = read_optional_history_plan_at(tr, history).await? {
+        if typed_checkpoint::is_typed_plan(&raw) {
+            Box::pin(typed_checkpoint::require_optional_history_at(
+                tr, &raw, history,
+            ))
+            .await?;
+        }
+        return Ok(());
+    }
+    if Box::pin(super::super::shared_records::mixed_history_description_at(
+        tr, history,
+    ))
+    .await?
+    .is_some()
+        || Box::pin(super::super::shared_records::shared_history_description_at(
+            tr, history,
+        ))
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    Err(CatalogError::Incomplete)
+}
+
+pub(super) async fn retired_original_typed_group_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<Option<Vec<(DurableBodyEvidence, IndexDebt)>>> {
+    Box::pin(typed_checkpoint::scalable::retired_group_at(tr, original)).await
+}
+
+pub(super) async fn require_history_group_at(
+    tr: &Transaction,
+    history: &active_volume::DeferredCheckpointHistory,
+    members: &[(DurableBodyEvidence, IndexDebt)],
+    raw: &[u8],
+) -> Result<()> {
+    if members
+        .first()
+        .is_some_and(|(proof, _)| proof.admission.paged_visibility)
+    {
+        Box::pin(typed_checkpoint::require_history_at(
+            tr, members, raw, history,
+        ))
+        .await?;
+    }
+    let description = decode(members, &raw)?;
+    if completion_history(members, &description, &raw, history.file_count)? != *history {
+        return Err(CatalogError::Corrupt("原副本延迟检查点成员证明不同"));
+    }
+    Ok(())
 }
 
 fn completion_history(
@@ -472,7 +749,7 @@ fn completion_history(
         namespace: receipt.namespace,
         request_epoch: receipt.request_epoch,
         scan: receipt.volume_scan_id,
-        source_proof: ordered_source_proof(&member_refs(members))?,
+        source_proof: checkpoint_common::source_proof(&member_refs(members))?,
         plan_sha: Sha256::digest(raw_plan).into(),
         ip_sha: description.ip_sha256,
         index: description.dp.into(),
@@ -534,7 +811,7 @@ async fn require_completed_at(
         {
             return Err(CatalogError::Corrupt("已结清延迟正文组仍有原成员预约"));
         }
-        require_published_at(tr, evidence, debt, ns).await?;
+        require_published_at(tr, evidence, debt, ns, None).await?;
     }
     Ok(Some(history))
 }
@@ -548,11 +825,11 @@ impl ManagedCatalog {
         reservation: ReservationKey,
     ) -> Result<RecordedDeferredCheckpoint> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, _) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let raw = tr
-            .get(&key_for(intent), false)
+            .get(&key_for(&members[0].0.admission.original), false)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let description = decode(&members, &raw)?;
@@ -584,11 +861,11 @@ impl ManagedCatalog {
         receipt: &VerifiedDeferredCheckpoint,
     ) -> Result<SettledDeferredCheckpoint> {
         let tr = self.db.create_trx()?;
-        let members = load_ordered_group(&tr, intent)
+        let (members, has_frontier) = checkpoint_common::load_at(&tr, intent)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let raw = tr
-            .get(&key_for(intent), false)
+            .get(&key_for(&members[0].0.admission.original), false)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         let description = decode(&members, &raw)?;
@@ -618,9 +895,12 @@ impl ManagedCatalog {
                 &intent.library_serial,
                 description.base.into(),
                 &history,
-                members.len() as u64,
+                members.iter().map(|(_, debt)| debt.added_files()).sum(),
             )
             .await?;
+            if has_frontier {
+                super::debt::retire_frontier_at(&tr, &members[0].0.admission.original).await?;
+            }
             // Retire every exact original reservation in the same transaction
             // as the group physical history, never a successful prefix.
             for (evidence, _) in &members {
@@ -636,6 +916,14 @@ impl ManagedCatalog {
                 super::super::super::clear(&tr, member);
             }
         }
+        volume_write_binding::record_deferred_append_tail_at(
+            &tr,
+            intent.namespace,
+            writer_epoch,
+            description.dp.into(),
+            receipt.dp_eod(),
+        )
+        .await?;
         tr.commit().await.map_err(foundationdb::FdbError::from)?;
         Ok(SettledDeferredCheckpoint {
             description,
@@ -659,6 +947,59 @@ impl ManagedCatalog {
         ActiveIndexIdentity,
         Option<crate::ltfs::volume::CleanDeferredWitness>,
     )> {
+        self.checkpoint_continuous_deferred_body_policy(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            volume,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn checkpoint_continuous_deferred_body_policy(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        volume: &mut LtfsVolume<'_>,
+        dp_only: bool,
+    ) -> crate::error::Result<(
+        ActiveIndexIdentity,
+        Option<crate::ltfs::volume::CleanDeferredWitness>,
+    )> {
+        self.checkpoint_continuous_deferred_body_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            volume,
+            dp_only,
+            || true,
+        )
+        .await?
+        .ok_or(crate::error::TapeError::ReadIntegrity(
+            "原延迟索引维护准入不符",
+        ))
+    }
+
+    pub(crate) async fn checkpoint_continuous_deferred_body_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        volume: &mut LtfsVolume<'_>,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<
+        Option<(
+            ActiveIndexIdentity,
+            Option<crate::ltfs::volume::CleanDeferredWitness>,
+        )>,
+    > {
         #[cfg(not(test))]
         if volume.guarded_execution().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -670,23 +1011,38 @@ impl ManagedCatalog {
             .load_deferred_full_checkpoint(intent, route, writer_epoch, reservation)
             .await
             .map_err(catalog)?;
+        if stored.is_none() && !admit() {
+            return Ok(None);
+        }
         let prepared = if let Some(plan) = stored {
             let updates_ip = plan.updates_ip();
             volume.prepare_deferred_checkpoint(plan.update_time, plan.dp.incremental, updates_ip)?
         } else {
-            volume.prepare_periodic_deferred_checkpoint(crate::ltfs::label::ltfs_time_now())?
+            volume.prepare_periodic_deferred_checkpoint(
+                crate::ltfs::label::ltfs_time_now(),
+                dp_only,
+            )?
         };
-        let sealed = self
-            .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
+        let Some(sealed) = self
+            .seal_deferred_full_checkpoint_with_admission(
+                intent,
+                route,
+                writer_epoch,
+                &prepared,
+                &mut admit,
+            )
             .await
-            .map_err(catalog)?;
+            .map_err(catalog)?
+        else {
+            return Ok(None);
+        };
         let receipt = volume.commit_continuous_deferred_checkpoint(&sealed)?;
         let settled = self
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await
             .map_err(catalog)?;
         let witness = volume.finish_deferred_checkpoint(&settled)?;
-        Ok((settled.description().dp.into(), witness))
+        Ok(Some((settled.description().dp.into(), witness)))
     }
 
     /// Recover a single published original attempt via a fresh, specialized
@@ -699,6 +1055,34 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
     ) -> crate::error::Result<ActiveIndexIdentity> {
+        self.checkpoint_published_deferred_body_with_admission(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+            false,
+            || true,
+        )
+        .await?
+        .ok_or(crate::error::TapeError::ReadIntegrity(
+            "原延迟索引维护准入不符",
+        ))
+    }
+
+    /// Ordinary idle reconstruction retains the physical IP baseline. An
+    /// existing sealed plan and unpublished original recovery keep their
+    /// original contract regardless of the current policy.
+    pub(crate) async fn checkpoint_published_deferred_body_with_admission(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        dp_only: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -706,6 +1090,58 @@ impl ManagedCatalog {
             });
         }
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let initial_shared = {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            debt::frontier::paged::initial_shared_group_at(&tr, intent)
+                .await
+                .map_err(catalog)?
+        };
+        if let Some((group, true)) = initial_shared {
+            if let Some(base) = Box::pin(self.recover_unissued_initial_shared(
+                intent,
+                group,
+                route,
+                writer_epoch,
+                reservation,
+                device,
+            ))
+            .await?
+            {
+                return Ok(Some(base));
+            }
+            Box::pin(self.recover_original_standalone_shared_group(
+                intent.namespace,
+                intent.volume_id,
+                group,
+                route,
+                writer_epoch,
+                reservation,
+                device,
+            ))
+            .await?;
+        }
+        // Resolve a later original before selecting any physical index plan.
+        // Incomplete evidence never makes the earlier prefix checkpointable.
+        Box::pin(self.recover_pending_paged_shared_original(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+        ))
+        .await?;
+        Box::pin(self.recover_later_typed_original(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+        ))
+        .await?;
         // Read records at one version, then drop the transaction before any
         // device side effect. Seal and settlement independently recheck FDB.
         let (members, plan, published) = {
@@ -714,12 +1150,184 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let members = load_ordered_group(&tr, intent)
+            // Classify an explicit pending paged registration before
+            // loading a complete manifest. This is a cold checkpoint only.
+            // No generic catalog corruption grants recovery authority.
+            let tr = if debt::paged_registration::has_guard_at(&tr, intent)
                 .await
                 .map_err(catalog)?
-                .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+            {
+                drop(tr);
+                if !Box::pin(self.recover_pending_paged_registration(
+                    intent,
+                    route,
+                    writer_epoch,
+                    reservation,
+                    device,
+                ))
+                .await?
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                self.db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?
+            } else {
+                tr
+            };
+            let typed = if let Some(raw) = tr
+                .get(&record_key_for(intent, super::SUBTYPE), false)
+                .await
+                .map_err(CatalogError::from)
+                .map_err(catalog)?
+            {
+                let proof = DurableBodyEvidence::decode_for_key(
+                    intent.namespace,
+                    intent.volume_id,
+                    intent.request_epoch,
+                    intent.operation_id,
+                    &raw,
+                )
+                .map_err(catalog)?;
+                if proof.admission.original != *intent {
+                    return Err(catalog(CatalogError::Corrupt("原检查点准入不同")));
+                }
+                proof.admission.paged_visibility
+            } else {
+                false
+            };
+            if typed || initial_shared.is_some() {
+                let shared_prefix = if initial_shared.is_some() {
+                    Some(
+                        debt::frontier::paged::checkpoint_prefix_for_member_at(&tr, intent)
+                            .await
+                            .map_err(catalog)?
+                            .0,
+                    )
+                } else {
+                    None
+                };
+                drop(tr);
+                let settled = if let Some(prefix) = shared_prefix {
+                    Box::pin(self.run_scalable_checkpoint(
+                        &prefix,
+                        route,
+                        writer_epoch,
+                        reservation,
+                        device,
+                        dp_only,
+                        admit,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        false,
+                    ))
+                    .await?
+                } else {
+                    Box::pin(self.run_typed_checkpoint(
+                        intent,
+                        route,
+                        writer_epoch,
+                        reservation,
+                        device,
+                        dp_only,
+                        admit,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        false,
+                        #[cfg(test)]
+                        &mut 0,
+                        #[cfg(test)]
+                        || Ok(()),
+                    ))
+                    .await?
+                };
+                // A Full request may encounter a previously sealed DP-only
+                // plan. Recover that exact plan first, then settle its
+                // retained IP on the same logical generation.
+                if !dp_only
+                    && let Some(index) = settled
+                    && self
+                        .deferred_ip_maintenance_due(
+                            &intent.library_serial,
+                            route,
+                            writer_epoch,
+                            intent.volume_id,
+                            reservation,
+                            true,
+                        )
+                        .await
+                        .map_err(catalog)?
+                {
+                    let caught_up = Box::pin(self.checkpoint_deferred_ip_maintenance(
+                        &intent.library_serial,
+                        route,
+                        writer_epoch,
+                        intent.volume_id,
+                        reservation,
+                        device,
+                    ))
+                    .await?;
+                    if caught_up != Some(index) {
+                        return Err(catalog(CatalogError::Corrupt(
+                            "分页原检查点 IP 追平代次不同",
+                        )));
+                    }
+                }
+                return Ok(settled);
+            }
+            let loaded = checkpoint_common::load_at(&tr, intent).await;
+            let loaded = match loaded {
+                Ok(loaded) => loaded,
+                Err(error @ CatalogError::Corrupt(_)) => {
+                    // A v4 manifest prefix can survive the original writer,
+                    // but is not itself evidence of a successful barrier.
+                    if let Some(pending) =
+                        interrupted::load_staged_at(&tr, intent, route, writer_epoch, reservation)
+                            .await
+                            .map_err(catalog)?
+                    {
+                        drop(tr);
+                        return Err(crate::error::TapeError::RecoveryRestricted {
+                            reason: interrupted::inspect(self, &pending, reservation, device)?,
+                        });
+                    }
+                    return Err(catalog(error));
+                }
+                Err(error) => return Err(catalog(error)),
+            };
+            let Some((members, _)) = loaded else {
+                let pending = interrupted::load_at(&tr, intent, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?;
+                drop(tr);
+                return Err(crate::error::TapeError::RecoveryRestricted {
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
+                });
+            };
+            #[cfg(not(test))]
+            if members
+                .iter()
+                .any(|(proof, _)| proof.admission.paged_registration)
+            {
+                return Err(catalog(CatalogError::Incomplete));
+            }
+            if let Some(pending) =
+                interrupted::load_following_at(&tr, &members, route, writer_epoch, reservation)
+                    .await
+                    .map_err(catalog)?
+            {
+                drop(tr);
+                return Err(crate::error::TapeError::RecoveryRestricted {
+                    reason: interrupted::inspect(self, &pending, reservation, device)?,
+                });
+            }
             let raw = tr
-                .get(&key_for(intent), false)
+                .get(&key_for(&members[0].0.admission.original), false)
                 .await
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
@@ -728,23 +1336,10 @@ impl ManagedCatalog {
                 .map(|raw| decode(&members, raw))
                 .transpose()
                 .map_err(catalog)?;
-            let mut published_count = 0;
-            for (evidence, debt) in &members {
-                let source = DeferredBodySource::from_evidence(evidence, debt).map_err(catalog)?;
-                if tr
-                    .get(&source.publication_key(), false)
-                    .await
-                    .map_err(CatalogError::from)
-                    .map_err(catalog)?
-                    .is_some()
-                {
-                    published_count += 1;
-                }
+            let mut published = true;
+            for group in checkpoint_common::groups(&members) {
+                published &= group_published_at(&tr, group).await.map_err(catalog)?;
             }
-            if published_count != 0 && published_count != members.len() {
-                return Err(catalog(CatalogError::Corrupt("原延迟正文组仅发布部分成员")));
-            }
-            let published = published_count == members.len();
             if !published && plan.is_some() {
                 return Err(catalog(CatalogError::Corrupt(
                     "未发布延迟正文存在索引封存计划",
@@ -771,6 +1366,12 @@ impl ManagedCatalog {
             }
             (members, plan, published)
         };
+        verify_large_checkpoint_pages(self, &members)
+            .await
+            .map_err(catalog)?;
+        if plan.is_none() && published && !admit() {
+            return Ok(None);
+        }
         let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
         let current = volume.verified_deferred_recovery_index_construct()?;
         let receipt = if plan.as_ref().is_some_and(|plan| plan.dp == current) {
@@ -788,7 +1389,7 @@ impl ManagedCatalog {
                     .create_trx()
                     .map_err(CatalogError::from)
                     .map_err(catalog)?;
-                let current_members = load_ordered_group(&tr, intent)
+                let (current_members, _) = checkpoint_common::load_at(&tr, intent)
                     .await
                     .map_err(catalog)?
                     .ok_or_else(|| catalog(CatalogError::Incomplete))?;
@@ -808,7 +1409,7 @@ impl ManagedCatalog {
                     .map_err(catalog)?;
                 }
                 let stored = tr
-                    .get(&key_for(intent), false)
+                    .get(&key_for(&current_members[0].0.admission.original), false)
                     .await
                     .map_err(CatalogError::from)
                     .map_err(catalog)?
@@ -822,16 +1423,31 @@ impl ManagedCatalog {
                     )));
                 }
             }
-            let input = recover_ordered_members(&member_refs(&members), &mut volume)?;
-            volume.restore_deferred_body(input)?;
+            let input = checkpoint_common::recover_members(&member_refs(&members), &mut volume)?;
+            if !volume.restore_deferred_body_with_admission(input, || {
+                plan.is_some() || !published || admit()
+            })? {
+                return Ok(None);
+            }
             if !published {
-                self.publish_ordered_group_inner(
-                    intent,
-                    &members,
-                    Some((route, writer_epoch, reservation)),
-                )
-                .await
-                .map_err(catalog)?;
+                for group in checkpoint_common::groups(&members) {
+                    let tr = self
+                        .db
+                        .create_trx()
+                        .map_err(CatalogError::from)
+                        .map_err(catalog)?;
+                    let published = group_published_at(&tr, group).await.map_err(catalog)?;
+                    drop(tr);
+                    if !published {
+                        self.publish_ordered_group_inner(
+                            &group[0].0.admission.original,
+                            group,
+                            Some((route, writer_epoch, reservation)),
+                        )
+                        .await
+                        .map_err(catalog)?;
+                    }
+                }
             }
 
             let prepared = if let Some(plan) = plan {
@@ -841,13 +1457,27 @@ impl ManagedCatalog {
                     plan.dp.incremental,
                     updates_ip,
                 )?
+            } else if dp_only && published {
+                volume.prepare_periodic_deferred_checkpoint(
+                    crate::ltfs::label::ltfs_time_now(),
+                    true,
+                )?
             } else {
                 volume.prepare_deferred_full_checkpoint(crate::ltfs::label::ltfs_time_now())?
             };
-            let sealed = self
-                .seal_deferred_full_checkpoint(intent, route, writer_epoch, &prepared)
+            let Some(sealed) = self
+                .seal_deferred_full_checkpoint_with_admission(
+                    intent,
+                    route,
+                    writer_epoch,
+                    &prepared,
+                    || !published || admit(),
+                )
                 .await
-                .map_err(catalog)?;
+                .map_err(catalog)?
+            else {
+                return Ok(None);
+            };
             volume.commit_sealed_deferred_checkpoint(&sealed)?
         };
         let settled = self
@@ -855,7 +1485,7 @@ impl ManagedCatalog {
             .await
             .map_err(catalog)?;
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(settled.description().dp.into())
+        Ok(Some(settled.description().dp.into()))
     }
 }
 
@@ -1040,3 +1670,12 @@ impl ManagedCatalog {
         Ok(recorded.description().dp.into())
     }
 }
+
+mod later_typed;
+mod typed_checkpoint;
+
+#[cfg(test)]
+pub(super) fn fixture_typed_issue_key(intent: &ActiveFileIntent) -> Vec<u8> {
+    typed_checkpoint::issue_key(intent)
+}
+pub(in crate::managed_catalog::reservation::body_admission) use typed_checkpoint::scalable::require_shared_retired_at;

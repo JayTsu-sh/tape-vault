@@ -126,6 +126,7 @@ async fn run_queries(cluster: &str) {
         discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
+        range_uploads: Default::default(),
         notify_streams: Arc::new(Semaphore::new(1)),
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),
@@ -527,6 +528,7 @@ async fn run_queries(cluster: &str) {
             String::new(),
         ),
         upload_budget: None,
+        range_uploads: Default::default(),
         discover_replica_member_routes: false,
         owner: Some(DeviceRuntime {
             peers: HashMap::from([
@@ -667,6 +669,7 @@ async fn run_queries(cluster: &str) {
         discover_replica_member_routes: false,
         owner: None,
         upload_budget: None,
+        range_uploads: Default::default(),
         notify_streams: Arc::new(Semaphore::new(1)),
         notify_requests: Arc::new(Semaphore::new(1)),
         admin_requests: Arc::new(Semaphore::new(32)),
@@ -717,6 +720,7 @@ fn metadata_route_cache_miss_obeys_admin_budget() {
                 discover_replica_member_routes: true,
                 owner: None,
                 upload_budget: None,
+                range_uploads: Default::default(),
                 notify_streams: Arc::new(Semaphore::new(1)),
                 notify_requests: Arc::new(Semaphore::new(1)),
                 admin_requests: Arc::new(Semaphore::new(1)),
@@ -737,6 +741,270 @@ fn metadata_route_cache_miss_obeys_admin_budget() {
             drop(busy);
             assert_eq!(request(&address, &path, None).await.0, 200);
             assert!(ctx.contains_route(&serial));
+            server.abort();
+        });
+}
+
+#[test]
+#[ignore = "需要隔离 FDB_TEST_CLUSTER，仅使用 loopback HTTP 和 FDB，不访问设备"]
+fn library_tasks_read_original_receipts_without_device_ownership() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let catalog = Arc::new(ManagedCatalog::open(Some(&cluster)).unwrap());
+            let ns = Uuid::new_v4();
+            let serial = format!("TASK-{ns}");
+            let drive = format!("DRIVE-{ns}");
+            let route = catalog
+                .onboard_test_library_with_drives(&serial, ns, &[&drive])
+                .await
+                .unwrap();
+            let operation = Uuid::new_v4();
+            let preview = catalog
+                .preview_drive_ha_release(&serial, route)
+                .await
+                .unwrap();
+            let mut other_cluster = preview.basis.clone();
+            other_cluster.cluster = "00".repeat(32);
+            assert_ne!(preview.basis.cluster, other_cluster.cluster);
+            assert!(matches!(
+                catalog
+                    .begin_drive_ha_release_with_preview(
+                        &serial,
+                        route,
+                        operation,
+                        Some(&other_cluster),
+                    )
+                    .await,
+                Err(crate::managed_catalog::CatalogError::ReleasePreviewChanged)
+            ));
+            for _ in 0..2 {
+                let receipt = catalog
+                    .begin_drive_ha_release_with_preview(
+                        &serial,
+                        route,
+                        operation,
+                        Some(&preview.basis),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(receipt.operation, operation);
+            }
+            let mut changed_basis = preview.basis;
+            changed_basis.previous = Some(Uuid::new_v4());
+            assert!(matches!(
+                catalog
+                    .begin_drive_ha_release_with_preview(
+                        &serial,
+                        route,
+                        operation,
+                        Some(&changed_basis),
+                    )
+                    .await,
+                Err(crate::managed_catalog::CatalogError::IdempotencyMismatch)
+            ));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let app = metadata_only_router(catalog.clone(), BTreeMap::new());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (code, list) = request(
+                &address,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{list}");
+            let items = list["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2, "{list}");
+            let handoff = format!("/admin/library-tasks/handoff:{serial}:{ns}:{operation}");
+            let (code, mut shown) = request(&address, &handoff, None).await;
+            assert_eq!(code, 200, "{shown}");
+            assert_eq!(shown, items[1]);
+            let (code, onboard) = request(
+                &address,
+                &format!("/admin/library-tasks/onboard:{serial}:{ns}"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{onboard}");
+            assert_eq!(onboard, items[0]);
+            assert_eq!(
+                request(
+                    &address,
+                    &format!("/admin/library-tasks/onboard:{serial}:{}", Uuid::new_v4()),
+                    None
+                )
+                .await
+                .0,
+                404
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let scoped = listener.local_addr().unwrap().to_string();
+            let app = metadata_only_scoped_router(
+                catalog.clone(),
+                BTreeMap::from([(serial.clone(), route)]),
+                Some(serial.clone()),
+            );
+            let scoped_server =
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (code, original) = request(
+                &scoped,
+                &format!("/libraries/{serial}/admin/library/handoffs/{operation}"),
+                Some(&ns.to_string()),
+            )
+            .await;
+            assert_eq!(code, 200, "{original}");
+            assert_eq!(request(&scoped, &handoff, None).await.0, 200);
+            let other = format!(
+                "/admin/library-tasks/handoff:{serial}:{}:{operation}",
+                Uuid::new_v4()
+            );
+            assert_eq!(request(&scoped, &other, None).await.0, 404);
+            shown.as_object_mut().unwrap().remove("task_id");
+            shown.as_object_mut().unwrap().remove("kind");
+            assert_eq!(shown, original);
+            scoped_server.abort();
+
+            // Simulate a detached catalog route, preserving the original receipt.
+            let db = foundationdb::Database::new(Some(&cluster)).unwrap();
+            let tr = db.create_trx().unwrap();
+            let mut active_key = b"tape-rs/catalog/22/A/".to_vec();
+            active_key.extend_from_slice(serial.as_bytes());
+            active_key.extend_from_slice(b"\0\0");
+            assert!(tr.get(&active_key, false).await.unwrap().is_some());
+            tr.clear(&active_key);
+            tr.commit().await.unwrap();
+            let (code, history) = request(&address, &handoff, None).await;
+            assert_eq!(code, 200, "{history}");
+            assert_eq!(history, items[1]);
+            let (code, detached) = request(
+                &address,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{detached}");
+            assert_eq!(detached["items"], list["items"]);
+            assert_eq!(detached["active_management"], false);
+            let tr = db.create_trx().unwrap();
+            for prefix in [
+                b"tape-rs/catalog/22/\x84/L/".as_slice(),
+                b"tape-rs/catalog/22/\x85/A/",
+                b"tape-rs/catalog/22/z/",
+                b"tape-rs/catalog/22/x/",
+            ] {
+                let key = [prefix, serial.as_bytes(), b"\0\0"].concat();
+                assert!(tr.get(&key, false).await.unwrap().is_some());
+                tr.clear(&key);
+            }
+            for device in [&serial, &drive] {
+                let key = [
+                    b"tape-rs/catalog/22/\x84/D/".as_slice(),
+                    device.as_bytes(),
+                    b"\0\0",
+                ]
+                .concat();
+                tr.clear(&key);
+            }
+            tr.commit().await.unwrap();
+
+            let mut next = String::new();
+            loop {
+                let (code, unregistered) =
+                    request(&address, &format!("/admin/library-tasks{next}"), None).await;
+                assert_eq!(code, 200, "{unregistered}");
+                if unregistered["libraries"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(serial))
+                {
+                    break;
+                }
+                let after = unregistered["next"]
+                    .as_str()
+                    .expect("serial must be in history");
+                let following = format!("?after={after}");
+                assert_ne!(next, following);
+                next = following;
+            }
+            let (code, history) = request(
+                &address,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{history}");
+            assert_eq!(history["items"], list["items"]);
+            assert_eq!(history["management_namespace"], Value::Null);
+
+            let replacement = Uuid::new_v4();
+            let replacement_route = catalog
+                .onboard_test_library_with_drives(&serial, replacement, &[&drive])
+                .await
+                .unwrap();
+            let (code, history) = request(
+                &address,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{history}");
+            let items = history["items"].as_array().unwrap();
+            assert_eq!(items.len(), 3, "{history}");
+            assert!(items.contains(&onboard));
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item["task_id"] == format!("handoff:{serial}:{ns}:{operation}"))
+            );
+            assert_eq!(history["management_namespace"], replacement.to_string());
+            let (code, point) = request(
+                &address,
+                &format!("/admin/library-tasks/onboard:{serial}:{ns}"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{point}");
+            assert_eq!(point, onboard);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let scoped = listener.local_addr().unwrap().to_string();
+            let app = metadata_only_scoped_router(
+                catalog,
+                BTreeMap::from([(serial.clone(), replacement_route)]),
+                Some(serial.clone()),
+            );
+            let scoped_server =
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (code, old) = request(&scoped, &handoff, None).await;
+            assert_eq!(code, 404, "{old}");
+            assert_eq!(old["error"], "library_task_scope_unavailable");
+            let (code, snapshot) = request(
+                &scoped,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{snapshot}");
+            let items = snapshot["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{snapshot}");
+            assert_eq!(items[0]["namespace"], replacement.to_string());
+            let (code, unavailable) = request(&scoped, "/admin/library-tasks", None).await;
+            assert_eq!(code, 404, "{unavailable}");
+            let (code, unavailable) = request(
+                &scoped,
+                &format!("/admin/libraries/{serial}/lifecycle-tasks?after=Zw"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 404, "{unavailable}");
+            assert_eq!(unavailable["error"], "library_task_scope_unavailable");
+            scoped_server.abort();
             server.abort();
         });
 }

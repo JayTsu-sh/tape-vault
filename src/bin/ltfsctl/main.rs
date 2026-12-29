@@ -4,6 +4,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tape_rs::client::Client;
 
 mod inventory;
+mod library_acquire;
+mod library_release;
 mod lifecycle;
 mod logical_library;
 mod notify;
@@ -12,6 +14,7 @@ mod reading;
 mod rename;
 mod table;
 mod tape_import;
+mod task_query;
 
 #[derive(Parser)]
 #[command(name = "ltfsctl", about = "ltfsd 客户端")]
@@ -298,7 +301,7 @@ enum LibraryCmd {
         #[command(flatten)]
         output: inventory::ListOutput,
     },
-    /// 跨节点只读扫描尚未纳管的候选物理带库
+    /// 跨节点只读发现可见机械手和纳管候选库
     Discover {
         #[command(flatten)]
         output: inventory::ListOutput,
@@ -316,14 +319,9 @@ enum LibraryCmd {
     /// 刷新指定库的设备库存。新扫描省略 --library 时逐库扫描全部配置库
     Rescan(lifecycle::Rescan),
     /// 将整座带库交给外部应用，保留驱动器内的磁带
-    Release(LibraryHandoffArgs),
-    /// 外部应用停止使用后，引用交还回执重新取得整座带库
-    Acquire {
-        #[command(flatten)]
-        request: LibraryHandoffArgs,
-        #[arg(long)]
-        release: uuid::Uuid,
-    },
+    Release(library_release::Args),
+    /// 按机械手序列号首次纳管或接回已交还的带库
+    Acquire(library_acquire::Args),
     /// 按原操作 ID 查询带库交还或加载状态
     HandoffStatus(LibraryHandoffArgs),
 }
@@ -335,9 +333,6 @@ struct LibraryOnboardArgs {
     /// 带库显示名称（可选）
     #[arg(long)]
     name: Option<String>,
-    /// 首次纳管的 FC 目标端口 WWPN（可选）
-    #[arg(long)]
-    changer_target_port: Option<String>,
     /// 启用阻塞后的自动续跑（首次纳管缺省关闭）
     #[arg(long)]
     auto_resume: bool,
@@ -1001,7 +996,7 @@ fn main() {
                     &cmd.changer_serial,
                     LibraryOnboardOptions {
                         name: cmd.name,
-                        changer_target_port: cmd.changer_target_port,
+                        changer_target_port: None,
                         auto_resume: cmd.auto_resume.then_some(true),
                     },
                 )?;
@@ -1043,12 +1038,11 @@ fn main() {
                 )?;
             }
             Cmd::Library {
-                cmd: LibraryCmd::Release(request),
+                cmd: LibraryCmd::Release(cmd),
             } => {
-                let serial = args.library.as_deref().ok_or("带库交还须指定 --library")?;
                 let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
                 let receipt =
-                    client.release_library(serial, request.namespace, request.operation)?;
+                    library_release::run(&client, cmd, args.library.as_deref(), &args.endpoints)?;
                 let failed = receipt["phase"] == "failed";
                 print_json(receipt);
                 if failed {
@@ -1056,16 +1050,10 @@ fn main() {
                 }
             }
             Cmd::Library {
-                cmd: LibraryCmd::Acquire { request, release },
+                cmd: LibraryCmd::Acquire(cmd),
             } => {
-                let serial = args.library.as_deref().ok_or("带库加载须指定 --library")?;
                 let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
-                print_json(client.acquire_library(
-                    serial,
-                    request.namespace,
-                    request.operation,
-                    release,
-                )?);
+                print_json(library_acquire::run(&client, cmd, args.library.as_deref())?);
             }
             Cmd::Library {
                 cmd: LibraryCmd::HandoffStatus(request),
@@ -1117,42 +1105,7 @@ fn main() {
                 let client = tape_rs::client::fdb::FdbClient::new(args.endpoints.clone())?;
                 match cmd {
                     TaskCmd::List => {
-                        let libraries = if let Some(serial) = args.library.as_deref() {
-                            vec![serial.to_owned()]
-                        } else {
-                            c.libraries()?["items"]
-                                .as_array()
-                                .ok_or("带库列表无效")?
-                                .iter()
-                                .map(|row| {
-                                    row["library_serial"]
-                                        .as_str()
-                                        .map(str::to_owned)
-                                        .ok_or("带库序列号缺失")
-                                })
-                                .collect::<std::result::Result<Vec<_>, _>>()?
-                        };
-                        let mut items = Vec::new();
-                        for serial in libraries {
-                            let context = client.management_context(&serial)?;
-                            let namespace = context["namespace"].as_str().ok_or("namespace缺失")?;
-                            let mut after = None;
-                            loop {
-                                let page =
-                                    client.management_page(&serial, namespace, after.as_deref())?;
-                                for record in page["items"].as_array().ok_or("任务清单无效")?
-                                {
-                                    let mut row = record.clone();
-                                    row["task_id"]=serde_json::json!(tape_rs::management_task_id::ManagementTaskId::from_receipt(record)?.to_string());
-                                    items.push(row);
-                                }
-                                after = page["next"].as_str().map(str::to_owned);
-                                if after.is_none() {
-                                    break;
-                                }
-                            }
-                        }
-                        print_json(serde_json::json!({"version":1,"items":items}));
+                        print_json(task_query::list(&client, &mut c, args.library.as_deref())?)
                     }
                     command => {
                         let (text, item, cancel) = match command {
@@ -1177,6 +1130,21 @@ fn main() {
                         }
                         if item.is_some() {
                             return Err("--item 只用于 MOVE 批次任务".into());
+                        }
+                        if tape_rs::library_task_id::LibraryTaskId::has_prefix(&text) {
+                            let id = text.parse::<tape_rs::library_task_id::LibraryTaskId>()?;
+                            if args
+                                .library
+                                .as_ref()
+                                .is_some_and(|serial| serial != &id.serial)
+                            {
+                                return Err("任务号与显式带库不符".into());
+                            }
+                            if cancel {
+                                return Err("带库生命周期任务只支持查询".into());
+                            }
+                            print_json(client.library_task(&id)?.ok_or("带库生命周期任务不存在")?);
+                            return Ok(());
                         }
                         let id = text.parse::<tape_rs::management_task_id::ManagementTaskId>()?;
                         if args

@@ -33,7 +33,7 @@ pub(super) async fn require_task_authority(
                     Phase::Reading { volume: loaded }
                     | Phase::Inspecting { volume: loaded }
                     | Phase::Draining { volume: loaded } => Some(loaded) == volume,
-                    Phase::Fencing { .. } => false,
+                    Phase::Fencing { .. } | Phase::UnassignedLoaded => false,
                 }
         })
     {
@@ -993,7 +993,10 @@ impl ManagedCatalog {
                         };
                         let writer =
                             volume_write_binding::eviction_epoch_at(&tr, ns, &loaded).await?;
-                        if writer.is_some() {
+                        if writer.is_none() {
+                            volume_write_binding::require_deferred_release_at(&tr, ns, volume)
+                                .await?;
+                        } else {
                             volume_write_binding::require_settled_eviction(
                                 &tr,
                                 task.serial(),

@@ -137,6 +137,7 @@ pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
 /// 发现阶段区分首次读失败与已取得部分 PR 证据后的失败。
 pub(crate) fn read_discovery_status(
     dev: &dyn ScsiTransport,
+    observe_keys: impl FnOnce(&PrStatus),
 ) -> (Result<PrStatus>, bool, Option<PrStatus>) {
     let raw = match pr_in(dev, SA_IN_READ_KEYS) {
         Ok(raw) => raw,
@@ -146,6 +147,7 @@ pub(crate) fn read_discovery_status(
         Ok(keys) => keys,
         Err(e) => return (Err(e), false, None),
     };
+    observe_keys(&keys);
     let result = pr_in(dev, SA_IN_READ_RESERVATION).and_then(|raw| parse_reservation(&keys, &raw));
     match result {
         Ok(holder) => (Ok(PrStatus { holder, ..keys }), false, None),
@@ -834,7 +836,7 @@ fn parse_full_status(raw: &[u8]) -> Result<PrStatus> {
 }
 
 #[cfg(feature = "fdb")]
-#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FcPrNexus {
     pub(crate) initiator: u64,
     pub(crate) target: u64,
@@ -1220,6 +1222,12 @@ pub fn ownership_lost(e: &TapeError) -> bool {
     match e {
         TapeError::CommitFailed { source, .. } => ownership_lost(source),
         TapeError::ReservationConflict { .. } | TapeError::OwnershipLost { .. } => true,
+        TapeError::ScsiWriteResidual { status, sense, .. } => {
+            *status == crate::scsi::sg_io::SCSI_STATUS_RESERVATION_CONFLICT
+                || (sense.sense_key == 0x06
+                    && (sense.asc == 0x29
+                        || (sense.asc == 0x2a && matches!(sense.ascq, 0x03..=0x05))))
+        }
         // 2A/03 注册被抢占，2A/04 预留被释放，2A/05 预留被抢占；29/xx 上电或复位（预留可能已丢）
         TapeError::ScsiCommand {
             sense_key: 0x06,

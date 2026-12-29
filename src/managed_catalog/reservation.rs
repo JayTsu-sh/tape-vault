@@ -7,25 +7,61 @@ use super::*;
 use physical::{ActiveFileIntent, validate_active_file_intent};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupVerification {
+    Unverified,
+    Verified,
+    PagedShared,
+}
+
 mod body_admission;
 pub(crate) use body_admission::BodyAppendAdmission;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
-pub(crate) use body_admission::MAX_DEFERRED_GROUP_FILES;
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::MAX_PAGED_GROUP_FILES;
 use body_admission::VerifiedBodyAppend;
-pub(in crate::managed_catalog) use body_admission::require_no_deferred_at;
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::directory_overlay;
+#[cfg(feature = "fdb")]
+pub(crate) use body_admission::shared_records;
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::with_typed_history_read_scope;
+#[cfg(feature = "fdb")]
 pub(crate) use body_admission::{
-    DeferredBodyRecovery, PreparedDeferredMember, RecordedDeferredCheckpoint,
-    SealedDeferredCheckpoint, SettledDeferredCheckpoint,
+    DeferredBodyRecovery, DeferredManifestFormat, PendingWriterBody, PreparedDeferredMember,
+    PublishedDeferredGroup, RecordedDeferredCheckpoint, SealedDeferredCheckpoint,
+    SettledDeferredCheckpoint,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
-    DeferredBodySource, confirmed_deferred_member_at, deferred_body_source_at,
+    DeferredBodyResolution, DeferredBodySource, classify_deferred_body_source_at,
+    confirmed_deferred_member_at, confirmed_deferred_receipt_at, deferred_body_source_at,
 };
-#[cfg(any(test, feature = "hardware-fault-tests"))]
+#[cfg(feature = "fdb")]
+pub(crate) use body_admission::{MAX_DEFERRED_GROUP_BYTES, MAX_DEFERRED_GROUP_FILES};
+#[cfg(feature = "fdb")]
 pub(in crate::managed_catalog) use body_admission::{
+    deferred_maintenance_retains_ip_at, require_deferred_ip_catchup_at,
     require_deferred_maintenance_history_at, require_history_plan_at,
 };
+pub(in crate::managed_catalog) use body_admission::{
+    require_no_deferred_at, require_no_deferred_body_at, require_no_live_frontier_at,
+};
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::paged_frontier::{
+    OpenPagedRoute, QualifiedPagedRoute, open_route_at, qualified_route_at, qualify_open_route_at,
+    qualify_route_at,
+};
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::{
+    occupied_file_count_at, pending_frontier_queueable_at,
+};
+
+#[cfg(feature = "fdb")]
+pub(crate) use body_admission::{MAX_RANGE_PARTS, OriginalRangePart, RangeResumeTarget};
+
+#[cfg(feature = "fdb")]
+pub(in crate::managed_catalog) use body_admission::expired_range_record_keys_at;
 
 /// A point-in-time disposition, never a substitute for atomic write admission.
 #[derive(Debug, PartialEq, Eq)]
@@ -718,15 +754,28 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
     ) -> Result<Option<PublishOutcome>> {
         let tr = self.db.create_trx()?;
-        Ok(Self::original_result_at(&tr, intent, route).await?.0)
+        Ok(Self::original_result_at(
+            &tr,
+            intent,
+            route,
+            #[cfg(test)]
+            None,
+        )
+        .await?
+        .0)
     }
 
-    async fn original_result_at(
+    pub(super) async fn original_result_at(
         tr: &Transaction,
         intent: &ActiveFileRequest,
         route: ActiveLibraryRoute,
+        #[cfg(test)] projection: Option<&directory_overlay::VerifiedReadGroup<'_>>,
     ) -> Result<(Option<PublishOutcome>, bool)> {
         intent.validate()?;
+        #[cfg(test)]
+        if let Some(group) = projection {
+            group.require_request(tr, route, intent)?;
+        }
         let namespace =
             routing::require_expected_active_namespace(tr, &intent.library_serial, Some(route))
                 .await?;
@@ -740,14 +789,41 @@ impl ManagedCatalog {
         if intent.request_epoch > window.accepting {
             return Ok((Some(PublishOutcome::RequestEpochClosed), false));
         }
-        let result = tr
-            .get(
-                &op_key(namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?
-            .map(|bytes| requests::reservation_terminal_result(&bytes, &intent.fingerprint()))
-            .transpose()?;
+        let key = op_key(namespace, intent.request_epoch, intent.operation_id);
+        let terminal = tr.get(&key, false).await?;
+        if let Some(raw) = terminal.as_deref() {
+            if let Some(reference) = target_reference::paged_result(&key, raw)? {
+                let member = directory_overlay::typed::read_member_at(tr, reference).await?;
+                let result = member.map(|member| {
+                    if member.matches_request(intent) {
+                        PublishOutcome::AlreadyApplied(1)
+                    } else {
+                        PublishOutcome::OperationConflict
+                    }
+                });
+                return Ok((result, intent.request_epoch == window.accepting));
+            }
+            target_reference::require_legacy_result(&key, raw)?;
+        }
+        let result = terminal
+            .as_deref()
+            .map(|bytes| requests::reservation_terminal_result(bytes, &intent.fingerprint()))
+            .transpose()?
+            .filter(|outcome| *outcome != PublishOutcome::AttemptDiscarded);
+        #[cfg(feature = "fdb")]
+        if let (Some(bytes), Some(PublishOutcome::AlreadyApplied(version))) =
+            (terminal.as_deref(), result)
+        {
+            Box::pin(upload_receipts::retained_at(
+                tr,
+                intent,
+                bytes,
+                version,
+                #[cfg(test)]
+                projection.map(|group| (route, group)),
+            ))
+            .await?;
+        }
         Ok((result, intent.request_epoch == window.accepting))
     }
 
@@ -760,7 +836,14 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
     ) -> Result<ActiveUploadProgress> {
         let tr = self.db.create_trx()?;
-        let (result, accepting) = Self::original_result_at(&tr, request, route).await?;
+        let (result, accepting) = Self::original_result_at(
+            &tr,
+            request,
+            route,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
         if let Some(outcome) = result {
             return Ok(ActiveUploadProgress::Terminal(outcome));
         }
@@ -801,46 +884,166 @@ impl ManagedCatalog {
         .await
     }
 
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn reserve_active_deferred_group(
         &self,
         members: &[BodyAppendAdmission],
     ) -> Result<()> {
+        Box::pin(self.reserve_active_deferred_group_queueable(members, None)).await
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn reserve_active_deferred_group_queueable(
+        &self,
+        members: &[BodyAppendAdmission],
+        queue_shared: Option<bool>,
+    ) -> Result<()> {
         let expected = members.iter().collect::<Vec<_>>();
         body_admission::validate_ordered_group(&expected)?;
-        let tr = self.db.create_trx()?;
-        body_admission::require_initial_group_at(&tr, &expected).await?;
-        for member in members {
-            let intent = member.original();
-            validate_active_file_intent(intent)?;
-            if !member.is_grouped()
-                || Self::reserve_active_file_at(
+        #[cfg(not(test))]
+        if members[0].is_paged_registration() && !members[0].is_paged_visibility() {
+            return Err(CatalogError::Invalid("分页正文登记尚未启用"));
+        }
+        let mut tr = self.db.create_trx()?;
+        let mut retries = 0;
+        loop {
+            if members[0].is_paged_visibility() {
+                Box::pin(
+                    body_admission::paged_frontier::require_first_reservation_at(&tr, &expected),
+                )
+                .await?;
+            }
+            body_admission::require_initial_group_at(&tr, &expected).await?;
+            body_admission::require_frontier_append_tail_at(&tr, &expected).await?;
+            members[0].require_no_segments_at(&tr).await?;
+            for member in members {
+                let intent = member.original();
+                validate_active_file_intent(intent)?;
+                if !member.is_grouped()
+                    || Self::reserve_active_file_at(
+                        &tr,
+                        intent,
+                        control::reclaim::ReclaimProtocolContext::Single,
+                        Some(member),
+                        GroupVerification::Verified,
+                    )
+                    .await?
+                        != PublishOutcome::Registered
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            if members[0].is_paged_visibility() {
+                Box::pin(body_admission::paged_frontier::reserve_first_at(
+                    &tr, &expected,
+                ))
+                .await?;
+            }
+            body_admission::require_exact_group_at(&tr, &expected).await?;
+            if let Some(shared) = queue_shared {
+                Box::pin(body_admission::paged_frontier::qualify_admitted_queue_at(
+                    &tr,
+                    &members[0],
+                    shared,
+                ))
+                .await?;
+            }
+            match tr.commit().await {
+                Ok(_) => return Ok(()),
+                // Parallel members update the same original parent permit row.
+                // Only a proven noncommit may be retried; the exact group has
+                // not issued any media command, and all gates are rechecked.
+                Err(error) if error.is_retryable_not_committed() && retries < 3 => {
+                    retries += 1;
+                    tr = error.on_error().await?;
+                }
+                Err(error) => return Err(foundationdb::FdbError::from(error).into()),
+            }
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn reserve_next_paged_deferred_group(
+        &self,
+        members: &[BodyAppendAdmission],
+        prior: &PublishedDeferredGroup,
+    ) -> Result<()> {
+        Box::pin(self.reserve_next_paged_deferred_group_queueable(members, prior, None)).await
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) async fn reserve_next_paged_deferred_group_queueable(
+        &self,
+        members: &[BodyAppendAdmission],
+        prior: &PublishedDeferredGroup,
+        queue_shared: Option<bool>,
+    ) -> Result<()> {
+        let expected = members.iter().collect::<Vec<_>>();
+        body_admission::validate_ordered_group(&expected)?;
+        let mut tr = self.db.create_trx()?;
+        let mut retries = 0;
+        loop {
+            body_admission::paged_frontier::reserve_next_at(&tr, &expected, prior).await?;
+            members[0].require_no_segments_at(&tr).await?;
+            for member in members {
+                let intent = member.original();
+                validate_active_file_intent(intent)?;
+                if Self::reserve_active_file_at(
                     &tr,
                     intent,
                     control::reclaim::ReclaimProtocolContext::Single,
                     Some(member),
-                    true,
+                    GroupVerification::Verified,
                 )
                 .await?
                     != PublishOutcome::Registered
-            {
-                return Err(CatalogError::PoolBusy);
+                {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            body_admission::require_exact_group_at(&tr, &expected).await?;
+            if let Some(shared) = queue_shared {
+                Box::pin(body_admission::paged_frontier::qualify_admitted_queue_at(
+                    &tr,
+                    &members[0],
+                    shared,
+                ))
+                .await?;
+            }
+            match tr.commit().await {
+                Ok(_) => return Ok(()),
+                Err(error) if error.is_retryable_not_committed() && retries < 3 => {
+                    retries += 1;
+                    tr = error.on_error().await?;
+                }
+                Err(error) => return Err(foundationdb::FdbError::from(error).into()),
             }
         }
-        body_admission::require_exact_group_at(&tr, &expected).await?;
-        tr.commit().await.map_err(foundationdb::FdbError::from)?;
-        Ok(())
     }
 
     /// Extend only an exact open original group at a file boundary. A lost
     /// extension response retains the original group; callers must not write
     /// the new member without the successful reservation result.
-    #[cfg(any(test, feature = "hardware-fault-tests"))]
+    #[cfg(feature = "fdb")]
     pub(crate) async fn extend_active_deferred_group(
         &self,
         previous: &[BodyAppendAdmission],
         next: &BodyAppendAdmission,
     ) -> Result<PublishOutcome> {
+        // Paged visibility originals have immutable complete membership at
+        // admission, including in the isolated fixture. Only ordinary/older
+        // experimental formats can extend an open group.
+        if next.is_paged_visibility()
+            || previous
+                .first()
+                .is_some_and(BodyAppendAdmission::is_paged_visibility)
+        {
+            return Ok(PublishOutcome::OperationConflict);
+        }
+        #[cfg(not(test))]
+        if next.is_paged_registration() {
+            return Err(CatalogError::Invalid("分页正文登记尚未启用"));
+        }
         let mut expected = previous.iter().collect::<Vec<_>>();
         let tr = self.db.create_trx()?;
         // Failure to prove the existing open original group is fatal to the
@@ -857,7 +1060,7 @@ impl ManagedCatalog {
             intent,
             control::reclaim::ReclaimProtocolContext::Single,
             Some(next),
-            true,
+            GroupVerification::Verified,
         )
         .await
         {
@@ -920,7 +1123,14 @@ impl ManagedCatalog {
                 let intent = intent.clone();
                 async move {
                     requests::retry_result(
-                        Self::reserve_active_file_at(&tr, &intent, context, body, false).await,
+                        Self::reserve_active_file_at(
+                            &tr,
+                            &intent,
+                            context,
+                            body,
+                            GroupVerification::Unverified,
+                        )
+                        .await,
                     )
                 }
             })
@@ -932,7 +1142,7 @@ impl ManagedCatalog {
         intent: &ActiveFileIntent,
         context: control::reclaim::ReclaimProtocolContext<'_>,
         body: Option<&BodyAppendAdmission>,
-        group_verified: bool,
+        group: GroupVerification,
     ) -> Result<PublishOutcome> {
         if !volume_write_binding::require_volume_owner(
             tr,
@@ -953,18 +1163,18 @@ impl ManagedCatalog {
             return Ok(PublishOutcome::RequestEpochClosed);
         }
         let stub = receipt_stub(intent);
-        if let Some(terminal) = tr
-            .get(
-                &op_key(intent.namespace, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await?
-        {
-            return requests::reservation_terminal_result(
+        let operation_key = op_key(intent.namespace, intent.request_epoch, intent.operation_id);
+        let retryable = if let Some(terminal) = tr.get(&operation_key, false).await? {
+            match requests::reservation_terminal_result(
                 &terminal,
                 &cancellation_fingerprint(intent),
-            );
-        }
+            )? {
+                PublishOutcome::AttemptDiscarded => true,
+                result => return Ok(result),
+            }
+        } else {
+            false
+        };
         let sealed_reclaim = control::reclaim::require_intent_in(tr, intent, context).await?;
         if !control::receipt_placement_matches(tr, &stub).await? {
             return Ok(PublishOutcome::PlacementMismatch);
@@ -1012,14 +1222,18 @@ impl ManagedCatalog {
         {
             return Ok(PublishOutcome::BatchClaimed);
         }
+        // Paged shared members have no per-member BodyAppendAdmission:
+        // their verified paged reservation owns the append baseline. Like
+        // typed deferred bodies, they may proceed with the exact current IP
+        // debt. Other protocols still require both index partitions settled.
         if !body.is_some_and(BodyAppendAdmission::is_deferred)
             && active_volume::deferred_ip_debt_at(tr, intent.volume_id)
                 .await?
-                .is_some()
+                .is_some_and(|debt| group != GroupVerification::PagedShared || debt != current)
         {
             return Ok(PublishOutcome::VolumeNotReady);
         }
-        if !group_verified {
+        if group == GroupVerification::Unverified {
             body_admission::require_available(tr, intent, body, existing.is_some()).await?;
         }
         if let Some(body) = body {
@@ -1029,13 +1243,20 @@ impl ManagedCatalog {
                 let pool = intent
                     .pool_id
                     .ok_or(CatalogError::Invalid("延迟索引缺少原物理池"))?;
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+                #[cfg(feature = "fdb")]
                 let replica = control::replicated_pools::archive::authorize_deferred_member(
                     tr, intent, false,
                 )
                 .await?;
-                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                #[cfg(not(feature = "fdb"))]
                 let replica = false;
+                if body.is_paged_visibility()
+                    && (replica || pending_parents.is_some() || sealed_reclaim.is_some())
+                {
+                    return Err(CatalogError::Invalid(
+                        "分页正文须为现有父目录下的独立新文件",
+                    ));
+                }
                 if replica {
                     control::tape_import::require_pool_readable(tr, intent.namespace, pool).await?;
                     control::fs_node_tasks::require_pool_mutation_barriers_in(
@@ -1056,7 +1277,6 @@ impl ManagedCatalog {
                     .await?;
                 }
                 if sealed_reclaim.is_some()
-                    || s3_upload::parents::for_receipt(tr, &stub).await?.is_some()
                     || tr
                         .get(
                             &active_batch::batch_key(intent.volume_id, intent.volume_generation),
@@ -1081,15 +1301,15 @@ impl ManagedCatalog {
                 }
             }
 
-            if existing.is_none() && !group_verified {
-                #[cfg(any(test, feature = "hardware-fault-tests"))]
+            if existing.is_none() && group == GroupVerification::Unverified {
+                #[cfg(feature = "fdb")]
                 let available = if body.is_grouped() {
                     body_admission::group_reservations_match(tr, intent).await?
                 } else {
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
                         .await?
                 };
-                #[cfg(not(any(test, feature = "hardware-fault-tests")))]
+                #[cfg(not(feature = "fdb"))]
                 let available =
                     volume_reservations_empty(tr, intent.volume_id, intent.volume_generation)
                         .await?;
@@ -1099,6 +1319,9 @@ impl ManagedCatalog {
             }
         }
         if let Some(existing) = existing {
+            if retryable {
+                return Err(CatalogError::Corrupt("未发令上传原请求与当前预约冲突"));
+            }
             let (saved, permit) = decode(
                 &existing,
                 intent.namespace,
@@ -1121,6 +1344,13 @@ impl ManagedCatalog {
             }
             return Ok(PublishOutcome::Registered);
         }
+        volume_write_binding::require_execution_at(
+            tr,
+            intent.namespace,
+            intent.volume_id,
+            intent.owner_epoch,
+        )
+        .await?;
         // Reclaim children settle an already admitted operation. New
         // client reservations must be fenced in this transaction.
         if sealed_reclaim.is_none() {
@@ -1202,6 +1432,9 @@ impl ManagedCatalog {
             debit.apply(tr);
         }
         tr.set(&key, &encode_version(&intent, permit, version));
+        if retryable {
+            tr.clear(&operation_key);
+        }
         if let Some(body) = body {
             body_admission::store(tr, body);
         }

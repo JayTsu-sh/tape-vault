@@ -3,6 +3,7 @@ use crate::scsi::reservation::ReservationKey;
 use serde::{Deserialize, Serialize};
 
 pub(in crate::managed_catalog) mod drive;
+pub(in crate::managed_catalog) mod read_activity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -32,6 +33,8 @@ fn acquiring_keeps_the_loading_status_in_json() {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryHandoff {
+    #[serde(default, skip_serializing_if = "legacy_media_protocol")]
+    pub media_proof_required: bool,
     pub library_serial: String,
     pub namespace: Uuid,
     pub operation: Uuid,
@@ -45,6 +48,10 @@ pub struct LibraryHandoff {
     pub detail: Option<String>,
 }
 
+fn legacy_media_protocol(required: &bool) -> bool {
+    !*required
+}
+
 fn state_key(ns: Uuid, serial: &str) -> Vec<u8> {
     let mut key = library_prefix(ns, serial, b'E');
     key.push(b'h');
@@ -52,13 +59,12 @@ fn state_key(ns: Uuid, serial: &str) -> Vec<u8> {
 }
 
 fn receipt_key(ns: Uuid, serial: &str, operation: Uuid) -> Vec<u8> {
-    let mut key = state_key(ns, serial);
-    key.extend_from_slice(operation.as_bytes());
-    key
+    library_task_history::receipt_key(serial, ns, Some(operation))
 }
 
 fn volume_key(ns: Uuid, serial: &str, operation: Uuid, volume: Uuid) -> Vec<u8> {
-    let mut key = receipt_key(ns, serial, operation);
+    let mut key = state_key(ns, serial);
+    key.extend_from_slice(operation.as_bytes());
     key.extend_from_slice(volume.as_bytes());
     key
 }
@@ -85,13 +91,39 @@ pub(in crate::managed_catalog) async fn read_at(
     let Some(raw) = tr.get(&key, false).await? else {
         return Ok(None);
     };
-    let value: LibraryHandoff =
-        serde_json::from_slice(&raw).map_err(|_| CatalogError::Corrupt("带库交还记录损坏"))?;
-    let release_key = ReservationKey(value.release_key);
-    let missing_previous_claim = value.release_key == 0
+    let value = decode_handoff(&raw)?;
+    let missing_previous_claim = native_receipt_without_previous_claim(&value)
+        && drive::native_activation_at(tr, ns, serial, &value.devices).await?;
+    validate_handoff(&value, ns, serial, operation, missing_previous_claim)?;
+    if operation.is_none()
+        && tr
+            .get(&receipt_key(ns, serial, value.operation), false)
+            .await?
+            .as_deref()
+            != Some(raw.as_ref())
+    {
+        return Err(CatalogError::Corrupt("当前带库交还状态与原回执不一致"));
+    }
+    Ok(Some(value))
+}
+fn decode_handoff(raw: &[u8]) -> Result<LibraryHandoff> {
+    serde_json::from_slice(raw).map_err(|_| CatalogError::Corrupt("带库交还记录损坏"))
+}
+
+fn native_receipt_without_previous_claim(value: &LibraryHandoff) -> bool {
+    value.release_key == 0
         && !value.release_retry_used
         && (value.attempt_key.is_some() || value.owner_epoch == 0)
-        && drive::native_activation_at(tr, ns, serial, &value.devices).await?;
+}
+
+fn validate_handoff(
+    value: &LibraryHandoff,
+    ns: Uuid,
+    serial: &str,
+    operation: Option<Uuid>,
+    missing_previous_claim: bool,
+) -> Result<()> {
+    let release_key = ReservationKey(value.release_key);
     if value.library_serial != serial
         || value.namespace != ns
         || value.operation.is_nil()
@@ -130,20 +162,31 @@ pub(in crate::managed_catalog) async fn read_at(
     {
         return Err(CatalogError::Corrupt("带库交还记录与原始身份不符"));
     }
-    if operation.is_none()
-        && tr
-            .get(&receipt_key(ns, serial, value.operation), false)
-            .await?
-            .as_deref()
-            != Some(raw.as_ref())
-    {
-        return Err(CatalogError::Corrupt("当前带库交还状态与原回执不一致"));
-    }
-    Ok(Some(value))
+    Ok(())
+}
+
+pub(in crate::managed_catalog) fn decode_historical_handoff(
+    raw: &[u8],
+    namespace: Uuid,
+    serial: &str,
+    operation: Uuid,
+) -> Result<LibraryHandoff> {
+    let value = decode_handoff(raw)?;
+    // A native receipt can be recorded before any device claim exists. Its historical
+    // shape is independent of the active route required by the execution reader.
+    validate_handoff(
+        &value,
+        namespace,
+        serial,
+        Some(operation),
+        native_receipt_without_previous_claim(&value),
+    )?;
+    Ok(value)
 }
 
 fn save(tr: &Transaction, value: &LibraryHandoff) {
     let raw = serde_json::to_vec(value).expect("带库交还记录可编码");
+    library_task_history::record_serial(tr, &value.library_serial);
     tr.set(
         &receipt_key(value.namespace, &value.library_serial, value.operation),
         &raw,
@@ -181,16 +224,8 @@ pub(in crate::managed_catalog) async fn require_loaded_deferred_ip_drained_at(
         }
         let record =
             drive_ownership::current(tr, &drive_ownership::owner_key(ns, serial, device)).await?;
-        if let Some(volume) = record.and_then(|record| record.loaded_volume())
-            && (active_volume::deferred_ip_debt_at(tr, volume)
-                .await?
-                .is_some()
-                || tr
-                    .get(&active_volume::deferred_maintenance_key(volume), false)
-                    .await?
-                    .is_some())
-        {
-            return Err(CatalogError::PoolBusy);
+        if let Some(volume) = record.and_then(|record| record.loaded_volume()) {
+            volume_write_binding::require_deferred_release_at(tr, ns, volume).await?;
         }
     }
     Ok(())
@@ -201,9 +236,6 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     ns: Uuid,
     serial: &str,
 ) -> Result<()> {
-    let mut uploads = key(b'0');
-    uploads.extend_from_slice(ns.as_bytes());
-    let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
     let release = if routing::drive_mode_at(tr, serial).await? {
         read_at(tr, ns, serial, None)
             .await?
@@ -217,8 +249,7 @@ pub(in crate::managed_catalog) async fn require_drained_at(
     } else {
         None
     };
-    if let Some(release) = release {
-        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
+    if release.is_some() {
         require_loaded_deferred_ip_drained_at(
             tr,
             ns,
@@ -226,6 +257,21 @@ pub(in crate::managed_catalog) async fn require_drained_at(
             &drive::devices_at(tr, ns, serial).await?,
         )
         .await?;
+    }
+    require_idle_at(tr, ns, serial, release).await
+}
+
+async fn require_idle_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    release: Option<Uuid>,
+) -> Result<()> {
+    let mut uploads = key(b'0');
+    uploads.extend_from_slice(ns.as_bytes());
+    let mut blocking = selected_pool::pending_ids_at(tr, ns, serial, 16).await?;
+    if let Some(release) = release {
+        shared_ie::require_handoff_manifest_at(tr, ns, serial, release).await?;
     } else {
         blocking.extend(shared_ie::blocking_exports_at(tr, serial).await?);
         blocking.extend(shared_ie::blocking_deposits_at(tr, serial).await?);
@@ -461,6 +507,22 @@ impl ManagedCatalog {
                         let Some(current) = read_at(&tr, ns, serial, None).await? else {
                             return Ok(true);
                         };
+                        if current.phase == LibraryHandoffPhase::Releasing {
+                            let writer = volume_write_binding::release_writer_owner_at(
+                                &tr,
+                                ns,
+                                index.volume_uuid,
+                                owner,
+                            )
+                            .await?;
+                            let expected =
+                                drive::release_loaded_index_at(&tr, ns, serial, &current, &writer)
+                                    .await?
+                                    .ok_or(CatalogError::OwnerFenced)?;
+                            // The release separately reads both Full indexes and
+                            // does not create an external re-acquire receipt here.
+                            return Ok(complete && expected == index);
+                        }
                         if current.phase != LibraryHandoffPhase::Online {
                             return Err(CatalogError::OwnerFenced);
                         }
@@ -505,6 +567,22 @@ impl ManagedCatalog {
             require_protected_route(&tr, serial).await?;
         }
         Ok(receipt)
+    }
+
+    /// A historical receipt is keyed by its original catalog and operation.
+    pub(crate) async fn library_handoff_receipt(
+        &self,
+        serial: &str,
+        namespace: Uuid,
+        operation: Uuid,
+    ) -> Result<Option<LibraryHandoff>> {
+        let tr = self.db.create_trx()?;
+        let raw = tr
+            .get(&receipt_key(namespace, serial, operation), false)
+            .await?;
+        raw.as_deref()
+            .map(|raw| decode_historical_handoff(raw, namespace, serial, operation))
+            .transpose()
     }
 
     pub(crate) async fn begin_library_handoff(

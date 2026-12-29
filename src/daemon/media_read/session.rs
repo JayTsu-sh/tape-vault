@@ -36,6 +36,40 @@ fn body_pr_window_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("TAPE_RS_WHOLE_READ_PR_WINDOW").as_deref() == Ok("4"))
 }
 
+/// Apply the independently bounded read PR window to fixed body READs only.
+/// The Guard still checks the live local read/Serving permission twice per CDB.
+fn with_body_pr_window<T, F: Fn() -> Result<()>>(
+    checked: &Guard<'_, F>,
+    bracketed: &Cell<bool>,
+    transfer: impl FnOnce(&mut dyn FnMut(&mut [u8]) -> Result<bool>) -> Result<T>,
+) -> Result<T> {
+    checked.verify_proof()?;
+    let mut verified_at = Instant::now();
+    let mut batches = 0;
+    let drive = TapeDrive::new(checked);
+    let result = transfer(&mut |buffer| {
+        if batches >= BODY_PR_WINDOW_BATCHES || verified_at.elapsed() >= BODY_PR_WINDOW_TIME {
+            checked.verify_proof()?;
+            verified_at = Instant::now();
+            batches = 0;
+        }
+        batches += 1;
+        bracketed.set(true);
+        let result = drive.read_fixed_batch(buffer);
+        bracketed.set(false);
+        if let Err(error) = &result {
+            // A short/unknown response can be classified by TapeDrive after
+            // the transport's Guard has returned. Latch it before any mode
+            // restores or further commands. Only the existing confirmed ILI
+            // return (Ok(false)) permits the established reposition fallback.
+            checked.latch_unconfirmed(error);
+        }
+        result
+    })?;
+    checked.verify_proof()?;
+    Ok(result)
+}
+
 struct VcrStart {
     value: Option<bytes::Bytes>,
     retain_previous: bool,
@@ -176,6 +210,7 @@ pub(crate) struct MountedReadLabel {
     device: String,
     epoch: u64,
     guard: (u64, usize),
+    guarded_handle: Option<uuid::Uuid>,
 }
 
 impl MountedReadLabel {
@@ -185,7 +220,19 @@ impl MountedReadLabel {
             device: device.identity().into(),
             epoch: device.session_epoch()?,
             guard: device.execution_guard()?,
+            guarded_handle: device.guarded_handle_id(),
         })
+    }
+
+    pub(crate) fn witnessed_label(
+        &self,
+        device: &dyn ScsiTransport,
+        volume: Uuid,
+    ) -> Option<&LtfsLabel> {
+        (self.guarded_handle.is_some()
+            && self.guarded_handle == device.guarded_handle_id()
+            && self.matches(device, volume))
+        .then_some(&self.label)
     }
 
     fn matches(&self, device: &dyn ScsiTransport, volume: Uuid) -> bool {
@@ -912,26 +959,9 @@ impl ActiveMediaReader<'_> {
                                         writer
                                             .read_batches(|buffer| drive.read_fixed_batch(buffer))?
                                     } else {
-                                        checked.verify_proof()?;
-                                        let mut verified_at = Instant::now();
-                                        let mut batches = 0;
-                                        let short_at = writer.read_batches(|buffer| {
-                                            if batches >= BODY_PR_WINDOW_BATCHES
-                                                || verified_at.elapsed() >= BODY_PR_WINDOW_TIME
-                                            {
-                                                checked.verify_proof()?;
-                                                verified_at = Instant::now();
-                                                batches = 0;
-                                            }
-                                            batches += 1;
-                                            // A failed READ must also block mode restoration.
-                                            bracketed_read.set(true);
-                                            let result = drive.read_fixed_batch(buffer);
-                                            bracketed_read.set(false);
-                                            result
-                                        })?;
-                                        checked.verify_proof()?;
-                                        short_at
+                                        with_body_pr_window(&checked, &bracketed_read, |read| {
+                                            writer.read_batches(read)
+                                        })?
                                     };
                                     if short_at.is_none() && !successors.is_empty() {
                                         head_timing = Some(tracked.body_read_timing());
@@ -1143,16 +1173,17 @@ impl ActiveMediaReader<'_> {
             }
             (None, None, Some(file)) => {
                 let mut range_checksums = RangeChecksumBuilder::new(&plan);
-                if range_checksums.is_some()
-                    && matches!(
-                        self.catalog
-                            .read_range_checksums(binding, 0, plan.length())
-                            .await,
-                        Ok(Some(_))
-                    )
+                let trusted = if range_checksums.is_some()
+                    && let Ok(Some(checksums)) = self
+                        .catalog
+                        .read_range_checksums(binding, 0, plan.length())
+                        .await
                 {
                     range_checksums = None;
-                }
+                    Some(checksums)
+                } else {
+                    None
+                };
                 let mut writer = DigestingFile {
                     file,
                     remaining: source.copy().size,
@@ -1160,8 +1191,20 @@ impl ActiveMediaReader<'_> {
                     range_checksums,
                     timing: measure.then(BodyWriteTiming::default),
                 };
-                let buffer_wait =
-                    whole::read_whole_body(&checked, &session.label, &plan, &mut writer)?;
+                let trusted = trusted.as_ref().filter(|_| body_pr_window_enabled());
+                let buffer_wait = match whole::read_whole_body(
+                    &checked,
+                    &session.label,
+                    &plan,
+                    &mut writer,
+                    &bracketed_read,
+                    trusted,
+                ) {
+                    Err(TapeError::ReadIntegrity(reason)) => {
+                        return Err(self.reject_read_integrity(authority, &source, reason).await);
+                    }
+                    result => result?,
+                };
                 let ReadDigest::Sha256(hash) = writer.digest else {
                     unreachable!("SHA-only sequential body proof")
                 };

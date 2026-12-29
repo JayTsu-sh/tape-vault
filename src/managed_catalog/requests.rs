@@ -192,7 +192,17 @@ pub(super) fn terminal_result(bytes: &[u8], fingerprint: &[u8]) -> Result<Publis
     if !matches!(bytes.len(), 41 | 73) {
         return Err(CatalogError::Corrupt("请求终态标记"));
     }
-    let deferred = bytes[0] == 2 && cfg!(any(test, feature = "hardware-fault-tests"));
+    if bytes[0] == 4 {
+        if bytes.len() != 41 || read_u64(&bytes[33..41]) != 0 {
+            return Err(CatalogError::Corrupt("未发令上传原请求标记"));
+        }
+        return Ok(if &bytes[1..33] == fingerprint {
+            PublishOutcome::AttemptDiscarded
+        } else {
+            PublishOutcome::OperationConflict
+        });
+    }
+    let deferred = bytes[0] == 2;
     if (!deferred && bytes[0] > 1)
         || (deferred && bytes.len() != 73)
         || (bytes[0] != 1 && read_u64(&bytes[33..41]) == 0)
@@ -217,7 +227,7 @@ pub(super) fn reservation_terminal_result(
     fingerprint: &[u8; 32],
 ) -> Result<PublishOutcome> {
     let result = terminal_result(bytes, bytes.get(1..33).unwrap_or_default())?;
-    if bytes[0] != 1 && bytes.len() != 73 {
+    if !matches!(bytes[0], 1 | 4) && bytes.len() != 73 {
         return Err(CatalogError::Corrupt("上传终态缺少原请求指纹"));
     }
     let saved = if bytes.len() == 73 {
@@ -230,6 +240,14 @@ pub(super) fn reservation_terminal_result(
     } else {
         result
     })
+}
+
+/// Exact original upload was proven never issued. Keep its immutable
+/// fingerprint at the existing operation key until a new Q is reserved.
+pub(super) fn retryable_upload_value(fingerprint: &[u8; 32]) -> Vec<u8> {
+    let mut value = terminal_value(fingerprint, None);
+    value[0] = 4;
+    value
 }
 
 pub(super) fn terminal_value(fingerprint: &[u8], version: Option<u64>) -> Vec<u8> {
@@ -868,10 +886,54 @@ pub(super) async fn purge_expired_page(
         ..RangeOption::default()
     };
     let rows = tr.get_range(&range, 1, false).await?;
+    // A future-format reference is not an ordinary terminal receipt. Validate
+    // the whole selected batch before staging any clears, even if expired.
+    for row in rows.iter() {
+        let raw = row.value();
+        target_reference::require_legacy_result(row.key(), raw)?;
+        terminal_result(raw, raw.get(1..33).unwrap_or_default())?;
+    }
+    #[cfg(feature = "fdb")]
+    let range_keys = reservation::expired_range_record_keys_at(
+        tr,
+        namespace,
+        w.first_retained,
+        limit - rows.len(),
+    )
+    .await?;
     for row in rows.iter() {
         tr.clear(row.key());
     }
+    #[cfg(feature = "fdb")]
+    {
+        for key in &range_keys {
+            tr.clear(key);
+        }
+        return Ok(rows.len() + range_keys.len());
+    }
+    #[cfg(not(feature = "fdb"))]
     Ok(rows.len())
+}
+
+/// Exercise the real retention transaction in isolated drive-route fixtures,
+/// whose legacy whole-library maintenance API deliberately refuses the route.
+#[cfg(test)]
+pub(super) async fn fixture_expire_request_window_at(
+    tr: &Transaction,
+    namespace: Uuid,
+) -> Result<usize> {
+    let initial = window(tr, namespace).await?;
+    let WindowOutcome::Advanced(rotated) =
+        maintenance::rotate(tr, namespace, initial.accepting).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    let WindowOutcome::Advanced(_) =
+        advance_floor_at(tr, namespace, initial.first_retained, rotated.accepting).await?
+    else {
+        return Err(CatalogError::Incomplete);
+    };
+    purge_expired_page(tr, namespace, MAX_PAGE).await
 }
 
 #[cfg(test)]
