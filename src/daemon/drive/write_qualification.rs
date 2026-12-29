@@ -416,35 +416,41 @@ fn lab_validation_scope(
     let Some(value) = value else {
         return Ok(None);
     };
-    let candidate: LabValidationScope = serde_json::from_slice(value.as_encoded_bytes())
-        .map_err(|_| unavailable("实带验证范围 JSON 无效"))?;
+    let Ok(candidate) = serde_json::from_slice::<LabValidationScope>(value.as_encoded_bytes())
+    else {
+        log::warn!("实带验证范围 JSON 无效，未启用试验资格");
+        return Ok(None);
+    };
+    // The trial is process-wide. Only the target writer may be affected
+    // by its settings, and an invalid trial cannot revoke FDB approval.
+    if candidate.scope.library_serial != control.serial
+        || candidate.scope.drive_serial != owner.drive
+        || candidate.scope.volume_uuid != owner.volume
+    {
+        return Ok(None);
+    }
+    // With paged-only approval, trial only the missing shared layout with
+    // the complete reviewed identity, including formatTime.
+    if let Some(scope) = approved
+        && (!candidate.shared_records || !candidate.paged_fixed || &candidate.scope != scope)
+    {
+        return Ok(None);
+    }
     candidate.scope.validate_identity().map_err(catalog)?;
     if candidate.shared_records && !candidate.paged_fixed {
         return Err(unavailable("共享实带验收必须同时启用分页连续原组"));
     }
-    // With paged-only approval the operator can trial the missing shared
-    // layout, but cannot replace the reviewed identity or omit formatTime.
-    if let Some(scope) = approved
-        && (!candidate.shared_records || &candidate.scope != scope)
-    {
+    if !candidate.paged_fixed {
         return Ok(None);
     }
-    if candidate.scope.library_serial == control.serial
-        && candidate.scope.drive_serial == owner.drive
-        && candidate.scope.volume_uuid == owner.volume
-        && (candidate.paged_fixed || candidate.shared_records)
-    {
-        log::warn!(
-            "正在试验尚未登记的实带写入能力 drive={} volume={} paged={} shared={}",
-            owner.drive,
-            owner.volume,
-            candidate.paged_fixed,
-            candidate.shared_records
-        );
-        Ok(Some(candidate))
-    } else {
-        Ok(None)
-    }
+    log::warn!(
+        "正在试验尚未登记的实带写入能力 drive={} volume={} paged={} shared={}",
+        owner.drive,
+        owner.volume,
+        candidate.paged_fixed,
+        candidate.shared_records
+    );
+    Ok(Some(candidate))
 }
 
 #[cfg(test)]

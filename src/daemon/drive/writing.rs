@@ -2785,7 +2785,8 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     let timing = raw.fixture_timing_handle();
     let permit = Arc::new(Permission::default());
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let permit_duration = Duration::from_secs(300);
+    let deadline = Instant::now() + permit_duration;
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
         assert!(permit.renew(owner.claim.round, phase, deadline));
     }
@@ -2889,6 +2890,19 @@ pub(crate) async fn fixture_paged_worker_cohort(
     let mut originals = Vec::new();
     let mut producers = Vec::new();
     let member_count = automatic_members.unwrap_or(if paged { 17u8 } else { 16u8 });
+    // The 64-member debug run can span multiple simulated leases. Renew
+    // only at completed phase boundaries. Permission::renew atomically
+    // rejects a closed or expired round, including a race with expiry.
+    let renew_scale_permit = || {
+        if automatic_members == Some(64) {
+            assert!(permit.allows(owner.claim.round, Phase::Serving));
+            assert!(permit.renew(
+                owner.claim.round,
+                Phase::Serving,
+                Instant::now() + permit_duration
+            ));
+        }
+    };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let header = STANDARD.encode(
         serde_json::to_vec(&serde_json::json!({"x-amz-meta-format": "typed-ready-original"}))
@@ -3107,6 +3121,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                     members,
                 )
                 .await;
+                renew_scale_permit();
                 if let Some((next, _, _)) = originals.get(results.len()) {
                     assert_eq!(
                         catalog.active_upload_progress(next, route).await.unwrap(),
@@ -4219,6 +4234,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
     }
     if common_fault {
+        renew_scale_permit();
         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
         let key = owner.claim.reservation();
         let leader = catalog
@@ -4481,6 +4497,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
     }
 
+    renew_scale_permit();
     let ip_recovery_start = if ip_catchup_fault {
         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
         let key = owner.claim.reservation();

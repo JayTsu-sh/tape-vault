@@ -370,14 +370,42 @@ pub(crate) async fn fixture_queued_shared_actor(
                             );
                             active.clear_write_qualification();
                         }
+                        // A broken global trial cannot revoke an independently
+                        // reviewed grant or confer a new one.
+                        let mut invalid_flags = candidate.clone();
+                        invalid_flags["paged_fixed"] = false.into();
+                        let mut other_flags = invalid_flags.clone();
+                        other_flags["scope"]["drive_serial"] = "other-drive".into();
+                        let mut unknown_profile = candidate.clone();
+                        unknown_profile["scope"]["drive_serial"] = "other-drive".into();
+                        unknown_profile["scope"]["profile"] = "unknown".into();
+                        for invalid in [
+                            unknown_profile.to_string(),
+                            other_flags.to_string(),
+                            invalid_flags.to_string(),
+                            "{".to_owned(),
+                        ] {
+                            write_qualification::TEST_VALIDATION_SCOPE
+                                .replace(Some(invalid.into()));
+                            assert_eq!(claim(&mut active).unwrap(), epoch);
+                            assert!(active.paged_continuation_qualified);
+                            assert!(!active.shared_records_qualified);
+                            active.clear_write_qualification();
+                        }
                         write_qualification::TEST_VALIDATION_SCOPE
                             .replace(Some(candidate.to_string().into()));
                         // A failed lookup cannot stand in for a clean,
                         // unqualified volume even with an exact lab scope.
                         let mut unknown = paged_only.clone();
                         unknown.scope.profile = "unrecognized".into();
+                        let mut wrong_drive = paged_only.clone();
+                        wrong_drive.scope.drive_serial = "other-drive".into();
                         let mut admitted = Vec::new();
-                        for value in [vec![0xff], serde_json::to_vec(&unknown).unwrap()] {
+                        for value in [
+                            vec![0xff],
+                            serde_json::to_vec(&unknown).unwrap(),
+                            serde_json::to_vec(&wrong_drive).unwrap(),
+                        ] {
                             runtime.block_on(
                                 catalog.fixture_replace_qualification(&qualification.scope, &value),
                             );
@@ -388,7 +416,7 @@ pub(crate) async fn fixture_queued_shared_actor(
                             ));
                             active.clear_write_qualification();
                         }
-                        assert_eq!(admitted, [(false, false); 2]);
+                        assert_eq!(admitted, [(false, false); 3]);
                         record(&paged_only).unwrap();
                     }
                 } else {

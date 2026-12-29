@@ -3488,6 +3488,15 @@ enum BodyCase {
     CommonInterrupted,
     Segments,
 }
+
+impl BodyCase {
+    // Scheduled paged groups followed by a Range and an ordinary PUT
+    // in the same session, with an optional common checkpoint fault.
+    fn paged_range_cohort(interrupt_retirement: bool) -> Self {
+        Self::PagedWorkerCohort(true, true, interrupt_retirement, false, 1, true, true)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ColdRangeCase {
     Suffix,
@@ -3733,20 +3742,15 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedIpCatchupFault
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
-        | BodyCase::PagedSharedAfterIpDebtSg => {
-            BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
-        }
+        | BodyCase::PagedSharedAfterIpDebtSg
+        | BodyCase::PagedAutomaticFixed(_)
+        | BodyCase::PagedQualifiedRoute => BodyCase::paged_range_cohort(false),
+        BodyCase::PagedAutomaticRetirement(_) => BodyCase::paged_range_cohort(true),
         BodyCase::PagedSharedTypedRecovery => {
             BodyCase::PagedWorkerCohort(true, true, false, true, 0, true, false)
         }
         BodyCase::PagedSharedRangeRecovery => {
             BodyCase::PagedWorkerCohort(true, true, true, true, 0, true, true)
-        }
-        BodyCase::PagedAutomaticRetirement(_) => {
-            BodyCase::PagedWorkerCohort(true, true, true, false, 1, true, true)
-        }
-        BodyCase::PagedAutomaticFixed(_) | BodyCase::PagedQualifiedRoute => {
-            BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::MixedWrite(30 | 32) => BodyCase::MixedWrite(10),
         BodyCase::MixedWrite(33) => BodyCase::MixedWrite(24),
