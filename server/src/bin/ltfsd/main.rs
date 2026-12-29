@@ -189,7 +189,7 @@ struct Args {
     /// 合批：这么久没有新的上传完成即提交（毫秒）
     #[arg(long, default_value_t = 2000)]
     batch_idle_ms: u64,
-    /// 合批：队列里最早的文件最多等这么久（毫秒）。带 wait 的上传的延迟上界
+    /// 固定分页合批的到达时间跨度上限（毫秒）。达到上限即分组，0 表示单文件提交
     #[arg(long, default_value_t = 60_000)]
     batch_max_wait_ms: u64,
     /// 客户端接口（HTTP）的监听地址。不给则不开

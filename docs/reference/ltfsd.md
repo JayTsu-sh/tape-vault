@@ -4,7 +4,7 @@
 
 本页由 `tools/generate-cli-reference.py` 从实际构建产物递归采集 `--help` 生成，不表示所有服务模式均支持所有命令，也不表示列出的操作均已完成硬件验收。可选命令随构建特性变化，下面的帮助为本次构建内容。
 
-构建产物 SHA256：`b17429c049125b60d484e965f0712572d73824ac27a1ad30e91e9f09a9a61ecd`。共 1 个帮助入口。
+构建产物 SHA256：`358432b4d3c00384b9b40c2133ed1078de38d3ee9443d4a748cf5def55f9bac7`。共 1 个帮助入口。
 
 ## 目录
 
@@ -44,6 +44,8 @@ Options:
           原交还或加载所属的 FDB namespace
       --verify-release-operation <UUID>
           已发起且待核验的原交还操作 UUID
+      --confirm-release-commands-drained
+          确认所有设备访问已停止，且原命令均已结清
       --apply-shared-ie-layout-offline <SERIAL>
           在原整库交还完成并排空设备命令后，核验并发布原共享 I/E 布局申请
       --shared-ie-layout-operation <UUID>
@@ -93,7 +95,7 @@ Options:
       --batch-idle-ms <BATCH_IDLE_MS>
           合批：这么久没有新的上传完成即提交（毫秒） [default: 2000]
       --batch-max-wait-ms <BATCH_MAX_WAIT_MS>
-          合批：队列里最早的文件最多等这么久（毫秒）。带 wait 的上传的延迟上界 [default: 60000]
+          固定分页合批的到达时间跨度上限（毫秒）。达到上限即分组，0 表示单文件提交 [default: 60000]
       --client-listen <CLIENT_LISTEN>
           客户端接口（HTTP）的监听地址。不给则不开
       --s3-listen <S3_LISTEN>

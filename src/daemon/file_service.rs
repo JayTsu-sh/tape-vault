@@ -15,7 +15,7 @@ pub struct BatchPolicy {
     pub max_files: usize,
     /// 这么久没有新的上传完成就提交（负载轻时延迟低）
     pub idle: Duration,
-    /// 队列里最早的文件最多等这么久（带 wait 的上传的延迟上界）
+    /// 固定分页组内最早与最晚请求的到达时间差须小于此值。零值禁止扩组。
     pub max_wait: Duration,
 }
 
