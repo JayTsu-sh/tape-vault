@@ -17,5 +17,7 @@ pub mod managed_catalog;
 pub mod management_task_id;
 pub mod replicated_pool;
 pub mod scsi;
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+mod shared_copy_audit;
 pub mod tape;
 pub mod tapefs;

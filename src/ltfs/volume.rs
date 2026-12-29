@@ -6779,6 +6779,8 @@ impl<'a> LtfsVolume<'a> {
                 return Err(TapeError::ReadIntegrity("共享记录只允许创建新文件"));
             }
             let bytes = packed.member_bytes(member);
+            #[cfg(all(test, feature = "hardware-fault-tests"))]
+            crate::shared_copy_audit::observe(crate::shared_copy_audit::Stage::LtfsDigest, bytes);
             let mut sha = Sha256::new();
             sha.update(bytes);
             let mut md5 = Md5::new();

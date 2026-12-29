@@ -516,6 +516,11 @@ impl CopyLayoutBinding {
     }
 
     #[cfg(test)]
+    pub(super) fn fixture_read_quarantine_key(&self) -> Vec<u8> {
+        read_quarantine_key(self)
+    }
+
+    #[cfg(test)]
     pub(super) fn fixture_required_copy_key(&self) -> Vec<u8> {
         required_copy_key(self.namespace, self.file, self.copy)
     }

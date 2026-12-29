@@ -2428,6 +2428,12 @@ fn deferred_shared_record_cold_checkpoint_settles_original_receipts() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；共享延迟正文结清后覆盖、删除与逐版本回收"]
+fn deferred_shared_record_reclaim_after_cold_checkpoint() {
+    run_body_fixture(BodyCase::SharedDeferredReclaim);
+}
+
+#[test]
 #[ignore = "隔离 FDB；共享原组 DP Full 独立结清"]
 fn deferred_shared_record_dp_full_retains_original_ip() {
     run_body_fixture(BodyCase::SharedDeferredCheckpoint(9));
@@ -3411,6 +3417,7 @@ enum BodyCase {
     SharedDeferredBody,
     SharedDeferredPublish,
     SharedDeferredCheckpoint(u8),
+    SharedDeferredReclaim,
     SharedDeferredFault(u8),
     SharedPublish,
     SharedLifecycle,
@@ -3688,6 +3695,12 @@ async fn reject_damaged_group_receipt(
 }
 
 async fn run_body_execution(case: BodyCase) {
+    let reclaim_after_checkpoint = case == BodyCase::SharedDeferredReclaim;
+    let case = if reclaim_after_checkpoint {
+        BodyCase::SharedDeferredCheckpoint(0)
+    } else {
+        case
+    };
     use crate::daemon::drive::ReadHopFixture;
     let read_hop = match case {
         BodyCase::PagedGetAfterDp(case) => Some(ReadHopFixture::AfterDp(case)),
@@ -7680,6 +7693,24 @@ async fn run_body_execution(case: BodyCase) {
                                 .unwrap();
                             assert_eq!(&actual, expected);
                         }
+                        if reclaim_after_checkpoint {
+                            c.confirm_recovered_writer(
+                                &serial,
+                                route,
+                                next,
+                                index,
+                                mounted.append_position(),
+                            )
+                            .await
+                            .unwrap();
+                            drop(mounted);
+                            Box::pin(c.assert_shared_reclaim(
+                                route, barcode, &intents, owner, next, library, &root,
+                            ))
+                            .await;
+                            std::fs::remove_dir_all(root).unwrap();
+                            return;
+                        }
                         if fault == 0 {
                             if !dp_only {
                                 run_normal_shared_reader(&normal_members, "settled");
@@ -8917,27 +8948,8 @@ async fn run_body_execution(case: BodyCase) {
                             assert_eq!(&read, expected);
                         }
                         drop(committed);
-                        Box::pin(crate::daemon::drive::fixture_http_deferred_singleton(
-                            crate::daemon::executor::DeviceCatalog {
-                                catalog: std::sync::Arc::new(c),
-                                serial: serial.clone(),
-                                route,
-                                storage: Default::default(),
-                            },
-                            owner,
-                            epoch,
-                            pool.id,
-                            crate::daemon::file_service::FileService::new(root.join("spool"))
-                                .unwrap(),
-                            library,
-                            0,
-                            false,
-                            false,
-                            false,
-                            false,
-                            true,
-                            false,
-                            None,
+                        Box::pin(c.assert_shared_reclaim(
+                            route, barcode, &intents, owner, epoch, library, &root,
                         ))
                         .await;
                         std::fs::remove_dir_all(root).unwrap();
