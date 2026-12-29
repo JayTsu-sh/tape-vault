@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from catalog import ROOT, catalog, mappings, rows
+from catalog import HARDWARE_FLOORS, hardware_issue, ROOT, catalog, mappings, rows
 from functional_quick import Quick, SOURCE
 from generate_plan import plan, reason, costs
 from generate_views import automation, counts, missing, views, dimensions, design_view
@@ -142,6 +142,56 @@ class Tests(unittest.TestCase):
             for point in c.points:
                 self.assertEqual(c.fields[point+' 屏障'] in output,point in c.points_at(tier))
         self.assertFalse({'HA-CROSS-05','HA-S3-02'} & Quick(self.cs).cases())
+
+    def test_every_hardware_action_has_a_risk_floor(self):
+        for c in self.cs:
+            if 'T4' not in c.levels:
+                continue
+            with self.subTest(case=c.id):
+                self.assertFalse(hardware_issue(c))
+                floor = HARDWARE_FLOORS[c.fields['实带动作']]
+                if floor == 'R0':
+                    continue
+                bad = replace(c, risk='R'+str(int(floor[1])-1))
+                self.assertIn('须至少', reason(bad,'T4',2,[],4))
+                self.assertIn(bad.id+' '+hardware_issue(bad), check_case(bad))
+
+    def test_inconsistent_device_actions_are_excluded(self):
+        online = self.by['FT-TAPE-04']
+        reader = self.by['FT-FILE-01']
+        task = self.by['FT-TASK-04']
+        for c, changes, message in [
+                (reader, {'实带动作':''}, '未定义'),
+                (reader, {'实带动作':'其他'}, '未定义'),
+                (reader, {'实带窗口':''}, '免装卸'),
+                (reader, {'实带动作':'多驱驻留读写'}, '独立驱动'),
+                (replace(online,risk='R2'), {'实带动作':'驻驱读写',
+                    '实带窗口':reader.fields['实带窗口']}, '设备命令'),
+                (reader, {'昆腾·步骤 1':'`tv tape assign BC --yes`'}, '初始化'),
+                (task, {'操作限制':''}, '逐卷授权'),
+                (task, {'实带动作':'设备控制'}, '破坏性风险')]:
+            bad = replace(c, fields={**c.fields, **changes})
+            self.assertIn(message, reason(bad,'T4',2,[],4))
+            self.assertIn(bad.id+' '+hardware_issue(bad), check_case(bad))
+        self.assertFalse(reason(online,'T1',1,[],0))
+
+    def test_pool_baseline_rotation_requires_movement_budget(self):
+        for key in ('PERF-X-14','PERF-CROSS-01'):
+            c = self.by[key]
+            self.assertEqual(c.fields['实带动作'],'装卸搬带')
+            self.assertIn('风险预算',reason(c,'T4',2,['跨物理库'],2))
+            self.assertFalse(reason(c,'T4',2,['跨物理库'],3))
+
+    def test_online_requires_mechanical_window(self):
+        for suite in (None, 'functional-quick'):
+            args = SimpleNamespace(costs=None, gate='all', tier='T4', req=['F07-003'],
+                                   drives=1, cap=[], max_risk=2, minutes=None, buffer=20,
+                                   scope='all', suite=suite)
+            result = plan(self.cs, args)
+            self.assertNotIn(self.by['FT-TAPE-04'].link, result)
+            self.assertIn(self.by['FT-TAPE-05'].link, result)
+            args.max_risk = 3
+            self.assertIn(self.by['FT-TAPE-04'].link, plan(self.cs, args))
 
     def test_replica_readback_drive_and_risk_matrix(self):
         dual, history, single = (self.by['FT-REP-'+n] for n in ('02','03','05'))

@@ -79,7 +79,7 @@
 |---|---|
 |需求 / 场景|[F18-002](../specs/functional-specification.md#f18-002) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
 |必要验证层|T2|
 |T2 取证|复现竞争与接管顺序，对照旧回调、原任务和后继占用，无幽灵执行|
 |故障时点|M7|
@@ -100,7 +100,7 @@
 |---|---|
 |需求 / 场景|[F18-002](../specs/functional-specification.md#f18-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G1 · R1 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
 |必要验证层|T2|
 |T2 取证|复现竞争与接管顺序，对照旧回调、原任务和后继占用，无幽灵执行|
 |故障时点|M3 M7|
@@ -270,7 +270,7 @@
 |---|---|
 |需求 / 场景|[F18-001](../specs/functional-specification.md#f18-001)、[F02-004](../specs/functional-specification.md#f02-004) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
 |必要验证层|T1 T3|
 |T1 取证|构造 FDB 生命周期及授权命名空间。|
 |T3 取证|实际 CLI 验证分页结果、原任务和重放。|
@@ -339,7 +339,9 @@
 |---|---|
 |需求 / 场景|[F18-002](../specs/functional-specification.md#f18-002)、[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
-|选测|G2 · R3 · 双驱及以上 · 人工|
+|选测|G2 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
+|操作限制|回收流程含最终初始化风险。仅限逐卷明确授权的牺牲样本，核实独立备份，核验可阻止初始化的屏障。取消试验中仍禁止 FORMAT，不能依赖人工抢在发令前取消。|
 |必要验证层|T2 T3 T4|
 |T2 取证|分别冻结各阶段，覆盖迟到响应和父任务成功后取消|
 |T3 取证|虚拟双驱核读写、迁移检查点和取消后的引用|

@@ -27,11 +27,13 @@
 <a id="ha-dr-02"></a>
 
 ### HA-DR-02　旧备份与较新物理卷冲突
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F17-003](../specs/functional-specification.md#f17-003) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
 |选测|G3 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T2 T4|
 |T1 取证|在隔离 FDB 比较恢复点、原意图与目录真值，保存事务版本和差异清单|
 |T2 取证|隔离副本注入备份或身份差异，记录恢复点、隔离状态与设备桩零调用|
@@ -52,6 +54,7 @@
 <a id="ha-dr-03"></a>
 
 ### HA-DR-03　从在线备份到隔离空库恢复
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F17-002](../specs/functional-specification.md#f17-002) · 可靠性 · 业务恢复|
@@ -233,7 +236,8 @@
 |---|---|
 |需求 / 场景|[F17-001](../specs/functional-specification.md#f17-001) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G2 · R1 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|模拟许可到期，按逐 CDB 轨迹核边界|
 |T3 取证|中断 FDB 后核跨窗口 READ 与客户端实收内容|
@@ -317,7 +321,8 @@
 |---|---|
 |需求 / 场景|[F17-001](../specs/functional-specification.md#f17-001) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G2 · R1 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按已完成、取消、未决分别比对唤醒和占用|
 |T3 取证|多节点恢复后核旧端退场、原任务收敛及无关请求推进|
@@ -340,7 +345,8 @@
 |---|---|
 |需求 / 场景|[F17-002](../specs/functional-specification.md#f17-002)、[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G2 · R2 · 通用 · 人工|
+|选测|G2 · R3 · 通用 · 人工|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T1 T2 T3|
 |T1 取证|核还原前后目录及预约|
 |T2 取证|冻结发布后同步前窗口|
@@ -362,7 +368,8 @@
 |---|---|
 |需求 / 场景|[F17-002](../specs/functional-specification.md#f17-002)、[F13-002](../specs/functional-specification.md#f13-002) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
-|选测|G2 · R2 · 通用 · 人工|
+|选测|G2 · R3 · 通用 · 人工|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T1 T2 T3|
 |T1 取证|核父子证明一致截点|
 |T2 取证|注入 B 未知状态|
@@ -384,7 +391,8 @@
 |---|---|
 |需求 / 场景|[F17-002](../specs/functional-specification.md#f17-002)、[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G2 · R2 · 通用 · 人工|
+|选测|G2 · R3 · 通用 · 人工|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T1 T2 T3|
 |T1 取证|核交还子状态与整库终态|
 |T2 取证|注入恢复点后外部占用|
@@ -406,7 +414,8 @@
 |---|---|
 |需求 / 场景|[F17-002](../specs/functional-specification.md#f17-002)、[F08-003](../specs/functional-specification.md#f08-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-10](../specs/invariants.md#inv-10) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G2 · R2 · 受控共享槽 · 人工|
+|选测|G2 · R3 · 受控共享槽 · 人工|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T1 T2 T3|
 |T1 取证|对照管理域、认领和恢复点|
 |T2 取证|注入旧门禁回执|

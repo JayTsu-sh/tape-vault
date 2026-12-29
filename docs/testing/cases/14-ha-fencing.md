@@ -13,6 +13,7 @@
 |需求 / 场景|[F01-001](../specs/functional-specification.md#f01-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G0 · R0 · 通用 · 人工|
+|实带动作|只读观察|
 |必要验证层|T4|
 |T4 取证|核对现场隔离、授权边界和带外恢复通道；只读准入，不发写命令|
 |故障时点|连续观测|
@@ -21,7 +22,7 @@
 |适用环境|通用|
 |数据流向|管理端 → 三节点 → FC → 物理带库|
 |角色与位置|现场负责人、节点管理员、SAN 与库管理员|
-|前置条件|【现场准入 · LIB-01 / HA-02】从 01 起按适用项核对。05 起可能触发装卸，06 会追加写入。|
+|前置条件|现场只读准入，按适用项核对清单。05～07 属于独立窗口，本轮不启动读写、故障或装卸。|
 |测试数据|现场资产清单、端口表、基准对象清单|
 |操作参考|[A](../operations/fault-injection.md#op-a)。按下方步骤选择对应动作。|
 |步骤 1|**三节点**　分别执行 A，登记版本、服务及时间。<br>**预期**　节点身份、构建及偏差可核对。|
@@ -42,6 +43,7 @@
 |需求 / 场景|[F01-001](../specs/functional-specification.md#f01-001)、[F04-001](../specs/functional-specification.md#f04-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G0 · R0 · 通用 · 人工|
+|实带动作|只读观察|
 |必要验证层|T4|
 |T4 取证|以物理 SN 与 FC 路径对应表确认多路径去重，无须装卸|
 |故障时点|连续观测|
@@ -50,7 +52,7 @@
 |适用环境|通用|
 |数据流向|管理端 → 三节点 → FC → 物理带库|
 |角色与位置|现场负责人、节点管理员、SAN 与库管理员|
-|前置条件|【现场准入 · LIB-01 / HA-02】从 01 起按适用项核对。05 起可能触发装卸，06 会追加写入。|
+|前置条件|现场只读准入，按适用项核对清单。05～07 属于独立窗口，本轮不启动读写、故障或装卸。|
 |测试数据|现场资产清单、端口表、基准对象清单|
 |操作参考|[A](../operations/fault-injection.md#op-a)、[B](../operations/fault-injection.md#op-b)。按下方步骤选择对应动作。|
 |步骤 1|**三节点**　各节点按 B 列 HBA、SCSI 地址和设备类型。<br>**预期**　区分 changer 与 tape。|
@@ -71,6 +73,7 @@
 |需求 / 场景|[F07-001](../specs/functional-specification.md#f07-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G0 · R0 · 通用 · 人工|
+|实带动作|只读观察|
 |必要验证层|T4|
 |T4 取证|实地核面板、槽位和介质清单；留存条码与地址映射，不装卸|
 |故障时点|连续观测|
@@ -79,7 +82,7 @@
 |适用环境|通用|
 |数据流向|管理端 → 三节点 → FC → 物理带库|
 |角色与位置|现场负责人、节点管理员、SAN 与库管理员|
-|前置条件|【现场准入 · LIB-01 / HA-02】从 01 起按适用项核对。05 起可能触发装卸，06 会追加写入。|
+|前置条件|现场只读准入，按适用项核对清单。05～07 属于独立窗口，本轮不启动读写、故障或装卸。|
 |测试数据|现场资产清单、端口表、基准对象清单|
 |操作参考|[A](../operations/fault-injection.md#op-a)、[B](../operations/fault-injection.md#op-b)。按下方步骤选择对应动作。|
 |步骤 1|**管理端**　按 A 查询目标库，分页取全条码。<br>**预期**　记录观测时间和归属节点。|
@@ -100,6 +103,7 @@
 |需求 / 场景|[F04-001](../specs/functional-specification.md#f04-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G0 · R0 · 通用 · 人工|
+|实带动作|只读观察|
 |必要验证层|T4|
 |T4 取证|现场核对真实设备路径、PR 持有人和许可，命令轨迹证明旧端无越权发令|
 |故障时点|连续观测|
@@ -108,7 +112,7 @@
 |适用环境|通用|
 |数据流向|管理端 → 三节点 → FC → 物理带库|
 |角色与位置|现场负责人、节点管理员、SAN 与库管理员|
-|前置条件|【现场准入 · LIB-01 / HA-02】从 01 起按适用项核对。05 起可能触发装卸，06 会追加写入。|
+|前置条件|现场只读准入，按适用项核对清单。05～07 属于独立窗口，本轮不启动读写、故障或装卸。|
 |测试数据|现场资产清单、端口表、基准对象清单|
 |操作参考|[A](../operations/fault-injection.md#op-a)、[B](../operations/fault-injection.md#op-b)。按下方步骤选择对应动作。|
 |步骤 1|**三节点**　执行 A，按设备分别记 Owner 和 Round。<br>**预期**　同一轮没有冲突执行者。|
@@ -128,9 +132,10 @@
 |---|---|
 |需求 / 场景|[F20-006](../specs/functional-specification.md#f20-006) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G0 · R2 · 通用 · 人工|
+|选测|G0 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
-|T4 取证|实带连续读取，按实际 READ 记录和独立 SHA-256 排除缓存命中|
+|T4 取证|基准 GET 可能触发召回。按 R3 核原槽、装载、READ、卷 UUID 和独立摘要，排除缓存命中。|
 |故障时点|连续观测|
 |测试目的|建立无故障时的实带读基准|
 |优先级 / 准入|P0 · 实带准入|
@@ -158,6 +163,7 @@
 |需求 / 场景|[F20-006](../specs/functional-specification.md#f20-006) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G0 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
 |T4 取证|真实持久性与冷读路径，核实际写屏障、复读长度和摘要|
 |故障时点|连续观测|
@@ -188,9 +194,10 @@
 |---|---|
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003)、[F15-002](../specs/functional-specification.md#f15-002) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R2 · 双驱及以上 · 人工|
+|选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
-|T4 取证|不同序列号驱动上的正文命令须实际重叠，保留机械手串行轨迹|
+|T4 取证|逐卷核双驱装载、机械手串行和实际正文重叠。路径故障需独立授权，不随基准读自动执行。|
 |故障时点|连续观测|
 |测试目的|证明业务的确并行使用两台实驱|
 |优先级 / 准入|P0 · 实带准入|
@@ -219,7 +226,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G0 · R0 · 通用 · 半自动|
+|选测|G0 · R1 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -249,7 +257,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R1 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -279,7 +288,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R1 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -309,7 +319,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R1 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -339,7 +350,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -369,7 +381,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -400,7 +413,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -430,7 +444,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -490,7 +505,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -521,6 +537,7 @@
 |需求 / 场景|[F01-003](../specs/functional-specification.md#f01-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|分轮延迟 FDB、设备路径恢复，核依赖未齐前无越权发令，恢复后重新核验原绑定。|
 |T3 取证|保留原目录停启三节点，模拟已装载、已离线和其他已交还库，核自动恢复范围。|
@@ -555,7 +572,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G0 · R0 · 通用 · 半自动|
+|选测|G0 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -585,7 +603,8 @@
 |---|---|
 |需求 / 场景|[F01-003](../specs/functional-specification.md#f01-003)、[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -616,7 +635,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -646,7 +666,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -708,7 +729,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -738,7 +760,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R1 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -769,7 +792,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -799,7 +823,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -829,7 +854,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 双驱及以上 · 半自动|
+|选测|G2 · R3 · 双驱及以上 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -859,7 +885,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -890,7 +917,8 @@
 |---|---|
 |需求 / 场景|[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -924,6 +952,7 @@
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G0 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T4 取证|现场核对真实设备路径、PR 持有人和许可，命令轨迹证明旧端无越权发令|
@@ -954,6 +983,7 @@
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T4 取证|现场核对真实设备路径、PR 持有人和许可，命令轨迹证明旧端无越权发令|
@@ -984,6 +1014,7 @@
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T4 取证|现场核对真实设备路径、PR 持有人和许可，命令轨迹证明旧端无越权发令|
@@ -1014,6 +1045,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T4 取证|现场核对真实设备路径、PR 持有人和许可，命令轨迹证明旧端无越权发令|
@@ -1047,7 +1079,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1103,6 +1136,7 @@
 <a id="ha-com-03"></a>
 
 ### HA-COM-03　Leader 与 D1 Owner 同节点断电
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
@@ -1133,6 +1167,7 @@
 <a id="ha-com-04"></a>
 
 ### HA-COM-04　VIP 与 D1 Owner 同节点断电
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
@@ -1168,7 +1203,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 双驱及以上 · 半自动|
+|选测|G3 · R3 · 双驱及以上 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1198,7 +1234,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1228,7 +1265,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1258,7 +1296,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1288,7 +1327,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003)、[F17-001](../specs/functional-specification.md#f17-001) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1318,7 +1358,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1348,7 +1389,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 围栏与接管|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R1 · 通用 · 半自动|
+|选测|G3 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按故障域收集许可、入口、PR 模型和命令轨迹，对比失权前后执行者|
 |T3 取证|多节点演练切换，核 VIP、Serving、模拟 PR 及独立业务请求时间线|
@@ -1404,7 +1446,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R2 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|乱序放行三代许可回调，核原绑定与发令轨迹|
 |T3 取证|两次切换后核虚拟驱动只接受当前执行者|
@@ -1448,6 +1491,7 @@
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G3 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|错开 VIP 与 PR 模型，断言新端缺 PR 不发令|
 |T3 取证|集群切入口，核虚拟设备占用及独立请求|
@@ -1491,7 +1535,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R2 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|乱序交付成功和旧失败，原终态不变|
 |T3 取证|两节点查询相同结果，原命令无重复执行|
@@ -1512,7 +1557,8 @@
 |---|---|
 |需求 / 场景|[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R2 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|预约后切断多数派，采集零新命令证据|
 |T3 取证|恢复多数派后核首个新命令与旧端迟到结果|

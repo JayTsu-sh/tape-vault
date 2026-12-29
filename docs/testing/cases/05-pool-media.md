@@ -13,6 +13,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -36,6 +37,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -59,6 +61,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -146,6 +149,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 功能 · 异常|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -190,6 +194,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -255,6 +260,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004)、[F18-001](../specs/functional-specification.md#f18-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -278,6 +284,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 功能 · 并发|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -374,6 +381,7 @@
 <a id="ft-pool-03"></a>
 
 ### FT-POOL-03　修改挂载上限
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F06-002](../specs/functional-specification.md#f06-002) · 功能 · 边界|
@@ -489,9 +497,11 @@
 |需求 / 场景|[F06-002](../specs/functional-specification.md#f06-002) · 功能 · 边界|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-12](../specs/invariants.md#inv-12) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
-|T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
+|T4 取证|仅使用已就绪的原卷，核上限拒绝无 WRITE、无装卸，再核原文件 READ、版本与摘要。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|通用|
@@ -534,6 +544,7 @@
 |需求 / 场景|[F06-002](../specs/functional-specification.md#f06-002) · 功能 · 边界|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-12](../specs/invariants.md#inv-12) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
@@ -606,6 +617,7 @@
 |需求 / 场景|[F06-005](../specs/functional-specification.md#f06-005) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
@@ -629,9 +641,10 @@
 |需求 / 场景|[F07-001](../specs/functional-specification.md#f07-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R0 · 通用 · 半自动|
+|实带动作|只读观察|
 |必要验证层|T1 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
-|T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
+|T4 取证|使用现有库存与面板记录对照条码、池归属和过滤结果，不装带读取标签。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|通用|
@@ -680,6 +693,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
@@ -703,11 +717,12 @@
 |---|---|
 |需求 / 场景|[F07-003](../specs/functional-specification.md#f07-003) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |T3 取证|虚拟驱动复现候选过滤与介质选择，核协议轨迹、任务及虚拟库存|
-|T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
+|T4 取证|按 R3 排期。槽内卷上线前核实可用驱动、原槽与占用，记录 MOVE、LOAD、标签 UUID、上线回执和实际 READ，复核原版本摘要。驱动被占时禁止自行卸下其他卷。|
 |故障时点|无|
 |优先级 / 准入|P0 · 按前置条件|
 |适用环境|通用|
@@ -733,10 +748,11 @@
 |需求 / 场景|[F07-003](../specs/functional-specification.md#f07-003) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R2 · 通用 · 半自动|
+|实带动作|目录管理|
 |必要验证层|T1 T3 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
-|T3 取证|虚拟驱动复现候选过滤与介质选择，核协议轨迹、任务及虚拟库存|
-|T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
+|T3 取证|只核对虚拟卷策略、归属和修订，不调度读写。|
+|T4 取证|仅查询并往返设置黑名单。核请求回执和策略还原，无装载、试写或上线操作。卷可留在槽内。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|通用|
@@ -759,10 +775,11 @@
 |---|---|
 |需求 / 场景|[F07-004](../specs/functional-specification.md#f07-004) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
-|T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
+|T4 取证|独占核验窗口。跟踪校验装载、标签、索引检查与复读，按实际装卸记录位置，不能用索引成功代替正文读回。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|通用|
@@ -785,7 +802,7 @@
 |---|---|
 |需求 / 场景|[F07-001](../specs/functional-specification.md#f07-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R1 · 通用 · 半自动|
 |必要验证层|T1|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |故障时点|无|
@@ -807,11 +824,12 @@
 |---|---|
 |需求 / 场景|[F07-003](../specs/functional-specification.md#f07-003) · 功能 · 异常|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |T3 取证|虚拟驱动复现候选过滤与介质选择，核协议轨迹、任务及虚拟库存|
-|T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
+|T4 取证|记录上线验证、异常卷退出、合法卷重新装载与后续选卷。核实序列号与条码，不允许从错误卷读取或向其写入。|
 |故障时点|无|
 |优先级 / 准入|P1 · 规格专项|
 |适用环境|通用|
@@ -831,7 +849,7 @@
 |---|---|
 |需求 / 场景|[F07-004](../specs/functional-specification.md#f07-004) · 功能 · 异常|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
 |必要验证层|T1 T3|
 |T1 取证|对照池成员、卷引用、策略修订与原回执，失败无部分变更|
 |T3 取证|虚拟驱动复现候选过滤与介质选择，核协议轨迹、任务及虚拟库存|
@@ -857,6 +875,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -880,6 +899,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -903,6 +923,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -926,6 +947,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-03](../specs/datasets.md#ds-tape-03)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -973,6 +995,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002)、[F18-001](../specs/functional-specification.md#f18-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -996,6 +1019,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 并发|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1019,6 +1043,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002)、[F18-001](../specs/functional-specification.md#f18-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1042,6 +1067,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 异常|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1065,6 +1091,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1088,6 +1115,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 异常|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1111,6 +1139,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G2 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1136,6 +1165,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T4|
 |T4 取证|实际装载与选带须对齐面板条码、标签 UUID、原池及设备轨迹，拒绝路径核零违规命令|
 |故障时点|无|
@@ -1155,6 +1185,7 @@
 <a id="ha-asg-01"></a>
 
 ### HA-ASG-01　分配磁带到存储池 · 受理后尚未执行
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 可靠性 · 业务恢复|
@@ -1184,6 +1215,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1210,6 +1242,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1236,6 +1269,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1255,6 +1289,7 @@
 <a id="ha-asg-05"></a>
 
 ### HA-ASG-05　分配磁带到存储池 · 业务已发布但客户端未收到结果
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 可靠性 · 业务恢复|
@@ -1284,6 +1319,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1309,6 +1345,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T1 T2 T4|
 |T1 取证|只验池归属、容量增量与预约互斥；对照双方 UUID、修订和原回执|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
@@ -1330,6 +1367,7 @@
 <a id="ha-fmt-01"></a>
 
 ### HA-FMT-01　磁带初始化与 FORMAT · 受理后尚未执行
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
@@ -1359,6 +1397,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T3 T4|
 |T2 取证|在 FORMAT 收到与完成间失权，桩记录旧端零后续写、新端不重发|
 |T3 取证|VTL 对齐双节点接管、预约及任务绑定；无法证实在途则标阻塞|
@@ -1389,6 +1428,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T3 T4|
 |T2 取证|完成 FORMAT 后只丢设备回执，原身份查结果，未知阶段不得再发一次|
 |T3 取证|VTL 复核原任务与虚拟卷身份，区分设备失答和 HTTP 丢包|
@@ -1416,6 +1456,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1435,6 +1476,7 @@
 <a id="ha-fmt-05"></a>
 
 ### HA-FMT-05　磁带初始化与 FORMAT · 业务已发布但客户端未收到结果
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
@@ -1464,6 +1506,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1489,6 +1532,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1514,6 +1558,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 时点|M3 M7|
@@ -1540,6 +1585,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1565,6 +1611,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1590,6 +1637,7 @@
 |需求 / 场景|[F07-002](../specs/functional-specification.md#f07-002)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|模拟预约和 FORMAT 确认边界，记录原绑定、命令次数与冲突请求，不使用实物|
 |T4 取证|仅设备分支核实实际卷标签与初始化命令数，对齐原池成员及回执；纯目录分配不占真机|
@@ -1676,6 +1724,7 @@
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一数据 UID 的两个 EE 别名确认正文只计一次。分页统计时更新目录并切换执行者，旧轮不得发布部分结果。|
 |T3 取证|模拟 MAM 缺字段、压缩后物理已用小于有效字节及卷头变更，核 unknown、null 和表格短横线。|
@@ -1698,7 +1747,7 @@
 |---|---|
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F07-003](../specs/functional-specification.md#f07-003) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-09](../specs/invariants.md#inv-09) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R1 · 通用 · 人工|
+|选测|G2 · R2 · 通用 · 人工|
 |必要验证层|T2 T3|
 |T2 取证|按原 CDB 注入永久读写错误、暂态错误和 TapeAlert，对照最新错误与永久故障证据。|
 |T3 取证|模拟两分区余量、写保护与换主，核管理查询、选带及各卷发令次数。禁止故意损坏实带。|
@@ -1723,6 +1772,8 @@
 |需求 / 场景|[F06-001](../specs/functional-specification.md#f06-001)、[F06-004](../specs/functional-specification.md#f06-004) · 功能|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
+|操作限制|扩容仅用明确可无损加入的兼容卷。遇需初始化的分配路径即停止，禁止借本轮授权执行格式化。|
 |必要验证层|T1 T3 T4|
 |T1 取证|检查空池准入与认领事务|
 |T3 取证|模拟无候选和加卷后的调度|
@@ -1745,6 +1796,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004)、[F09-001](../specs/functional-specification.md#f09-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|模拟分配排队与写批结清|
 |T4 取证|核真实装载及首笔新卷 WRITE|
@@ -1760,11 +1812,13 @@
 <a id="ft-pool-13"></a>
 
 ### FT-POOL-13　池内所有磁带离线再恢复原卷
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F07-003](../specs/functional-specification.md#f07-003)、[F09-002](../specs/functional-specification.md#f09-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|核在线修订和候选|
 |T3 取证|模拟全部离线及部分恢复|
@@ -1787,6 +1841,7 @@
 |需求 / 场景|[F06-003](../specs/functional-specification.md#f06-003)、[F07-003](../specs/functional-specification.md#f07-003) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-09](../specs/invariants.md#inv-09) · [DS-TAPE-03](../specs/datasets.md#ds-tape-03)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|注入 WP 及策略组合核零写|
 |T3 取证|模拟解除单卷限制后重新调度|
@@ -1809,6 +1864,7 @@
 |需求 / 场景|[F04-002](../specs/functional-specification.md#f04-002)、[F06-002](../specs/functional-specification.md#f06-002) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|核候选与角色修订|
 |T3 取证|模拟无写驱时排队|
@@ -1831,6 +1887,7 @@
 |需求 / 场景|[F06-004](../specs/functional-specification.md#f06-004)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-09](../specs/invariants.md#inv-09) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|检查候选范围和两池事务|
 |T3 取证|在模拟库核无越界 MOVE|
@@ -1876,6 +1933,7 @@
 |需求 / 场景|[F07-001](../specs/functional-specification.md#f07-001)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-01](../specs/datasets.md#ds-tape-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T3 T4|
 |T3 取证|暂停各阶段采集任务快照|
 |T4 取证|实带核标签、装卸与回读|
@@ -1898,6 +1956,7 @@
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F14-001](../specs/functional-specification.md#f14-001)、[F13-002](../specs/functional-specification.md#f13-002) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-12](../specs/invariants.md#inv-12) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|核唯一卷汇总和缺失值|
 |T3 取证|模拟两侧不等余量|
@@ -1920,6 +1979,7 @@
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F08-001](../specs/functional-specification.md#f08-001)、[F08-002](../specs/functional-specification.md#f08-002) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|模拟离库样本过期|
 |T4 取证|核真实出入库和容量采样|
@@ -1941,6 +2001,7 @@
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T1 T3 T4|
 |T1 取证|核引用迁移和统计失效|
 |T3 取证|模拟旧样本晚到|
@@ -1963,7 +2024,7 @@
 |---|---|
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F07-003](../specs/functional-specification.md#f07-003) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-09](../specs/invariants.md#inv-09) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 通用 · 人工|
+|选测|G2 · R3 · 通用 · 人工|
 |必要验证层|T1 T2 T3|
 |T1 取证|核独立故障记录和分配事务|
 |T2 取证|注入不同错误顺序|
@@ -1988,6 +2049,7 @@
 |需求 / 场景|[F06-005](../specs/functional-specification.md#f06-005)、[F09-002](../specs/functional-specification.md#f09-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|核引用和占用解除先后|
 |T3 取证|在首条 READ 后冻结|
@@ -2056,7 +2118,7 @@
 |---|---|
 |需求 / 场景|[F05-001](../specs/functional-specification.md#f05-001)、[F07-002](../specs/functional-specification.md#f07-002)、[F05-002](../specs/functional-specification.md#f05-002) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-05](../specs/invariants.md#inv-05) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
-|选测|G2 · R2 · 通用 · 人工|
+|选测|G2 · R3 · 通用 · 人工|
 |必要验证层|T2 T3|
 |T2 取证|在选带和发令之间改变观测|
 |T3 取证|模拟设备回传与登记不同的卷标及槽位|

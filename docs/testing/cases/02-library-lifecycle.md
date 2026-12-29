@@ -13,6 +13,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -36,6 +37,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F12-004](../specs/functional-specification.md#f12-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -59,6 +61,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -82,6 +85,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -105,6 +109,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F12-004](../specs/functional-specification.md#f12-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -128,6 +133,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -223,6 +229,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -246,6 +253,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -269,6 +277,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -292,6 +301,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -315,6 +325,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -338,6 +349,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -361,6 +373,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -384,6 +397,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -407,6 +421,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -432,9 +447,10 @@
 |需求 / 场景|[F01-001](../specs/functional-specification.md#f01-001)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R0 · 通用 · 半自动|
+|实带动作|只读观察|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
-|T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
+|T4 取证|对照实库序列号、已有装载与路径清单，只读核验当前状态，不触发纳管。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|通用|
@@ -461,10 +477,11 @@
 |需求 / 场景|[F02-003](../specs/functional-specification.md#f02-003)、[F07-001](../specs/functional-specification.md#f07-001)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R1 · 通用 · 半自动|
+|实带动作|目录管理|
 |必要验证层|T1 T2 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
-|T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
+|T4 取证|仅读取库存并更新观测记录，核任务身份、条码和位置。禁止触发装卸或重新接管。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|通用|
@@ -513,6 +530,7 @@
 |需求 / 场景|[F01-001](../specs/functional-specification.md#f01-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -536,6 +554,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -559,6 +578,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -607,6 +627,7 @@
 |需求 / 场景|[F01-001](../specs/functional-specification.md#f01-001) · 功能 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -654,6 +675,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -701,6 +723,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -724,6 +747,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -748,6 +772,7 @@
 |需求 / 场景|[F02-002](../specs/functional-specification.md#f02-002) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -772,6 +797,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -795,6 +821,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -818,6 +845,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001)、[F04-001](../specs/functional-specification.md#f04-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -865,6 +893,7 @@
 |需求 / 场景|[F02-002](../specs/functional-specification.md#f02-002) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -939,6 +968,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R4 · 通用 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T4|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
 |故障时点|无|
@@ -964,6 +994,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 跨物理库 · 人工|
+|实带动作|设备控制|
 |必要验证层|T4|
 |T4 取证|两个真实独立机械手和驱动集合，按时间对齐 A 的在途请求、B 的纳管阶段和两侧独立介质轨迹|
 |故障时点|连续观测|
@@ -984,6 +1015,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F12-002](../specs/functional-specification.md#f12-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T4|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
 |故障时点|无|
@@ -1008,6 +1040,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1031,6 +1064,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1055,6 +1089,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1078,6 +1113,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1102,6 +1138,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1125,6 +1162,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1148,6 +1186,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F16-001](../specs/functional-specification.md#f16-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1171,6 +1210,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F02-005](../specs/functional-specification.md#f02-005) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 取证|真实库核 SN、装载卷与 PR，排空前后对齐交还回执、必要屏障和设备许可|
@@ -1195,6 +1235,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F02-005](../specs/functional-specification.md#f02-005) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |T4 时点|M4 M5|
@@ -1220,6 +1261,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -1244,6 +1286,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -1290,6 +1333,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -1314,6 +1358,7 @@
 |需求 / 场景|[F02-002](../specs/functional-specification.md#f02-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -1337,6 +1382,7 @@
 |需求 / 场景|[F02-002](../specs/functional-specification.md#f02-002) · 可靠性 · 边界|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|对照登记、Active 路由、原任务和设备归属，重复请求不新建记录|
 |T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
@@ -1361,7 +1407,7 @@
 |---|---|
 |需求 / 场景|[F02-003](../specs/functional-specification.md#f02-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
-|选测|G1 · R0 · 通用 · 半自动|
+|选测|G1 · R1 · 通用 · 半自动|
 |必要验证层|T2|
 |T2 取证|在原任务屏障换序回调，对照调用桩、登记与设备保护，杜绝错误放权|
 |故障时点|连续观测|
@@ -1386,6 +1432,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|核库存与空槽分配同次提交。|
 |T4 取证|对照面板、CDB 与实际条码位置。|
@@ -1406,6 +1453,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T4|
 |T1 取证|检查原任务、原库存及状态转换。|
 |T4 取证|核原盘位置、可用槽与设备命令。|
@@ -1445,7 +1493,7 @@
 |---|---|
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-11](../specs/invariants.md#inv-11) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
 |必要验证层|T1 T3|
 |T1 取证|核预览与受理事务边界。|
 |T3 取证|CLI、SDK 或 HTTP 对照回执，虚拟设备核零迟到副作用。|
@@ -1466,6 +1514,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-11](../specs/invariants.md#inv-11) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|固定设备扫描顺序，忙条件优先。|
 |T4 取证|对照业务实际读写、设备 PR、CDB 与目录状态。|
@@ -1486,6 +1535,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004) · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-11](../specs/invariants.md#inv-11) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|控制封存、驱动归属、轮次与迟到返回。|
 |T4 取证|真实读回精确 DP/IP，核释放次序和跨节点 CDB 零重复。|
@@ -1508,6 +1558,7 @@
 |需求 / 场景|[F01-003](../specs/functional-specification.md#f01-003)、[F16-001](../specs/functional-specification.md#f16-001)、[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|模拟三节点轮换和回执丢失|
 |T4 取证|核真实 VIP、PR 和跨节点读回|
@@ -1529,6 +1580,7 @@
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-05](../specs/invariants.md#inv-05) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|模拟枚举延迟和路径改号|
 |T3 取证|重启服务并分批恢复设备|
@@ -1566,11 +1618,13 @@
 <a id="ha-start-04"></a>
 
 ### HA-START-04　双库启动时仅一库可达
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F02-001](../specs/functional-specification.md#f02-001)、[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-09](../specs/invariants.md#inv-09) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 跨物理库 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|注入单库缺失|
 |T3 取证|模拟两套设备独立恢复|
@@ -1587,11 +1641,13 @@
 <a id="ha-start-05"></a>
 
 ### HA-START-05　已交还库与正常纳管库同时重启
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 跨物理库 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|核交还状态和启动决策|
 |T3 取证|模拟一库在线一库释放|

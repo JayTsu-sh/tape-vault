@@ -57,7 +57,7 @@
 |---|---|
 |需求 / 场景|[F01-004](../specs/functional-specification.md#f01-004)、[F18-001](../specs/functional-specification.md#f18-001) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-12](../specs/invariants.md#inv-12) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R1 · 通用 · 半自动|
 |必要验证层|T1|
 |T1 取证|比对命名空间哨兵、配置修订及请求表，拒绝路径不新增路由或任务|
 |故障时点|无|

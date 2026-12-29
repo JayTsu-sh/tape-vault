@@ -11,6 +11,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001)、[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
 |T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
@@ -44,10 +45,12 @@
 |需求 / 场景|[F15-002](../specs/functional-specification.md#f15-002) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R2 · 双驱及以上 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
-|T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
+|T4 取证|两卷各自已驻驱。按 SN 记录正文命令实际重叠、队列与完成时间，全程无机械移动。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|双驱及以上 · 条件专项，两卷、两个独立业务终端|
@@ -68,10 +71,12 @@
 |需求 / 场景|[F05-002](../specs/functional-specification.md#f05-002)、[F15-002](../specs/functional-specification.md#f15-002) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R2 · 双驱及以上 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
-|T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
+|T4 取证|两卷各自已驻驱。按 SN 记录正文命令实际重叠、队列与完成时间，全程无机械移动。|
 |故障时点|无|
 |优先级 / 准入|P1 · 按前置条件|
 |适用环境|双驱及以上 · 条件专项，两卷、两个独立业务终端|
@@ -92,6 +97,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G0 · R3 · 仅单驱 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|虚拟单驱连续写 A，核无异卷等待时复用已装载卷|
 |T4 取证|核面板和真实 UNLOAD/MOVE 计数，写回执后 A 驻留且同卷追加可读|
@@ -116,11 +122,12 @@
 |---|---|
 |需求 / 场景|[F04-002](../specs/functional-specification.md#f04-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 双驱及以上 · 半自动|
+|选测|G1 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
-|T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
+|T4 取证|批准窗口内核暂停策略、驱动候选和实际读路径，记录装卸与恢复。矛盾位置仅用隔离夹具。|
 |故障时点|无|
 |优先级 / 准入|P1 · 专项|
 |适用环境|双驱及以上。|
@@ -135,11 +142,13 @@
 <a id="ft-io-06"></a>
 
 ### FT-IO-06　连续整读的 VCR 锚点边界
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002)、[F10-006](../specs/functional-specification.md#f10-006)、[F15-005](../specs/functional-specification.md#f15-005) · 功能 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
@@ -163,7 +172,8 @@
 |---|---|
 |需求 / 场景|[F15-002](../specs/functional-specification.md#f15-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 双驱及以上 · 半自动|
+|选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
@@ -188,6 +198,7 @@
 |需求 / 场景|[F15-005](../specs/functional-specification.md#f15-005) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
@@ -212,6 +223,7 @@
 |需求 / 场景|[F05-001](../specs/functional-specification.md#f05-001)、[F12-004](../specs/functional-specification.md#f12-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
 |T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
@@ -236,6 +248,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001)、[F15-003](../specs/functional-specification.md#f15-003) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
 |T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
@@ -260,6 +273,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|在指定虚拟拓扑回放排队，核命令重叠、串行搬移和业务完成次序|
 |T4 取证|需实际驱动位置与时序，按 SN 对齐 READ、WRITE、装卸、排队和完成时间|
@@ -284,6 +298,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001) · 功能 · 时序|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T2 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T2 取证|用模拟时钟与队列屏障，核实际候选顺序、许可代次、唤醒与释放互斥|
@@ -307,6 +322,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001) · 功能 · 时序|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T2 T3 T4|
 |T1 取证|用同一决策读版本查队列、候选和占用，记录冲突事务及准入次序|
 |T2 取证|用模拟时钟与队列屏障，核实际候选顺序、许可代次、唤醒与释放互斥|
@@ -332,6 +348,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001)、[F15-004](../specs/functional-specification.md#f15-004)、[F12-004](../specs/functional-specification.md#f12-004) · 功能 · 并发 · 恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|在 B 取消和 A 卸载决策两侧分别冻结，核服务端确认与在途桩计数|
 |T3 取证|虚拟单驱记录 B 退出、A 驻留与 C 复读，未决不能重复卸载|
@@ -355,6 +372,8 @@
 |需求 / 场景|[F15-005](../specs/functional-specification.md#f15-005)、[F09-002](../specs/functional-specification.md#f09-002) · 功能 · 并发 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-04](../specs/invariants.md#inv-04)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T2 T4|
 |T2 取证|构造 8/9/16/17 候选与 50 ms 两侧时钟，核收集预算和排序屏障|
 |T4 取证|仅复核正常连续读取对应的真实定位数与读取顺序，不在真机造超时|
@@ -378,6 +397,8 @@
 |需求 / 场景|[F15-005](../specs/functional-specification.md#f15-005)、[F10-006](../specs/functional-specification.md#f10-006)、[F20-006](../specs/functional-specification.md#f20-006) · 功能 · 可靠性 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-04](../specs/invariants.md#inv-04)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T2 T4|
 |T2 取证|模拟短记录、取消与布局变更，查退回位置和剩余队列顺序|
 |T4 取证|只验证正常连续 READ 的物理范围及摘要，不在真机制造短记录|
@@ -482,7 +503,8 @@
 |---|---|
 |需求 / 场景|[F15-005](../specs/functional-specification.md#f15-005) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|同时放行旧唤醒与新释放检查，核对候选代次|
 |T3 取证|重启虚拟调度节点，核新占用和最终队列|
@@ -504,6 +526,7 @@
 |需求 / 场景|[F15-005](../specs/functional-specification.md#f15-005)、[F06-002](../specs/functional-specification.md#f06-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|单驱两池、双驱三池分别执行。追加一轮让某池无候选，核健康池继续推进。|
 |T4 取证|按现场 D 台合法写驱准备 D+1 个池，以驱动序列号和正文 WRITE 时间线确认真实竞争。|
@@ -526,6 +549,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001)、[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T2 T3 T4|
 |T1 取证|核同池同卷共用召回、两个等待身份和最后退出后的记录。|
 |T2 取证|让退出先于登记或晚于登记提交但早于回执，核无迟到复活。另模拟入口崩溃，以 FDB 版本租期到期为准。|
@@ -552,6 +576,7 @@
 |需求 / 场景|[F15-001](../specs/functional-specification.md#f15-001)、[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟多批次抢占|
 |T4 取证|核三卷实际写入与轮换|
@@ -567,11 +592,13 @@
 <a id="ft-mpool-03"></a>
 
 ### FT-MPOOL-03　双驱五池持续并发归档
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F15-002](../specs/functional-specification.md#f15-002)、[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|复现过载后的唤醒|
 |T4 取证|按 SN 核两个实际 WRITE 区间|
@@ -593,6 +620,7 @@
 |需求 / 场景|[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟连续追加的批次边界|
 |T4 取证|实际核大文件尾与小文件落带|
@@ -614,6 +642,7 @@
 |需求 / 场景|[F15-002](../specs/functional-specification.md#f15-002)、[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟空闲驱动先后变化|
 |T4 取证|核 READ 与 WRITE 的实际重叠|
@@ -635,6 +664,7 @@
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001)、[F15-005](../specs/functional-specification.md#f15-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|注入单卷故障并核其他池推进|
 |T4 取证|实带仅以临界卷不足验收|
@@ -656,6 +686,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003)、[F15-005](../specs/functional-specification.md#f15-005) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|控制失权与迟到响应|
 |T3 取证|模拟两驱降为一驱|

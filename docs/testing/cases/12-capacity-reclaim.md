@@ -10,7 +10,8 @@
 |---|---|
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001) · 功能 · 并发 · 边界|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T4|
 |T1 取证|对照源引用、容量预约与子任务谱系，未决时保持原保护|
 |T4 取证|真实末端容量、EOM 与残差由驱动报告，核原卷尾部、收尾空间及换卷记录|
@@ -33,7 +34,8 @@
 |---|---|
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T4|
 |T1 取证|对照源引用、容量预约与子任务谱系，未决时保持原保护|
 |T4 取证|真实末端容量、EOM 与残差由驱动报告，核原卷尾部、收尾空间及换卷记录|
@@ -57,6 +59,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -82,6 +85,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G2 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -106,6 +110,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -130,6 +135,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -154,6 +160,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -178,6 +185,7 @@
 |需求 / 场景|[F13-006](../specs/functional-specification.md#f13-006)、[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -202,6 +210,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -226,6 +235,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -250,6 +260,7 @@
 |需求 / 场景|[F14-003](../specs/functional-specification.md#f14-003) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T1 T2 T4|
 |T1 取证|核对跨域旧引用和退休条件，不得仅查当前文件目录|
 |T2 取证|在 64 代两侧注入断链，断言未决时 FORMAT 桩计数为零|
@@ -271,11 +282,14 @@
 <a id="ft-e2e-04"></a>
 
 ### FT-E2E-04　普通池连续写入自动换卷与边界文件读回
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
+|操作限制|扩容仅用明确可无损加入的兼容卷。遇需初始化的分配路径即停止，禁止借本轮授权执行格式化。|
 |必要验证层|T3 T4|
 |T3 取证|虚拟库按安全余量触发自动换卷，核精确边界和换卷后首个追加。|
 |T4 取证|用已授权追加的临界卷，核真实 WRITE、收尾证明、卷位置和两卷冷读。禁止为命中边界擦带或制造物理短写。|
@@ -302,6 +316,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002)、[F20-004](../specs/functional-specification.md#f20-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G2 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T4|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
 |操作限制|涉及初始化或擦除须逐卷明确授权，确认销毁范围，结果未明不得重发。|
@@ -327,6 +342,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -352,6 +368,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-10](../specs/invariants.md#inv-10)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -377,6 +394,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-10](../specs/invariants.md#inv-10)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G1 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 取证|以真实介质核实迁移目的可读及源保护，保存卷引用、读回摘要和 FORMAT 轨迹|
@@ -402,6 +420,7 @@
 |需求 / 场景|[F14-004](../specs/functional-specification.md#f14-004) · 可靠性 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-10](../specs/invariants.md#inv-10)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G2 · R4 · 双驱及以上 · 人工|
+|实带动作|破坏性风险|
 |必要验证层|T1 T2 T4|
 |T1 取证|查双向谱系，第三后继唯一，第四个后继和缺边均被阻止|
 |T2 取证|注入取消未决或提交丢回执，对照后继创建次数和原回执，禁止设备销毁|
@@ -432,6 +451,7 @@
 |需求 / 场景|[F14-002](../specs/functional-specification.md#f14-002) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
 |选测|G2 · R4 · 双驱及以上 · 半自动|
+|实带动作|破坏性风险|
 |必要验证层|T2 T4|
 |T2 取证|中断原子任务并重放结果，核源引用、谱系、目的发布次数和 FORMAT 桩计数|
 |T4 时点|M3|
@@ -547,6 +567,7 @@
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001)、[F06-004](../specs/functional-specification.md#f06-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|核对最后预约、失败或待处理回执与新增卷的唯一池归属。|
 |T3 取证|模拟最后一盘耗尽，保留其他池空闲卷，验证无跨池借用和迟到重放。|
@@ -594,6 +615,7 @@
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|以小容量卷复现两次边界|
 |T4 取证|用临界卷记录两次真实卸载和装载|
@@ -636,6 +658,7 @@
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001)、[F15-003](../specs/functional-specification.md#f15-003) · 功能|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|比对并发预约和事务顺序|
 |T3 取证|核共享换卷命令与独立回执|
@@ -658,6 +681,7 @@
 |需求 / 场景|[F06-002](../specs/functional-specification.md#f06-002)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|检查候选过滤|
 |T3 取证|模拟已发布但索引尚待追平的计数|
@@ -680,6 +704,7 @@
 |需求 / 场景|[F14-001](../specs/functional-specification.md#f14-001)、[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|控制退带前屏障|
 |T3 取证|重放接管和旧端迟到|

@@ -2,13 +2,17 @@
 import argparse
 import csv
 from math import ceil
-from catalog import ROOT, LEVELS, TOPO, catalog
+from catalog import ROOT, LEVELS, TOPO, catalog, hardware_issue
 from functional_quick import Quick
 
 
 def reason(c, t, drives, caps, risk):
     if t not in c.levels:
         return '本层无验收分支'
+    if t == 'T4':
+        problem = hardware_issue(c)
+        if problem:
+            return problem
     if t in ('T2','T3','T4'):
         if drives == 1 and c.topology in ('双驱及以上','跨物理库'):
             return '需要独立驱动器'
@@ -112,7 +116,7 @@ def plan(cs, args):
             timing_note = f'{point}<br>{barrier}' if barrier else point
             notice = c.fields.get('环境影响','')
             if args.tier == 'T4':
-                notice += c.fields.get('实带窗口','')
+                notice += c.hardware_limit
             if notice:
                 branches += '<br>'+notice
             selected.append(f'|{c.link}|{c.title}{branches}|{timing_note}|{c.risk} · {c.topology}|{cost}|{c.evidence(args.tier)}|{later}|')

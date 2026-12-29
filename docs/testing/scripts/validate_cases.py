@@ -1,7 +1,7 @@
 """Check contracts, internal references and reproducibility without rewriting files."""
 import re
 from collections import Counter
-from catalog import ROOT, LEVELS, POINTS, TOPO, read, catalog, requirements, rows, mappings
+from catalog import hardware_issue, ROOT, LEVELS, POINTS, TOPO, read, catalog, requirements, rows, mappings
 from generate_plan import costs
 from generate_views import views, missing, DIMENSIONS
 from render_spec_html import DST, render
@@ -16,16 +16,15 @@ WINDOWS = {
 
 
 # These combinations require the operation/topology even when their title is observational.
-MEDIA_MOVE_CASES = {'HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02', 'HA-READ-10', 'PERF-X-08', 'FT-S3-04', 'FT-IDX-03', 'FT-IO-06', 'FT-LTFS-01',
-                    'FT-REP-03', 'FT-REP-05'}
 DUAL_DRIVE_FAULT_CASES = {'HA-COM-02', 'HA-VIP-05'}
 
 
 def check_case(c):
     errors = []
     f = c.fields
-    if c.id in MEDIA_MOVE_CASES and c.risk not in {'R3', 'R4'}:
-        errors.append('包含装卸或搬带的组合不得低于 R3')
+    issue = hardware_issue(c)
+    if issue:
+        errors.append(issue)
     if c.id == 'FT-REP-02' and (c.topology != '双驱及以上' or c.risk != 'R2'):
         errors.append('驻驱逐成员读回须按双驱及以上、R2 选测')
     if c.id == 'FT-REP-05' and c.topology != '仅单驱':
@@ -91,7 +90,7 @@ def check_case(c):
     for n in ('前置条件','步骤 1','步骤 2','步骤 3'):
         if not f.get(n) or (n.startswith('步骤') and '预期' not in f[n]):
             errors.append('缺步骤或预期 '+n)
-    if c.risk=='R4' and '逐卷明确授权' not in f.get('操作限制',''):
+    if 'T4' not in c.levels and c.risk=='R4' and '逐卷明确授权' not in f.get('操作限制',''):
         errors.append('缺逐卷授权')
     if not {'取证要点','取证与收尾'} & f.keys():
         errors.append('缺独立证据')

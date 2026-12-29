@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 from functional_quick import Quick
 from generate_plan import reason
-from catalog import ROOT, LEVELS, POINTS, catalog, mappings, read, requirements, rows, smoke
+from catalog import HARDWARE_FLOORS, ROOT, LEVELS, POINTS, catalog, mappings, read, requirements, rows, smoke
 
 
 def table(header, data):
@@ -115,7 +115,7 @@ def quick_view(cs):
         body.append(table('用例|场景|拓扑与风险|时点与参数|本层断言及证据|仍需实带',(
             (c.link,c.title,c.topology+' '+c.risk,
              '、'.join(c.points_at(t))+' · '+('、'.join(q.branches(c,t)) or '按正文'),
-             c.evidence(t),'本层验收' if t=='T4' else c.evidence('T4') if c in hardware else '无需')
+             c.evidence(t),c.hardware_limit if t=='T4' else c.evidence('T4') if c in hardware else '无需')
             for c in group)))
     return page('功能快速全覆盖 · Functional Quick','\n\n'.join(body))
 
@@ -127,17 +127,27 @@ def execution_views(cs):
         params = '、'.join(c.branches_at(t))
         prefix = (pts+' · ' if pts!='无' else '') + (params+' · ' if params else '')
         extra = c.fields.get(t+' 附加能力')
-        window = c.fields.get('实带窗口','') if t=='T4' else ''
-        return ('另需'+extra+' · ' if extra else '')+prefix+c.evidence(t)+window+c.fields.get('环境影响','')
+        window = '<br>'+c.hardware_limit if t=='T4' else ''
+        impact = c.fields.get('环境影响','')
+        if t != 'T3' and impact.startswith('仅隔离模拟环境'):
+            impact = ''
+        return ('另需'+extra+' · ' if extra else '')+prefix+c.evidence(t)+window+impact
     groups = {key:[c for c in cs if c.scope==key] for key in SCOPES}
     intro = ['[客户业务验收](business-acceptance.md) · [底层协议回归](protocol-regression.md)', '[G0 冒烟](smoke.md) · [功能快速全覆盖](functional-quick.md) · [功能完整回归](functional.md) · [可靠性专项](reliability.md) · [性能与长稳](performance.md)',
              '按最高必要环境互斥分组。每个编号只计一次，组内所有必要层均须分别取证。只按单层排期请查[分层候选](environments.md)。']
+    intro.append(table('最高必要层|R0|R1|R2|R3|R4|去重合计', (
+        (tier, *(str(sum(c.risk == 'R'+str(i) for c in group)) for i in range(5)), str(len(group)))
+        for tier in LEVELS if (group := [c for c in cs if c.levels[-1] == tier]))))
     for key,label in SCOPES.items():
         group = groups[key]
         intro.append(f'## [{label}](select-{key}.md) · {len(group)} 个')
         parts = [f'共 {len(group)} 个主场景。各行均为设计要求，不能直接计为已通过。'
                  ' [分层说明](../operations/evidence.md) · [排期](../operations/environment.md)']
         if key == 'hardware':
+            parts.append(table('实带动作|动作最低风险|场景数', (
+                (action, floor, str(len(items)))
+                for action, floor in HARDWARE_FLOORS.items()
+                if (items := [c for c in group if c.fields.get('实带动作') == action]))))
             parts.append('现场只排 T4 列的物理断言。T4 包含现场只读准入，未必需要装带。R4 单独排期并逐卷明确授权，故障注入另核影响范围。')
         if key == 'simulation':
             parts.append('T2 用隔离故障桩，T3 使用 HOLO/VTL 和集群。可在此完成本组断言，不能据此证明其他场景的机械、介质或性能指标。')

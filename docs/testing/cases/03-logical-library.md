@@ -282,6 +282,7 @@
 |需求 / 场景|[F03-001](../specs/functional-specification.md#f03-001)、[F03-002](../specs/functional-specification.md#f03-002)、[F05-002](../specs/functional-specification.md#f05-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|注入 D1 不可用和 P1 无空间，核路由与独立推进|
 |T3 取证|模拟同库双驱及一台机械手，核互斥和两侧读回|

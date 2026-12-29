@@ -13,6 +13,7 @@
 |需求 / 场景|[F05-001](../specs/functional-specification.md#f05-001)、[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|
@@ -36,6 +37,7 @@
 |需求 / 场景|[F05-001](../specs/functional-specification.md#f05-001)、[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|
@@ -59,6 +61,7 @@
 |需求 / 场景|[F05-001](../specs/functional-specification.md#f05-001)、[F05-003](../specs/functional-specification.md#f05-003)、[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|
@@ -109,6 +112,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T4|
 |T1 取证|比对槽表、站锁、批次和预约的前后快照，错误不发布残缺库存|
 |T4 取证|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|
@@ -134,6 +138,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -156,6 +161,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -178,6 +184,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -200,6 +207,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -245,6 +253,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F08-002](../specs/functional-specification.md#f08-002)、[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 受控共享槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|模拟控制器验证单项继续排队、拒绝结果和命令计数|
 |T4 取证|现场记录原槽、站锁、门周期、在位代次、每盘条码及实际 MOVE 轨迹|
@@ -260,6 +269,7 @@
 <a id="ha-ie-10"></a>
 
 ### HA-IE-10　共享 I/E 批次提交未知后继续原队列
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 可靠性|
@@ -288,6 +298,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -310,6 +321,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -332,6 +344,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -354,6 +367,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能 · 异常|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -378,6 +392,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 共享槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -451,6 +466,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -473,6 +489,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -496,6 +513,7 @@
 |需求 / 场景|[F07-003](../specs/functional-specification.md#f07-003)、[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -518,6 +536,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 兼容|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -540,6 +559,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -631,6 +651,7 @@
 |需求 / 场景|[F07-003](../specs/functional-specification.md#f07-003)、[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -653,6 +674,7 @@
 |需求 / 场景|[F05-001](../specs/functional-specification.md#f05-001)、[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -675,6 +697,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -720,6 +743,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -738,11 +762,13 @@
 <a id="ft-e2e-03"></a>
 
 ### FT-E2E-03　出入库后读取原版本
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
 |T4 取证|实物移动须对照元素地址、前后槽位、条码及 MOVE 次数，未决不盲目再搬|
 |故障时点|无|
@@ -763,6 +789,7 @@
 <a id="ha-exp-01"></a>
 
 ### HA-EXP-01　独占 I/E 出库 · 受理后尚未执行
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 可靠性 · 业务恢复|
@@ -791,6 +818,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -816,6 +844,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -844,6 +873,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -862,6 +892,7 @@
 <a id="ha-exp-05"></a>
 
 ### HA-EXP-05　独占 I/E 出库 · 业务已发布但客户端未收到结果
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 可靠性 · 业务恢复|
@@ -890,6 +921,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -914,6 +946,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实出库核源槽、I/E 和取走前后条码，按命令轨迹排除重复 MOVE|
@@ -933,6 +966,7 @@
 <a id="ha-inb-01"></a>
 
 ### HA-INB-01　独占 I/E 原卷入库 · 受理后尚未执行
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 可靠性 · 业务恢复|
@@ -961,6 +995,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -986,6 +1021,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -1011,6 +1047,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -1029,6 +1066,7 @@
 <a id="ha-inb-05"></a>
 
 ### HA-INB-05　独占 I/E 原卷入库 · 业务已发布但客户端未收到结果
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 可靠性 · 业务恢复|
@@ -1057,6 +1095,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -1081,6 +1120,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-06](../specs/invariants.md#inv-06)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|真实入库核 I/E、目的槽和卷 UUID，按面板与命令轨迹排除错卷或重复搬入|
@@ -1106,6 +1146,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 共享槽|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G3 · R3 · 共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1128,6 +1169,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 共享槽|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G3 · R3 · 共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1150,6 +1192,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 共享槽|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G3 · R3 · 共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1172,6 +1215,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 共享槽|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G3 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1194,6 +1238,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 共享槽|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G3 · R3 · 共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1216,6 +1261,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003)、[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 共享槽|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G3 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T4|
 |T2 取证|回放源目标快照与站锁，按原任务数 MOVE，证据冲突不再发令|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1240,9 +1286,10 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R0 · 共享槽 · 半自动|
+|实带动作|只读观察|
 |必要验证层|T1 T4|
 |T1 取证|比对槽表、站锁、批次和预约的前后快照，错误不发布残缺库存|
-|T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
+|T4 取证|静态比对面板和共享站地址、可用方向与在位代次，不开门、不取放、不申请站锁。|
 |故障时点|无|
 |优先级 / 准入|P1 · 功能 · 共享槽|
 |测试目的|共享 I/E · 映射，验证各阶段结果及资源边界。|
@@ -1262,6 +1309,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1305,6 +1353,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1326,6 +1375,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1347,6 +1397,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1368,6 +1419,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1389,6 +1441,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|使用匹配布局的虚拟库，核库存、预约与批次交接；不证明真实门周期|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1432,6 +1485,7 @@
 |需求 / 场景|[F08-003](../specs/functional-specification.md#f08-003) · 功能 · 共享槽|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 受控共享槽 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T4|
 |T1 取证|比对槽表、站锁、批次和预约的前后快照，错误不发布残缺库存|
 |T4 取证|实际共享站需核门周期或机械布局、站锁、在位代次与盘点，虚拟槽不能证明有人取放|
@@ -1522,6 +1576,7 @@
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-10](../specs/invariants.md#inv-10) · [DS-MAP-01](../specs/datasets.md#ds-map-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|分别控制 MOVE 返回、探测超时和节点就绪顺序。|
 |T4 取证|同步比对三节点 CDB、状态、现场槽位和轮次。|
@@ -1541,7 +1596,8 @@
 |---|---|
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-10](../specs/invariants.md#inv-10) · [DS-MAP-01](../specs/datasets.md#ds-map-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|回放事件序号、设备类型和本地作用域矩阵。|
 |T3 取证|对照执行通道、实际虚拟命令和归槽诊断。|
@@ -1556,11 +1612,13 @@
 <a id="ft-exp-14"></a>
 
 ### FT-EXP-14　归档或读取期间出库另一盘空闲磁带
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F15-002](../specs/functional-specification.md#f15-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|用模拟库延长移动时间，交叉验证同池和异池数据路径，核移动失败不撤销无关回执。|
 |T4 取证|实际驱动已装载 A，B 从存储槽移到独占 I/E。对齐实际 READ 或 WRITE、MOVE、回执及面板位置。|
@@ -1585,6 +1643,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-07](../specs/invariants.md#inv-07) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|冻结排队和 MOVE 在途|
 |T4 取证|比对真实门操作与槽位|
@@ -1606,6 +1665,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-07](../specs/invariants.md#inv-07) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|模拟身份未核和归槽未确认|
 |T4 取证|实际对照 E、目标槽及标签|
@@ -1651,6 +1711,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F12-005](../specs/functional-specification.md#f12-005) · 功能|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-11](../specs/invariants.md#inv-11) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|注入完整索引屏障失败|
 |T3 取证|核欠账和恢复顺序|
@@ -1673,6 +1734,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F13-002](../specs/functional-specification.md#f13-002)、[F13-003](../specs/functional-specification.md#f13-003) · 功能|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-09](../specs/invariants.md#inv-09) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟受理和禁止移动两类策略|
 |T4 取证|核两侧实际来源与真实槽位|
@@ -1694,6 +1756,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟整批与单项冲突|
 |T4 取证|按真实接口核原任务与三盘位置|
@@ -1715,6 +1778,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F15-002](../specs/functional-specification.md#f15-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟搬带延迟和独立写入|
 |T4 取证|双驱及独占槽实证三操作时间线|
@@ -1738,6 +1802,7 @@
 |需求 / 场景|[F08-002](../specs/functional-specification.md#f08-002)、[F09-001](../specs/functional-specification.md#f09-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|核目录 head 不回退|
 |T3 取证|模拟旧索引与新目录共存|
@@ -1760,6 +1825,7 @@
 |需求 / 场景|[F08-001](../specs/functional-specification.md#f08-001)、[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-07](../specs/invariants.md#inv-07)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 独占槽 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|控制旧响应迟到|
 |T3 取证|核未执行与已移动两种结果|

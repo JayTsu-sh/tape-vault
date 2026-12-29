@@ -303,7 +303,7 @@
 |---|---|
 |需求 / 场景|[F19-001](../specs/functional-specification.md#f19-001)、[F09-002](../specs/functional-specification.md#f09-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 通用 · 人工|
+|选测|G2 · R3 · 通用 · 人工|
 |必要验证层|T2 T3|
 |T2 取证|注入单因错误并核拒绝层次|
 |T3 取证|核客户端、虚拟设备和管理端同一事实|

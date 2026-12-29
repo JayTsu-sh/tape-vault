@@ -34,6 +34,9 @@
 |需求 / 场景|[F11-001](../specs/functional-specification.md#f11-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
+|挂载边界|重挂、卸载或冷读仅指客户端挂载点及缓存，物理卷须保持原位，不能释放磁带或触发机械召回。|
 |必要验证层|T1 T4|
 |T1 取证|对照日志、inode、路径及发布版本，重放不更改后继身份|
 |T4 取证|实驱屏障与挂载确认对时，独立客户端复核持久版本及字节；缓存命中不能证明落带|
@@ -125,6 +128,9 @@
 |需求 / 场景|[F11-001](../specs/functional-specification.md#f11-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G2 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
+|挂载边界|重挂、卸载或冷读仅指客户端挂载点及缓存，物理卷须保持原位，不能释放磁带或触发机械召回。|
 |必要验证层|T1 T3 T4|
 |T1 取证|对照日志、inode、路径及发布版本，重放不更改后继身份|
 |T3 取证|挂载端接虚拟驱动，核跨进程 fsync、重挂、缓存隔离和独立入口读回|
@@ -149,6 +155,9 @@
 |需求 / 场景|[F11-003](../specs/functional-specification.md#f11-003) · 功能 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
+|挂载边界|重挂、卸载或冷读仅指客户端挂载点及缓存，物理卷须保持原位，不能释放磁带或触发机械召回。|
 |必要验证层|T2 T3 T4|
 |T2 取证|用独立缓存目录及可控 I/O 失败点，核 errno、原日志、残片与重挂读回|
 |T3 取证|挂载端接虚拟驱动，核跨进程 fsync、重挂、缓存隔离和独立入口读回|
@@ -353,7 +362,7 @@
 |---|---|
 |需求 / 场景|[F11-004](../specs/functional-specification.md#f11-004) · 功能 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-06](../specs/invariants.md#inv-06)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G1 · R1 · 通用 · 半自动|
+|选测|G1 · R2 · 通用 · 半自动|
 |必要验证层|T2 T3|
 |T2 取证|两缓存目录核对 inode、版本及旧残片隔离|
 |T3 取证|双挂载读相同字节后 B 换版，核对两组版本属性与虚拟卷来源|
@@ -417,7 +426,8 @@
 |---|---|
 |需求 / 场景|[F11-001](../specs/functional-specification.md#f11-001) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|在写命令在途切断许可，核 fsync 未提前成功，保留日志|
 |T3 取证|多节点 VTL 重挂核原上传和外部版本|
@@ -439,7 +449,8 @@
 |---|---|
 |需求 / 场景|[F11-001](../specs/functional-specification.md#f11-001)、[F11-003](../specs/functional-specification.md#f11-003) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|保存桩末写次数和未决预约，无确认不清日志|
 |T3 取证|重挂虚拟卷后按日志核尾位置及原版本，无重复追加|
@@ -546,7 +557,8 @@
 |---|---|
 |需求 / 场景|[F11-003](../specs/functional-specification.md#f11-003) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R1 · 通用 · 半自动|
+|选测|G2 · R2 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|交换句柄同步和关闭顺序，保存共享偏移与日志|
 |T3 取证|VTL 核外部读回及两个句柄的最终版本，无旧快照回写|
@@ -570,6 +582,7 @@
 |需求 / 场景|[F11-001](../specs/functional-specification.md#f11-001)、[F11-003](../specs/functional-specification.md#f11-003)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|虚拟库模拟满池与扩容|
 |T4 取证|真实挂载、临界卷和独立入口复读|

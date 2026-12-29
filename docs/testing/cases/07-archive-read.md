@@ -13,6 +13,8 @@
 |需求 / 场景|[F09-001](../specs/functional-specification.md#f09-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T4|
 |T1 取证|核对固定读版本、路径、布局、摘要与原回执，冲突不产生第二次发布|
 |T4 取证|真实带上核对定位、命令范围、介质身份、持久证明与独立版本读回|
@@ -38,6 +40,8 @@
 |需求 / 场景|[F09-001](../specs/functional-specification.md#f09-001) · 功能 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-08](../specs/invariants.md#inv-08) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T4|
 |T1 取证|核对固定读版本、路径、布局、摘要与原回执，冲突不产生第二次发布|
 |T4 取证|真实带上核对定位、命令范围、介质身份、持久证明与独立版本读回|
@@ -116,6 +120,8 @@
 |需求 / 场景|[F09-003](../specs/functional-specification.md#f09-003) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R2 · 通用 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T3 T4|
 |T1 取证|核对固定读版本、路径、布局、摘要与原回执，冲突不产生第二次发布|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -194,6 +200,7 @@
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 功能 · 时序|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-07](../specs/invariants.md#inv-07) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T2 T4|
 |T1 取证|核对固定读版本、路径、布局、摘要与原回执，冲突不产生第二次发布|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
@@ -218,6 +225,9 @@
 |需求 / 场景|[F09-003](../specs/functional-specification.md#f09-003) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G1 · R2 · 通用 · 人工|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
+|挂载边界|重挂、卸载或冷读仅指客户端挂载点及缓存，物理卷须保持原位，不能释放磁带或触发机械召回。|
 |必要验证层|T4|
 |T4 取证|真实带上核对定位、命令范围、介质身份、持久证明与独立版本读回|
 |故障时点|无|
@@ -243,7 +253,8 @@
 |---|---|
 |需求 / 场景|[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G0 · R2 · 通用 · 半自动|
+|选测|G0 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -267,7 +278,8 @@
 |---|---|
 |需求 / 场景|[F10-008](../specs/functional-specification.md#f10-008)、[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -291,7 +303,8 @@
 |---|---|
 |需求 / 场景|[F10-008](../specs/functional-specification.md#f10-008)、[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -316,7 +329,8 @@
 |---|---|
 |需求 / 场景|[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -388,7 +402,8 @@
 |---|---|
 |需求 / 场景|[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -415,7 +430,8 @@
 |---|---|
 |需求 / 场景|[F15-003](../specs/functional-specification.md#f15-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -439,7 +455,8 @@
 |---|---|
 |需求 / 场景|[F12-005](../specs/functional-specification.md#f12-005)、[F09-001](../specs/functional-specification.md#f09-001) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -464,7 +481,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -496,7 +514,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -528,7 +547,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -558,7 +578,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 双驱及以上 · 半自动|
+|选测|G2 · R3 · 双驱及以上 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -589,7 +610,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002)、[F10-006](../specs/functional-specification.md#f10-006) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G0 · R2 · 通用 · 半自动|
+|选测|G0 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -621,7 +643,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -678,11 +701,13 @@
 <a id="ha-read-10"></a>
 
 ### HA-READ-10　冷读按 FDB 布局定位并校验正文
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002)、[F17-001](../specs/functional-specification.md#f17-001)、[F20-006](../specs/functional-specification.md#f20-006) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -829,7 +854,8 @@
 |---|---|
 |需求 / 场景|[F10-006](../specs/functional-specification.md#f10-006) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -853,7 +879,8 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -896,6 +923,7 @@
 <a id="ha-ren-02"></a>
 
 ### HA-REN-02　子树改名的分阶段恢复
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F09-004](../specs/functional-specification.md#f09-004) · 可靠性 · 时序|
@@ -1023,7 +1051,8 @@
 |---|---|
 |需求 / 场景|[F12-005](../specs/functional-specification.md#f12-005) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -1055,7 +1084,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -1087,7 +1117,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 双驱及以上 · 半自动|
+|选测|G1 · R3 · 双驱及以上 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -1118,7 +1149,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|在 M3 冻结首个正文尝试，分别抹去进程内输入及装入旧版封存夹具，检查允许重传的决策和原卷写次数|
 |T3 取证|终止原上传进程后查新进程不可见的匿名缓冲、原 OP 与虚拟卷尾。旧封存轮另核夹具身份、校验结果和回放次数|
@@ -1153,7 +1185,8 @@
 |---|---|
 |需求 / 场景|[F16-002](../specs/functional-specification.md#f16-002)、[F17-001](../specs/functional-specification.md#f17-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -1241,11 +1274,13 @@
 <a id="ha-write-17"></a>
 
 ### HA-WRITE-17　覆盖发布前写执行者失效
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F09-001](../specs/functional-specification.md#f09-001) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -1342,7 +1377,8 @@
 |---|---|
 |需求 / 场景|[F15-003](../specs/functional-specification.md#f15-003) · 可靠性 · 并发|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
 |T3 取证|多进程经虚拟驱动读写，对照流量、回执顺序、原版本与独立摘要|
@@ -1433,11 +1469,12 @@
 |---|---|
 |需求 / 场景|[F09-002](../specs/functional-specification.md#f09-002)、[F20-006](../specs/functional-specification.md#f20-006)、[F10-006](../specs/functional-specification.md#f10-006) · 功能 · 可靠性 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-04](../specs/invariants.md#inv-04)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T0 T2 T4|
 |T0 取证|回放模式读取响应和代次变化，核失效后不复用旧模式|
 |T2 取证|按原版本回放超时和响应顺序，核命令轨迹、摘要与发布时点|
-|T4 取证|用真实 MODE SENSE、首个正文 CDB 和换代轨迹核块模式读回|
+|T4 取证|设备模式切换与恢复按控制窗口排期，记录 MODE SENSE、模式设置与首个正文 CDB。代次变化故障仅在模拟层注入。|
 |故障时点|连续观测|
 |优先级 / 准入|P0 · 数据与执行权一致性|
 |前置条件|使用模拟分配计数器及 SCSI 发令屏障，准备大小为传输批减一、恰好一批、加一的对象。实带只复核稳定路径的读回与模式恢复。|
@@ -1479,6 +1516,7 @@
 <a id="ft-range-01"></a>
 
 ### FT-RANGE-01　原生 Range 会话乱序接收并按文件偏移提交
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F09-005](../specs/functional-specification.md#f09-005) · 功能|
@@ -1563,7 +1601,8 @@
 |---|---|
 |需求 / 场景|[F09-005](../specs/functional-specification.md#f09-005) · 可靠性|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|固定证明与登记边界，核迟到执行者零发令。|
 |T3 取证|双执行者记录完整模拟介质读写和原件摘要。|
@@ -1583,7 +1622,8 @@
 |---|---|
 |需求 / 场景|[F09-005](../specs/functional-specification.md#f09-005) · 可靠性|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|逐项置换单一证据并核原记录。|
 |T3 取证|保存双侧 CDB 次数和目录否定证据，不执行实带。|
@@ -1663,7 +1703,8 @@
 |---|---|
 |需求 / 场景|[F09-001](../specs/functional-specification.md#f09-001) · 可靠性|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
-|选测|G2 · R2 · 通用 · 半自动|
+|选测|G2 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|分别控制各故障屏障和许可。|
 |T3 取证|保存只读设备顺序、未知组零写对照与独立卷回执。|

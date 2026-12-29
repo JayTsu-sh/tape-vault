@@ -10,7 +10,7 @@
 |---|---|
 |需求 / 场景|[F13-001](../specs/functional-specification.md#f13-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
-|选测|G1 · R2 · 通用 · 人工|
+|选测|G1 · R3 · 通用 · 人工|
 |必要验证层|T3|
 |T3 取证|在独立虚拟成员上记录推进、转发、故障隔离及逐成员内容和父版本|
 |故障时点|无|
@@ -33,6 +33,8 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R2 · 双驱及以上 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T4|
 |T1 取证|核对原成员及父子回执，缺必要证明不得完成父发布|
 |T4 取证|成员卷均已装载且各占独立驱动。逐卷核 WRITE、持久证明和指定来源 READ，禁止装卸或换卷。若需机械动作立即停止，不计为 R2 通过。|
@@ -56,6 +58,7 @@
 |需求 / 场景|[F13-001](../specs/functional-specification.md#f13-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T4|
 |T1 取证|以隔离目录核对冲突修订、保留来源和原任务发布，不访问介质。|
 |T4 取证|按两卷实读核对历史内容和选定来源。单驱须预留装卸、归槽及另一卷召回的 R3 窗口，保留位置与命令时间线。|
@@ -101,6 +104,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 仅单驱 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|核必要成员集合与父发布门槛不变|
 |T3 取证|记录虚拟单驱装卸、两次成员持久证明和唯一父发布，另以资源不足对照拒绝或等待。|
@@ -127,6 +131,8 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-005](../specs/functional-specification.md#f13-005)、[F18-002](../specs/functional-specification.md#f18-002) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G1 · R2 · 双驱及以上 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T4|
 |T1 取证|核对原成员及父子回执，缺必要证明不得完成父发布|
 |T4 取证|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|
@@ -150,6 +156,8 @@
 |需求 / 场景|[F13-003](../specs/functional-specification.md#f13-003) · 功能 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R2 · 双驱及以上 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T4|
 |T1 取证|核对原成员及父子回执，缺必要证明不得完成父发布|
 |T4 取证|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|
@@ -162,18 +170,21 @@
 |步骤 1|保存成员集合、逐份物理位置、原任务和已有可读版本。<br>**预期**　能按成员区分写入、读回、持久证明与整体发布。|
 |步骤 2|优先选中异常成员读取并追踪候选。<br>**预期**　错误内容不得成功交付，记录异常成员。|
 |步骤 3|另起同版读取并限制健康候选，再使两者均异常。<br>**预期**　健康同版可验证，全坏明确失败，不回退旧版。|
+|操作限制|只在隔离读路径模拟错误，两份原始介质均保持完整且已驻驱。禁止破坏介质、切断 FC 或切换设备控制权。|
 |取证与收尾|保存差异清单、原请求及逐项结果，核对最终归属，未决状态交接。|
 
 <a id="ft-e2e-07"></a>
 
 ### FT-E2E-07　副本异常到健康恢复
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F13-003](../specs/functional-specification.md#f13-003) · 功能 · 异常|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-05](../specs/invariants.md#inv-05) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
-|选测|G1 · R2 · 双驱及以上 · 人工|
+|选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
-|T4 取证|用独立实体成员核实实际落带和故障边界，逐卷记录身份、有效版本与实读摘要|
+|T4 取证|核双成员实读来源、单侧隔离和恢复。健康池另写可能需换卷，须记录装卸和任务占用，不直接移走仍受保护的卷。|
 |故障时点|无|
 |优先级 / 准入|P0 · 专项|
 |适用环境|双驱及以上。|
@@ -220,11 +231,13 @@
 <a id="ha-write-13"></a>
 
 ### HA-WRITE-13　多副本发布门槛
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
-|选测|G1 · R2 · 通用 · 半自动|
+|选测|G1 · R3 · 通用 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按成员暂停并回放旧回执，核写入次数、成员绑定及父版本可见性|
 |T3 取证|在独立虚拟成员上记录推进、转发、故障隔离及逐成员内容和父版本|
@@ -259,7 +272,8 @@
 |---|---|
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-005](../specs/functional-specification.md#f13-005) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
-|选测|G1 · R2 · 双驱及以上 · 半自动|
+|选测|G1 · R3 · 双驱及以上 · 半自动|
+|环境影响|仅隔离模拟环境。服务、网络、供电或执行权故障按本轮范围另行授权，只作用于虚拟节点与虚拟设备，禁止影响宿主机及真实路径。|
 |必要验证层|T2 T3|
 |T2 取证|按成员暂停并回放旧回执，核写入次数、成员绑定及父版本可见性|
 |T3 取证|在独立虚拟成员上记录推进、转发、故障隔离及逐成员内容和父版本|
@@ -312,6 +326,7 @@
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G1 · R3 · 跨物理库 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|两个独立虚拟库隔离 B，核 A 可读、原成员不减配、恢复后不重写|
 |T4 取证|真实双库实测独立路径失联，核各成员持久证据和复读摘要，同库双驱不可替代|
@@ -383,7 +398,8 @@
 |---|---|
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
-|选测|G2 · R2 · 双驱及以上 · 半自动|
+|选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|按成员暂停并回放旧回执，核写入次数、成员绑定及父版本可见性|
 |T3 取证|在独立虚拟成员上记录推进、转发、故障隔离及逐成员内容和父版本|
@@ -410,6 +426,7 @@
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-09](../specs/invariants.md#inv-09) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|控制准入返回拒绝或等待，逐项检查原意图、成员、预约及版本可见性|
 |T3 取证|两座独立虚拟库记录失联先于请求到达，核拒绝项零迟到写和等待项原任务恢复|
@@ -435,6 +452,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-004](../specs/functional-specification.md#f13-004) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|在目标预约提交后冻结调度，控制取消、任期切换和迟到回调，核零发令和占用归属|
 |T3 取证|双虚拟库记录父子 ID、预约代次与命令顺序，另一侧分未完成和已持久两轮|
@@ -460,6 +478,7 @@
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004) · 可靠性 · 恢复|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|两次断开慢端并放行旧回执，核快端不重写|
 |T3 取证|双虚拟库复核成员写次数、父发布唯一性与读回|
@@ -483,6 +502,7 @@
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004) · 功能 · 边界|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|保留可实际读取的 V1 独立夹具，屏蔽 V2 两条路径。检查候选、版本及读取调用，禁止访问 V1 正文|
 |T3 取证|双虚拟库分轮模拟两侧路径失联、同版摘要错误、成员状态异常，先恢复单侧再双侧，核实际读源|
@@ -517,6 +537,7 @@
 |需求 / 场景|[F13-001](../specs/functional-specification.md#f13-001)、[F13-004](../specs/functional-specification.md#f13-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|建池原请求、成员就绪与共同发布修订|
 |T3 取证|双虚拟库各自导入清单和零初始化轨迹|
@@ -540,6 +561,8 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-003](../specs/functional-specification.md#f13-003)、[F13-004](../specs/functional-specification.md#f13-004)、[F13-005](../specs/functional-specification.md#f13-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R2 · 跨物理库 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T2 T3 T4|
 |T1 取证|原父子回执与两份证明的事务先后|
 |T2 取证|首侧持久后暂停，检查父发布屏障|
@@ -565,6 +588,8 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-003](../specs/functional-specification.md#f13-003)、[F13-004](../specs/functional-specification.md#f13-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R2 · 跨物理库 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T3 T4|
 |T1 取证|逐路径父子版本和历史引用|
 |T3 取证|连续任务顺序与虚拟卷复用|
@@ -588,6 +613,8 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-004](../specs/functional-specification.md#f13-004)、[F13-005](../specs/functional-specification.md#f13-005) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R2 · 跨物理库 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T2 T3 T4|
 |T2 取证|控制两侧完成顺序交错，检查每个 OP 的父发布屏障、额度与队列排空|
 |T3 取证|双虚拟库实际接收的路径和字节清单，逐文件核两侧回执、独立读回与原件一致性|
@@ -611,6 +638,8 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-003](../specs/functional-specification.md#f13-003)、[F13-004](../specs/functional-specification.md#f13-004) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R2 · 跨物理库 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T1 T2 T4|
 |T1 取证|旧版本条件、首份证明和原子切换修订|
 |T2 取证|暂停第二侧并核旧版读取与过期请求零发令|
@@ -634,6 +663,9 @@
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004)、[F13-006](../specs/functional-specification.md#f13-006) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R2 · 跨物理库 · 半自动|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
+|挂载边界|重挂、卸载或冷读仅指客户端挂载点及缓存，物理卷须保持原位，不能释放磁带或触发机械召回。|
 |必要验证层|T1 T3 T4|
 |T1 取证|拒绝前后目录快照、支持时的版本及引用提交|
 |T3 取证|挂载返回值、跨入口目录和重挂结果|
@@ -658,6 +690,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-004](../specs/functional-specification.md#f13-004)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|装卸搬带|
 |必要验证层|T1 T2 T4|
 |T1 取证|两侧容量决策、原成员预约与代次|
 |T2 取证|边界容量夹具、A 换卷与 B 发令次数|
@@ -681,6 +714,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-004](../specs/functional-specification.md#f13-004)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T1 T2 T4|
 |T1 取证|准入拒绝或等待、原成员与恢复提交|
 |T2 取证|可写候选为空及 B 先完成两种调度轨迹|
@@ -714,6 +748,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-004](../specs/functional-specification.md#f13-004) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|可控屏障复现 HA-REP-01/02/06 各窗口，检查原尝试和条件发布次数|
 |T3 取证|双虚拟库独立执行者，记录成员回执、协调节点任期、客户端断流和原 OP 重查|
@@ -742,6 +777,7 @@
 |需求 / 场景|[F02-004](../specs/functional-specification.md#f02-004)、[F13-004](../specs/functional-specification.md#f13-004) · 功能 · 可靠性|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T4 附加能力|外部互通|
 |T2 取证|模拟交还边界，核独立池与父池各自准入、未决保护及旧请求拒绝|
@@ -764,6 +800,7 @@
 |需求 / 场景|[F13-003](../specs/functional-specification.md#f13-003)、[F13-004](../specs/functional-specification.md#f13-004)、[F15-005](../specs/functional-specification.md#f15-005) · 功能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|固定快慢成员与队列唤醒顺序，检查候选选择、保护边界和截止处理|
 |T3 取证|双虚拟库记录选源、排队、慢侧推进和快侧释放时机|
@@ -785,6 +822,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-02](../specs/invariants.md#inv-02)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|控制 A1、B1 安全余量，重放成员先后两种顺序。另测 S3 共享驱动匿名暂存不足，明确拒绝且不回退磁盘。|
 |T4 取证|用同库真实单驱及已授权临界卷，按成员核对物理位置、WRITE 和 READ，不要求写满整盘。|
@@ -833,6 +871,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-02](../specs/invariants.md#inv-02) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟连续批次与逐件发布|
 |T4 取证|按真实 WRITE 和装卸记录核归档顺序|
@@ -854,6 +893,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F15-003](../specs/functional-specification.md#f15-003) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-FILE-03](../specs/datasets.md#ds-file-03)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|核并发排队与逐项回执|
 |T4 取证|核单驱实际串行及两卷来源|
@@ -875,6 +915,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F14-001](../specs/functional-specification.md#f14-001) · 功能|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-06](../specs/invariants.md#inv-06) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|控制 A 两盘同时不足|
 |T4 取证|核实两盘临界卷及补卷后的实际来源|
@@ -896,6 +937,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-003](../specs/functional-specification.md#f13-003) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T1 T3 T4|
 |T1 取证|核版本条件与父发布事务|
 |T3 取证|首份完成时拦住第二份|
@@ -918,6 +960,7 @@
 |需求 / 场景|[F13-003](../specs/functional-specification.md#f13-003)、[F13-002](../specs/functional-specification.md#f13-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟受限成员及恢复|
 |T4 取证|实读标签、位置与两侧内容|
@@ -939,6 +982,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F15-001](../specs/functional-specification.md#f15-001) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G1 · R3 · 仅单驱 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T3 T4|
 |T3 取证|模拟有限写批与召回竞争|
 |T4 取证|核实际 READ 与前后写入边界|
@@ -954,11 +998,12 @@
 <a id="ft-srep-08"></a>
 
 ### FT-SREP-08　单驱 S3 双副本上传暂存不足
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F13-005](../specs/functional-specification.md#f13-005)、[F13-002](../specs/functional-specification.md#f13-002) · 功能|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-12](../specs/invariants.md#inv-12) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
-|选测|G2 · R2 · 仅单驱 · 人工|
+|选测|G2 · R3 · 仅单驱 · 人工|
 |必要验证层|T2 T3|
 |T2 取证|模拟分配失败和预算上限|
 |T3 取证|核虚拟单驱、网关与暂存生命周期|
@@ -980,6 +1025,7 @@
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 仅单驱 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|精确暂停第二份命令|
 |T3 取证|验证两种完成结果的接管|
@@ -1007,6 +1053,7 @@
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004)、[F14-001](../specs/functional-specification.md#f14-001) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-03](../specs/invariants.md#inv-03)、[INV-04](../specs/invariants.md#inv-04)、[INV-10](../specs/invariants.md#inv-10) · [DS-REP-02](../specs/datasets.md#ds-rep-02)|
 |选测|G2 · R3 · 跨物理库 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|同步两侧屏障|
 |T3 取证|模拟 B 已完成和未完成|

@@ -10,7 +10,7 @@
 |---|---|---|---|---|---|---|
 |[FT-BOOT-01](../cases/01-cluster.md#ft-boot-01)|启动配置冲突与命名空间隔离|功能、异常|P1 / G0|T0 T1|通用|R1|
 |[FT-CLI-01](../cases/01-cluster.md#ft-cli-01)|参数、作用域与失效身份|功能、异常|P1 / G0|T0 T1|通用|R0|
-|[FT-CLI-02](../cases/01-cluster.md#ft-cli-02)|管理请求超时后跨节点查询|功能|P1 / G2|T1|通用|R0|
+|[FT-CLI-02](../cases/01-cluster.md#ft-cli-02)|管理请求超时后跨节点查询|功能|P1 / G2|T1|通用|R1|
 |[HA-STOP-01](../cases/01-cluster.md#ha-stop-01)|停机排空与撤址确认身份|可靠性、业务恢复|P0 / G1|T2 T3|通用|R1|
 |[FT-CLI-03](../cases/01-cluster.md#ft-cli-03)|CLI 建池、VIP 改名与异节点回查|功能|P1 / G1|T1 T2|通用|R1|
 |[FT-HOF-01](../cases/02-library-lifecycle.md#ft-hof-01)|空驱整库交还|功能、可靠性|P0 / G1|T2 T4|通用|R3|
@@ -57,7 +57,7 @@
 |[FT-E2E-08](../cases/02-library-lifecycle.md#ft-e2e-08)|整库交还再取得业务连续性|功能|P0 / G1|T4|通用|R3|
 |[FT-ONB-19](../cases/02-library-lifecycle.md#ft-onb-19)|预载磁带原位登记与空槽保留|功能|P0 / G2|T1 T4|通用|R3|
 |[FT-ONB-20](../cases/02-library-lifecycle.md#ft-onb-20)|预载介质无法分配足够空槽时不提前上线|功能|P0 / G2|T1 T4|通用|R3|
-|[FT-HOF-19](../cases/02-library-lifecycle.md#ft-hof-19)|交还预览过期、强制确认与原请求重放|功能|P0 / G2|T1 T3|通用|R2|
+|[FT-HOF-19](../cases/02-library-lifecycle.md#ft-hof-19)|交还预览过期、强制确认与原请求重放|功能|P0 / G2|T1 T3|通用|R3|
 |[FT-HOF-20](../cases/02-library-lifecycle.md#ft-hof-20)|交还忙碌返回原任务且优先于装载限制|功能|P0 / G2|T2 T4|双驱及以上|R3|
 |[FT-LOG-01](../cases/03-logical-library.md#ft-log-01)|逻辑库资源可见性|功能|P1 / G0|T1|通用|R1|
 |[FT-LOG-02](../cases/03-logical-library.md#ft-log-02)|拒绝重复划分独占资源|功能、异常|P0 / G0|T1|通用|R1|
@@ -109,12 +109,12 @@
 |[FT-TAPE-01](../cases/05-pool-media.md#ft-tape-01)|介质归属查询与过滤|功能|P1 / G1|T1 T4|通用|R0|
 |[FT-TAPE-02](../cases/05-pool-media.md#ft-tape-02)|初始化确认门槛|功能|P0 / G1|T1 T2|通用|R4|
 |[FT-TAPE-03](../cases/05-pool-media.md#ft-tape-03)|专用空白带分配与初始化|功能|P0 / G1|T1 T4|通用|R4|
-|[FT-TAPE-04](../cases/05-pool-media.md#ft-tape-04)|已分池磁带离线、恢复在线与原版本复读|功能|P0 / G1|T1 T3 T4|通用|R2|
+|[FT-TAPE-04](../cases/05-pool-media.md#ft-tape-04)|已分池磁带离线、恢复在线与原版本复读|功能|P0 / G1|T1 T3 T4|通用|R3|
 |[FT-TAPE-05](../cases/05-pool-media.md#ft-tape-05)|磁带黑名单策略往返|功能|P1 / G2|T1 T3 T4|通用|R2|
-|[FT-TAPE-06](../cases/05-pool-media.md#ft-tape-06)|校验卷标及索引链|功能|P1 / G1|T1 T4|通用|R2|
-|[FT-TAPE-09](../cases/05-pool-media.md#ft-tape-09)|清洗带误导入保护|功能|P1 / G2|T1|通用|R0|
-|[FT-TAPE-10](../cases/05-pool-media.md#ft-tape-10)|异常卷上线与黑名单选带|功能、异常|P1 / G1|T1 T3 T4|通用|R2|
-|[FT-TAPE-11](../cases/05-pool-media.md#ft-tape-11)|校验损坏链与标签诊断|功能、异常|P1 / G2|T1 T3|通用|R2|
+|[FT-TAPE-06](../cases/05-pool-media.md#ft-tape-06)|校验卷标及索引链|功能|P1 / G1|T1 T4|通用|R3|
+|[FT-TAPE-09](../cases/05-pool-media.md#ft-tape-09)|清洗带误导入保护|功能|P1 / G2|T1|通用|R1|
+|[FT-TAPE-10](../cases/05-pool-media.md#ft-tape-10)|异常卷上线与黑名单选带|功能、异常|P1 / G1|T1 T3 T4|通用|R3|
+|[FT-TAPE-11](../cases/05-pool-media.md#ft-tape-11)|校验损坏链与标签诊断|功能、异常|P1 / G2|T1 T3|通用|R3|
 |[FT-FMT-02](../cases/05-pool-media.md#ft-fmt-02)|初始化后的卷身份|功能、可靠性|P0 / G1|T2 T4|通用|R4|
 |[FT-FMT-03](../cases/05-pool-media.md#ft-fmt-03)|初始化后的首次读写|功能、可靠性|P0 / G1|T2 T4|通用|R4|
 |[FT-FMT-05](../cases/05-pool-media.md#ft-fmt-05)|已有数据默认保护|功能、可靠性|P0 / G1|T2 T4|通用|R4|
@@ -132,7 +132,7 @@
 |[FT-POL-02](../cases/05-pool-media.md#ft-pol-02)|同修订同时修改介质与阈值|功能、边界|P1 / G1|T1|通用|R1|
 |[FT-POL-03](../cases/05-pool-media.md#ft-pol-03)|介质过滤取消后仍受兼容性限制|功能、边界|P1 / G1|T1|通用|R1|
 |[FT-STAT-01](../cases/05-pool-media.md#ft-stat-01)|覆盖、删除和归槽后核对容量与有效数据|功能|P1 / G1|T1 T3 T4|通用|R3|
-|[FT-HEALTH-01](../cases/05-pool-media.md#ft-health-01)|客户看到的介质健康状态与实际读写限制一致|功能|P1 / G2|T2 T3|通用|R1|
+|[FT-HEALTH-01](../cases/05-pool-media.md#ft-health-01)|客户看到的介质健康状态与实际读写限制一致|功能|P1 / G2|T2 T3|通用|R2|
 |[FT-POOL-11](../cases/05-pool-media.md#ft-pool-11)|空池首次写入与加入第一盘卷|功能|P0 / G1|T1 T3 T4|通用|R3|
 |[FT-POOL-12](../cases/05-pool-media.md#ft-pool-12)|归档进行中扩容，后续文件使用新卷|功能|P0 / G1|T3 T4|通用|R3|
 |[FT-POOL-13](../cases/05-pool-media.md#ft-pool-13)|池内所有磁带离线再恢复原卷|功能|P0 / G1|T1 T3 T4|通用|R3|
@@ -144,11 +144,11 @@
 |[FT-STAT-02](../cases/05-pool-media.md#ft-stat-02)|普通池和双副本池容量的统计口径|功能|P1 / G1|T1 T3 T4|通用|R3|
 |[FT-STAT-03](../cases/05-pool-media.md#ft-stat-03)|离库与回库时区分归属容量和可写容量|功能|P1 / G1|T3 T4|独占槽|R3|
 |[FT-STAT-04](../cases/05-pool-media.md#ft-stat-04)|介质回收后重算源卷与目的卷容量|功能|P1 / G1|T1 T3 T4|双驱及以上|R4|
-|[FT-HEALTH-02](../cases/05-pool-media.md#ft-health-02)|永久介质故障跨重启和重新分配持续保护|功能|P0 / G2|T1 T2 T3|通用|R2|
+|[FT-HEALTH-02](../cases/05-pool-media.md#ft-health-02)|永久介质故障跨重启和重新分配持续保护|功能|P0 / G2|T1 T2 T3|通用|R3|
 |[FT-SAFE-01](../cases/05-pool-media.md#ft-safe-01)|读取在途时申请解绑，读完后仍有有效引用|功能|P0 / G1|T1 T3 T4|通用|R3|
 |[FT-SAFE-02](../cases/05-pool-media.md#ft-safe-02)|磁带预约后改黑名单或离线策略|功能|P0 / G2|T1 T2 T3|通用|R3|
 |[FT-SAFE-03](../cases/05-pool-media.md#ft-safe-03)|回收迁移中分别申请源卷和目的卷出库|功能|P0 / G2|T1 T2 T3|双驱及以上|R4|
-|[FT-SAFE-04](../cases/05-pool-media.md#ft-safe-04)|库存过期或驱动器内实物被替换时禁止写错卷|功能|P0 / G2|T2 T3|通用|R2|
+|[FT-SAFE-04](../cases/05-pool-media.md#ft-safe-04)|库存过期或驱动器内实物被替换时禁止写错卷|功能|P0 / G2|T2 T3|通用|R3|
 |[FT-MOVE-02](../cases/06-media-movement.md#ft-move-02)|离线卷移至独占 I/E 再归位|功能、可靠性|P0 / G1|T2 T4|独占槽|R3|
 |[FT-MOVE-03](../cases/06-media-movement.md#ft-move-03)|已装载卷的出库顺序|功能、可靠性|P0 / G1|T2 T4|通用|R3|
 |[FT-MOVE-04](../cases/06-media-movement.md#ft-move-04)|按原请求重试已完成的搬带，验证不重复移动|功能、可靠性|P1 / G2|T2 T4|通用|R3|
@@ -211,16 +211,16 @@
 |[FT-FILE-07](../cases/07-archive-read.md#ft-file-07)|空文件发布和读回|功能|P1 / G2|T1 T3|通用|R2|
 |[FT-SEQ-01](../cases/07-archive-read.md#ft-seq-01)|召回先到与介质先到|功能、时序|P0 / G1|T1 T2 T4|通用|R3|
 |[FT-E2E-06](../cases/07-archive-read.md#ft-e2e-06)|CLI、S3 与 FUSE 连续修改|功能|P1 / G1|T4|通用|R2|
-|[HA-PUT-03](../cases/07-archive-read.md#ha-put-03)|正文结束但持久性未知|可靠性、异常|P0 / G1|T2 T3 T4|通用|R2|
+|[HA-PUT-03](../cases/07-archive-read.md#ha-put-03)|正文结束但持久性未知|可靠性、异常|P0 / G1|T2 T3 T4|通用|R3|
 |[HA-PUT-05](../cases/07-archive-read.md#ha-put-05)|发布成功后客户端断开|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[HA-PUT-06](../cases/07-archive-read.md#ha-put-06)|直写开始后断流与摘要不符|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
-|[HA-PUT-08](../cases/07-archive-read.md#ha-put-08)|滚动写组封存与共享屏障恢复|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
+|[HA-PUT-08](../cases/07-archive-read.md#ha-put-08)|滚动写组封存与共享屏障恢复|可靠性、业务恢复|P0 / G1|T2 T3|通用|R3|
 |[HA-READ-10](../cases/07-archive-read.md#ha-read-10)|冷读按 FDB 布局定位并校验正文|可靠性、业务恢复|P0 / G1|T2 T3 T4|通用|R3|
 |[HA-READ-12](../cases/07-archive-read.md#ha-read-12)|只断 FDB 读许可|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
 |[FT-FILE-08](../cases/07-archive-read.md#ft-file-08)|同一读版本内解析目录、历史与布局|功能、并发|P0 / G1|T1 T2|通用|R1|
 |[FT-FILE-09](../cases/07-archive-read.md#ft-file-09)|普通批次目录归并的并发上限与失败排空|功能、可靠性、并发|P0 / G1|T1 T2|通用|R1|
 |[FT-FILE-10](../cases/07-archive-read.md#ft-file-10)|同一改名任务的并发清单捕获与旧游标恢复|功能、并发、可靠性|P0 / G1|T1 T2|通用|R1|
-|[FT-FILE-11](../cases/07-archive-read.md#ft-file-11)|单传输批缓冲与设备换代时的模式复核|功能、可靠性、边界|P0 / G1|T0 T2 T4|通用|R2|
+|[FT-FILE-11](../cases/07-archive-read.md#ft-file-11)|单传输批缓冲与设备换代时的模式复核|功能、可靠性、边界|P0 / G1|T0 T2 T4|通用|R3|
 |[FT-RANGE-01](../cases/07-archive-read.md#ft-range-01)|原生 Range 会话乱序接收并按文件偏移提交|功能|P0 / G2|T1 T3|通用|R2|
 |[FT-RANGE-02](../cases/07-archive-read.md#ft-range-02)|Range 计划与会话身份校验|功能|P0 / G2|T1 T3|通用|R2|
 |[FT-RANGE-03](../cases/07-archive-read.md#ft-range-03)|接收额度、同段竞争和最早缺口推进|功能|P0 / G2|T2 T3|通用|R2|
@@ -261,7 +261,7 @@
 |[FT-S3-29](../cases/08-s3.md#ft-s3-29)|相邻流式读末帧保护|功能|P0 / G1|T1 T4|通用|R2|
 |[FT-S3-30](../cases/08-s3.md#ft-s3-30)|同一对象在文件属性物化前后的响应一致性|功能、并发|P0 / G1|T1 T2|通用|R1|
 |[FT-S3-31](../cases/08-s3.md#ft-s3-31)|双后继提前发送前缀与末帧保护|功能、可靠性、并发|P0 / G1|T2|通用|R2|
-|[FT-ROUTE-01](../cases/08-s3.md#ft-route-01)|池改名与定向读写并行|功能、边界|P1 / G2|T1 T3|通用|R1|
+|[FT-ROUTE-01](../cases/08-s3.md#ft-route-01)|池改名与定向读写并行|功能、边界|P1 / G2|T1 T3|通用|R2|
 |[FT-UP-01](../cases/08-s3.md#ft-up-01)|摘要头长度与多值冲突|功能、边界|P1 / G1|T0 T1|通用|R1|
 |[FT-S3-32](../cases/08-s3.md#ft-s3-32)|带操作号的普通 PUT 重放返回原回执|功能|P0 / G2|T1 T3|通用|R2|
 |[FT-S3-33](../cases/08-s3.md#ft-s3-33)|操作号指纹冲突与非法 UUID|功能|P0 / G2|T1 T3|通用|R2|
@@ -287,7 +287,7 @@
 |[FT-CACHE-01](../cases/09-fuse.md#ft-cache-01)|缓存目录空间不足|功能、边界|P1 / G1|T2|通用|R1|
 |[FT-CACHE-02](../cases/09-fuse.md#ft-cache-02)|缓存落盘 I/O 错误|功能、边界|P1 / G1|T2|通用|R1|
 |[FT-CACHE-03](../cases/09-fuse.md#ft-cache-03)|只读挂载与不可写缓存根|功能、边界|P1 / G1|T2|通用|R1|
-|[FT-CACHE-04](../cases/09-fuse.md#ft-cache-04)|跨池相同内容并发重挂|功能、边界|P1 / G1|T2 T3|通用|R1|
+|[FT-CACHE-04](../cases/09-fuse.md#ft-cache-04)|跨池相同内容并发重挂|功能、边界|P1 / G1|T2 T3|通用|R2|
 |[FT-MOUNT-01](../cases/09-fuse.md#ft-mount-01)|write 后未触发 flush 即崩溃|功能、边界|P0 / G2|T2|通用|R2|
 |[FT-FUSE-12](../cases/09-fuse.md#ft-fuse-12)|挂载端复制文件遇到池空间耗尽|功能|P0 / G1|T3 T4|通用|R3|
 |[FT-EE-01](../cases/10-ltfs.md#ft-ee-01)|EE 历史卷默认导入|功能、兼容|P0 / G1|T1 T4|外部互通|R3|
@@ -305,22 +305,22 @@
 |[FT-IDX-03](../cases/10-ltfs.md#ft-idx-03)|同步后重复释放|功能、可靠性|P0 / G1|T1 T4|通用|R3|
 |[FT-IDX-04](../cases/10-ltfs.md#ft-idx-04)|单卷释放的双分区证明|功能|P0 / G1|T1 T4|通用|R3|
 |[FT-IDX-05](../cases/10-ltfs.md#ft-idx-05)|整库排空后的同步范围|功能|P0 / G1|T1 T4|通用|R3|
-|[FT-IDX-06](../cases/10-ltfs.md#ft-idx-06)|收尾空间不足|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-IDX-07](../cases/10-ltfs.md#ft-idx-07)|跨周期完整检查点与冷挂载重放|功能|P0 / G1|T1 T4|通用|R2|
+|[FT-IDX-06](../cases/10-ltfs.md#ft-idx-06)|收尾空间不足|功能|P0 / G1|T1 T4|通用|R3|
+|[FT-IDX-07](../cases/10-ltfs.md#ft-idx-07)|跨周期完整检查点与冷挂载重放|功能|P0 / G1|T1 T4|通用|R3|
 |[FT-IDX-08](../cases/10-ltfs.md#ft-idx-08)|逻辑停用、原位同步与机械卸载边界|功能、边界|P0 / G1|T1 T4|通用|R3|
 |[FT-LTFS-01](../cases/10-ltfs.md#ft-ltfs-01)|既有 LTFS 卷导入|功能、兼容|P0 / G1|T1 T4|通用|R3|
 |[FT-LTFS-02](../cases/10-ltfs.md#ft-ltfs-02)|同卷追加后受管归槽、再召回与读回校验|功能|P1 / G2|T4|通用|R3|
-|[HA-IDX-02](../cases/10-ltfs.md#ha-idx-02)|双区写完但屏障结果未知|可靠性、异常|P0 / G1|T2 T4|通用|R2|
+|[HA-IDX-02](../cases/10-ltfs.md#ha-idx-02)|双区写完但屏障结果未知|可靠性、异常|P0 / G1|T2 T4|通用|R3|
 |[FT-IDX-09](../cases/10-ltfs.md#ft-idx-09)|完整读后首次追加的标签复用边界|功能、可靠性|P0 / G1|T2 T4|通用|R2|
-|[FT-REP-01](../cases/11-replication.md#ft-rep-01)|从已有卷创建多副本池|功能|P0 / G1|T3|通用|R2|
+|[FT-REP-01](../cases/11-replication.md#ft-rep-01)|从已有卷创建多副本池|功能|P0 / G1|T3|通用|R3|
 |[FT-REP-02](../cases/11-replication.md#ft-rep-02)|各成员卷已驻驱时归档新文件与逐成员独立读取|功能|P0 / G1|T1 T4|双驱及以上|R2|
 |[FT-REP-03](../cases/11-replication.md#ft-rep-03)|历史同名异内容的选择|功能|P1 / G2|T1 T4|通用|R3|
 |[FT-REP-04](../cases/11-replication.md#ft-rep-04)|多副本桶和原生视图一致|功能|P1 / G2|T3|通用|R2|
 |[FT-REP-05](../cases/11-replication.md#ft-rep-05)|同库单驱双副本串行归档与两侧读回（2+1 盘）|功能|P0 / G1|T1 T3 T4|仅单驱|R3|
 |[FT-REP-06](../cases/11-replication.md#ft-rep-06)|慢成员与取消竞争|功能、并发|P0 / G1|T1 T4|双驱及以上|R2|
 |[FT-REP-07](../cases/11-replication.md#ft-rep-07)|损坏成员与同版健康副本|功能、异常|P0 / G1|T1 T4|双驱及以上|R2|
-|[FT-E2E-07](../cases/11-replication.md#ft-e2e-07)|副本异常到健康恢复|功能、异常|P0 / G1|T4|双驱及以上|R2|
-|[HA-WRITE-13](../cases/11-replication.md#ha-write-13)|多副本发布门槛|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|
+|[FT-E2E-07](../cases/11-replication.md#ft-e2e-07)|副本异常到健康恢复|功能、异常|P0 / G1|T4|双驱及以上|R3|
+|[HA-WRITE-13](../cases/11-replication.md#ha-write-13)|多副本发布门槛|可靠性、业务恢复|P0 / G1|T2 T3|通用|R3|
 |[HA-REP-03](../cases/11-replication.md#ha-rep-03)|跨物理库单库失联与恢复|可靠性、业务恢复|P0 / G1|T3 T4|跨物理库|R3|
 |[HA-REP-05](../cases/11-replication.md#ha-rep-05)|多副本改名删除的可见性|可靠性、业务恢复|P0 / G1|T2 T3|双驱及以上|R2|
 |[FT-CROSS-03](../cases/11-replication.md#ft-cross-03)|双库当前版本均不可用|功能、边界|P0 / G2|T2 T3 T4|跨物理库|R3|
@@ -341,9 +341,9 @@
 |[FT-SREP-05](../cases/11-replication.md#ft-srep-05)|单驱双副本条件覆盖期间读取|功能|P0 / G1|T1 T3 T4|仅单驱|R3|
 |[FT-SREP-06](../cases/11-replication.md#ft-srep-06)|单驱一个成员离线期间读旧写新|功能|P0 / G1|T3 T4|仅单驱|R3|
 |[FT-SREP-07](../cases/11-replication.md#ft-srep-07)|单驱双副本归档期间召回历史文件|功能|P1 / G1|T3 T4|仅单驱|R3|
-|[FT-SREP-08](../cases/11-replication.md#ft-srep-08)|单驱 S3 双副本上传暂存不足|功能|P1 / G2|T2 T3|仅单驱|R2|
-|[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|功能、并发、边界|P0 / G1|T1 T4|通用|R2|
-|[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|功能|P0 / G1|T1 T4|通用|R2|
+|[FT-SREP-08](../cases/11-replication.md#ft-srep-08)|单驱 S3 双副本上传暂存不足|功能|P1 / G2|T2 T3|仅单驱|R3|
+|[FT-CAP-01](../cases/12-capacity-reclaim.md#ft-cap-01)|最后可用容量并发预约|功能、并发、边界|P0 / G1|T1 T4|通用|R3|
+|[FT-CAP-02](../cases/12-capacity-reclaim.md#ft-cap-02)|提前 EOM 与短写|功能|P0 / G1|T1 T4|通用|R3|
 |[FT-REC-01](../cases/12-capacity-reclaim.md#ft-rec-01)|迁移有效文件后初始化并保留池归属|功能|P0 / G1|T2 T4|双驱及以上|R4|
 |[FT-REC-02](../cases/12-capacity-reclaim.md#ft-rec-02)|回收后自动解除归属|功能|P1 / G2|T2 T4|双驱及以上|R4|
 |[FT-REC-03](../cases/12-capacity-reclaim.md#ft-rec-03)|目的卷容量中途耗尽|功能、边界|P0 / G1|T2 T4|双驱及以上|R4|
@@ -366,9 +366,9 @@
 |[FT-IO-02](../cases/13-scheduling.md#ft-io-02)|同池双驱并行写|功能、并发|P1 / G1|T1 T3 T4|双驱及以上|R2|
 |[FT-IO-03](../cases/13-scheduling.md#ft-io-03)|同池双驱并行读|功能、并发|P1 / G1|T1 T3 T4|双驱及以上|R2|
 |[FT-IO-04](../cases/13-scheduling.md#ft-io-04)|单驱写入结束后空闲驻留与同卷连续追加|功能|P1 / G0|T3 T4|仅单驱|R3|
-|[FT-IO-05](../cases/13-scheduling.md#ft-io-05)|暂停驱动与矛盾位置|功能|P1 / G1|T1 T3 T4|双驱及以上|R2|
+|[FT-IO-05](../cases/13-scheduling.md#ft-io-05)|暂停驱动与矛盾位置|功能|P1 / G1|T1 T3 T4|双驱及以上|R3|
 |[FT-IO-06](../cases/13-scheduling.md#ft-io-06)|连续整读的 VCR 锚点边界|功能、边界|P0 / G1|T1 T3 T4|通用|R3|
-|[FT-IO-07](../cases/13-scheduling.md#ft-io-07)|双驱混合读写与角色对换|功能|P1 / G2|T1 T3 T4|双驱及以上|R2|
+|[FT-IO-07](../cases/13-scheduling.md#ft-io-07)|双驱混合读写与角色对换|功能|P1 / G2|T1 T3 T4|双驱及以上|R3|
 |[FT-IO-08](../cases/13-scheduling.md#ft-io-08)|排队 GET 与到期释放竞争|功能、并发|P0 / G1|T1 T3 T4|通用|R3|
 |[Q-01](../cases/13-scheduling.md#q-01)|核实装载来源后显式归槽，再召回同一卷|功能|P0 / G1|T3 T4|仅单驱|R3|
 |[Q-02](../cases/13-scheduling.md#q-02)|同一卷的并发写入与独立回执|功能、并发|P0 / G1|T3 T4|仅单驱|R3|
@@ -388,12 +388,12 @@
 |[FT-MPOOL-06](../cases/13-scheduling.md#ft-mpool-06)|单池耗尽或介质异常时其他池继续归档|功能|P0 / G1|T3 T4|通用|R3|
 |[FT-SEQ-06](../cases/13-scheduling.md#ft-seq-06)|同卷读者全部退出后释放排队位置|功能|P0 / G1|T1 T2 T3|仅单驱|R3|
 |[FT-SEQ-07](../cases/13-scheduling.md#ft-seq-07)|同卷新增等待者不能挤占已排队的另一卷|功能|P0 / G1|T1 T2 T3|仅单驱|R3|
-|[HA-RAFT-06](../cases/14-ha-fencing.md#ha-raft-06)|多数派丢失|可靠性、异常|P0 / G1|T2 T3|通用|R0|
+|[HA-RAFT-06](../cases/14-ha-fencing.md#ha-raft-06)|多数派丢失|可靠性、异常|P0 / G1|T2 T3|通用|R3|
 |[HA-RAFT-17](../cases/14-ha-fencing.md#ha-raft-17)|三节点应用全停后自动恢复已纳管带库与读写|可靠性、围栏与接管|P0 / G1|T2 T3 T4|通用|R3|
-|[HA-VIP-01](../cases/14-ha-fencing.md#ha-vip-01)|正常 VIP 接管|可靠性、围栏与接管|P1 / G0|T2 T3|通用|R0|
+|[HA-VIP-01](../cases/14-ha-fencing.md#ha-vip-01)|正常 VIP 接管|可靠性、围栏与接管|P1 / G0|T2 T3|通用|R2|
 |[HA-PR-01](../cases/14-ha-fencing.md#ha-pr-01)|正常 PR 接管|可靠性、围栏与接管|P0 / G0|T2 T4|通用|R3|
 |[HA-PR-10](../cases/14-ha-fencing.md#ha-pr-10)|旧 Owner 尝试继续写入|可靠性、围栏与接管|P0 / G1|T2 T4|通用|R3|
-|[HA-CASCADE-06](../cases/14-ha-fencing.md#ha-cascade-06)|预约后节点失联叠加多数派丢失|可靠性、恢复|P0 / G3|T2 T3|通用|R2|
+|[HA-CASCADE-06](../cases/14-ha-fencing.md#ha-cascade-06)|预约后节点失联叠加多数派丢失|可靠性、恢复|P0 / G3|T2 T3|通用|R3|
 |[HA-DR-01](../cases/15-fdb-recovery.md#ha-dr-01)|隔离恢复 FDB 备份|可靠性、业务恢复|P0 / G3|T2|通用|R1|
 |[HA-DR-02](../cases/15-fdb-recovery.md#ha-dr-02)|旧备份与较新物理卷冲突|可靠性、异常|P0 / G3|T1 T2 T4|通用|R3|
 |[FT-LAG-01](../cases/15-fdb-recovery.md#ft-lag-01)|旧备份跨越追加、删除与重新格式化|功能、边界|P0 / G3|T1 T2|通用|R1|
@@ -409,10 +409,10 @@
 |[FT-PAGE-01](../cases/16-task-recovery.md#ft-page-01)|翻页时新增相同状态任务|功能、边界|P1 / G1|T1|通用|R1|
 |[FT-PAGE-02](../cases/16-task-recovery.md#ft-page-02)|页尾任务在两页间转终态|功能、边界|P1 / G1|T1|通用|R1|
 |[FT-PAGE-03](../cases/16-task-recovery.md#ft-page-03)|游标截断与重放|功能、边界|P1 / G1|T0 T1|通用|R1|
-|[FT-TASK-05](../cases/16-task-recovery.md#ft-task-05)|统一 acquire 分流与生命周期历史任务查询|功能|P0 / G2|T1 T3|通用|R2|
+|[FT-TASK-05](../cases/16-task-recovery.md#ft-task-05)|统一 acquire 分流与生命周期历史任务查询|功能|P0 / G2|T1 T3|通用|R3|
 |[FT-RETRY-01](../cases/16-task-recovery.md#ft-retry-01)|搬带响应超时后用户在另一节点重复提交原请求|功能|P0 / G2|T1 T2 T3|独占槽|R3|
 |[FT-RETRY-02](../cases/16-task-recovery.md#ft-retry-02)|分配结果未明时复用原操作号改变参数|功能|P0 / G2|T1 T2|通用|R1|
-|[FT-TASK-04](../cases/16-task-recovery.md#ft-task-04)|双驱回收在途取消与子任务结清|功能|P0 / G2|T2 T3 T4|双驱及以上|R3|
+|[FT-TASK-04](../cases/16-task-recovery.md#ft-task-04)|双驱回收在途取消与子任务结清|功能|P0 / G2|T2 T3 T4|双驱及以上|R4|
 |[FT-EVT-01](../cases/17-observability.md#ft-evt-01)|真实管理事件与类型过滤|功能、可靠性|P1 / G1|T1|通用|R1|
 |[FT-EVT-02](../cases/17-observability.md#ft-evt-02)|未确认批次重读与整批确认|功能、异常|P1 / G1|T1|通用|R1|
 |[FT-EVT-03](../cases/17-observability.md#ft-evt-03)|同名消费者重建隔离|功能、可靠性|P1 / G2|T1|通用|R1|
@@ -423,7 +423,7 @@
 |[FT-EVENT-02](../cases/17-observability.md#ft-event-02)|同 UUID 不同内容同时注入|功能、边界|P1 / G1|T1|通用|R1|
 |[FT-EVENT-03](../cases/17-observability.md#ft-event-03)|多字节 JSON 与非法 UUID|功能、边界|P1 / G1|T0 T1|通用|R1|
 |[FT-OBS-01](../cases/17-observability.md#ft-obs-01)|同一上传失败时区分无空间、介质限制和无写驱|功能|P1 / G2|T2 T3|通用|R2|
-|[FT-OBS-02](../cases/17-observability.md#ft-obs-02)|区分文件不存在、卷离线、介质错误和读许可丢失|功能|P1 / G2|T2 T3|通用|R2|
+|[FT-OBS-02](../cases/17-observability.md#ft-obs-02)|区分文件不存在、卷离线、介质错误和读许可丢失|功能|P1 / G2|T2 T3|通用|R3|
 |[FT-OBS-03](../cases/17-observability.md#ft-obs-03)|双副本归档长时间等待时从父任务定位受阻成员|功能|P1 / G2|T1 T2 T3|通用|R2|
 |[FT-SEC-01](../cases/18-security.md#ft-sec-01)|畸形索引不能部分发布|功能、输入安全|P0 / G1|T0|通用|R2|
 |[FT-SEC-02](../cases/18-security.md#ft-sec-02)|外部索引路径越界保护|功能、输入安全|P0 / G1|T0|通用|R2|

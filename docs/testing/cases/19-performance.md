@@ -35,6 +35,8 @@
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001)、[F20-002](../specs/functional-specification.md#f20-002) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G1 · R2 · 单驱基线 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -61,6 +63,8 @@ sample "$DATASET" W-01 "$ROUND" --allow-write
 |需求 / 场景|[F15-003](../specs/functional-specification.md#f15-003)、[F20-002](../specs/functional-specification.md#f20-002) · 性能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-03](../specs/datasets.md#ds-file-03)|
 |选测|G1 · R2 · 单驱基线 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -87,6 +91,8 @@ sample "$DATASET" W-02 "$ROUND" --allow-write
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001)、[F20-002](../specs/functional-specification.md#f20-002) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G1 · R2 · 单驱基线 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -113,6 +119,8 @@ sample "$DATASET" R-01 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-002](../specs/functional-specification.md#f20-002) · 性能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-03](../specs/datasets.md#ds-file-03)|
 |选测|G1 · R2 · 单驱基线 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -139,6 +147,8 @@ sample "$DATASET" R-02 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F10-004](../specs/functional-specification.md#f10-004)、[F20-002](../specs/functional-specification.md#f20-002) · 性能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G2 · R2 · 单驱基线 · 半自动|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -186,7 +196,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |---|---|
 |需求 / 场景|[F20-005](../specs/functional-specification.md#f20-005) · 性能|
 |不变量 / 数据集|[INV-12](../specs/invariants.md#inv-12) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G3 · R0 · 通用 · 半自动|
+|选测|G3 · R1 · 通用 · 半自动|
 |必要验证层|T1|
 |T1 取证|以固定目录真值对照返回集合，记录 OPS、分位延迟、事务冲突和读写量|
 |故障时点|无|
@@ -208,7 +218,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |---|---|
 |需求 / 场景|[F20-005](../specs/functional-specification.md#f20-005) · 性能|
 |不变量 / 数据集|[INV-12](../specs/invariants.md#inv-12) · [DS-META-01](../specs/datasets.md#ds-meta-01)|
-|选测|G2 · R0 · 通用 · 半自动|
+|选测|G2 · R1 · 通用 · 半自动|
 |必要验证层|T1|
 |T1 取证|以固定目录真值对照返回集合，记录 OPS、分位延迟、事务冲突和读写量|
 |故障时点|无|
@@ -229,6 +239,9 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-006](../specs/functional-specification.md#f20-006) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)、[DS-FILE-03](../specs/datasets.md#ds-file-03)|
 |选测|G2 · R2 · 通用 · 人工|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
+|挂载边界|重挂、卸载或冷读仅指客户端挂载点及缓存，物理卷须保持原位，不能释放磁带或触发机械召回。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -249,6 +262,8 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R2 · 通用 · 人工|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -271,6 +286,8 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-002](../specs/functional-specification.md#f20-002) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-04](../specs/datasets.md#ds-file-04)|
 |选测|G2 · R2 · 通用 · 人工|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -293,6 +310,8 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G2 · R2 · 通用 · 人工|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -309,11 +328,13 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 <a id="perf-x-08"></a>
 
 ### PERF-X-08　冷读与连续实带读取
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F20-002](../specs/functional-specification.md#f20-002)、[F20-006](../specs/functional-specification.md#f20-006) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -336,6 +357,8 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-004](../specs/functional-specification.md#f20-004) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-01](../specs/datasets.md#ds-file-01)|
 |选测|G2 · R2 · 通用 · 人工|
+|实带动作|驻驱读写|
+|实带窗口|目标卷已驻驱，核对卷身份和位置。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T4|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
 |故障时点|无|
@@ -358,6 +381,8 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F15-002](../specs/functional-specification.md#f15-002)、[F20-003](../specs/functional-specification.md#f20-003) · 性能 · 并发|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G2 · R2 · 双驱及以上 · 人工|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T3 T4|
 |T3 取证|虚拟多驱比对重叠、转发与独立回执，仅验证调度，不报物理速率|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
@@ -368,7 +393,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |角色与位置|负载端、服务端与独立采样端|
 |测试目的|验证两驱独立并行。|
 |步骤 1|锁定对照条件、轮次和采样时钟，试采一轮。<br>**预期**　计时起止可关联，负载端无意外瓶颈。|
-|步骤 2|同步放行两路同方向负载，读写分别取样。<br>**预期**　两条正文轨迹真实重叠，各自顺序正确，机械手动作另计。|
+|步骤 2|在两盘卷已分别驻驱时同步放行两路同方向负载，读写分别取样。<br>**预期**　两条正文轨迹真实重叠，各自顺序正确，本轮不发机械命令。|
 |步骤 3|以共同起止窗口计算总有效吞吐并除以两条独立基线之和。<br>**预期**　报告并行效率、单路退化和调度等待，无重叠不判并行通过。|
 |取证与收尾|保存每轮原始时间线、校验清单及资源曲线，恢复配置并核对积压。|
 
@@ -381,6 +406,8 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F13-005](../specs/functional-specification.md#f13-005)、[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G2 · R2 · 双驱及以上 · 人工|
+|实带动作|多驱驻留读写|
+|实带窗口|各卷已分驻独立驱动，逐驱核对位置、卷身份和命令。本轮含准备和收尾均不得触发机械动作、执行权变更或设备接管。条件不满足则停止并另排 R3。|
 |必要验证层|T3 T4|
 |T3 取证|虚拟多驱比对重叠、转发与独立回执，仅验证调度，不报物理速率|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
@@ -403,7 +430,9 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |---|---|
 |需求 / 场景|[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
-|选测|G2 · R2 · 双驱及以上 · 人工|
+|选测|G2 · R3 · 双驱及以上 · 人工|
+|实带动作|装卸搬带|
+|实带窗口|独立基线池与父池成员使用不同卷。共用驱动时按 R3 授权换带，逐轮核对原槽、条码、卷 UUID、装卸轨迹及收尾位置。换带耗时单列，不计入就绪后的正文吞吐。|
 |必要验证层|T3 T4|
 |T3 取证|虚拟多驱比对重叠、转发与独立回执，仅验证调度，不报物理速率|
 |T4 取证|原生吞吐与寻址需实驱实带，保留设备、业务、客户端三条时间线和独立摘要|
@@ -450,7 +479,9 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |---|---|
 |需求 / 场景|[F13-002](../specs/functional-specification.md#f13-002)、[F13-004](../specs/functional-specification.md#f13-004)、[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
-|选测|G3 · R2 · 跨物理库 · 半自动|
+|选测|G3 · R3 · 跨物理库 · 半自动|
+|实带动作|装卸搬带|
+|实带窗口|独立基线池与父池成员使用不同卷。共用驱动时按 R3 授权换带，逐轮核对原槽、条码、卷 UUID、装卸轨迹及收尾位置。换带耗时单列，不计入就绪后的正文吞吐。|
 |必要验证层|T3 T4|
 |T3 取证|验证计时边界和逻辑字节只计一次|
 |T4 取证|分别保存两库原生基线、双侧 CDB 时序、吞吐和读回清单|
@@ -474,6 +505,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F13-004](../specs/functional-specification.md#f13-004)、[F13-005](../specs/functional-specification.md#f13-005)、[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-03](../specs/invariants.md#inv-03) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G3 · R3 · 跨物理库 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|虚拟限速与背压、共享来源生命周期|
 |T4 取证|实测两库速度差、各驱活动区间、恢复后吞吐与独立摘要|
@@ -501,6 +533,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001)、[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G3 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T4|
 |T4 取证|核真实 ftrace、介质速率、有效载荷与逐档前置对照。|
 |故障时点|无|
@@ -520,6 +553,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001)、[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G3 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|验证报告算法、时钟和未派发判定。|
 |T4 取证|保留各档热会话真实证据、原始延迟和设备轨迹。|
@@ -540,6 +574,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-001](../specs/functional-specification.md#f20-001)、[F20-003](../specs/functional-specification.md#f20-003) · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-02](../specs/datasets.md#ds-file-02)|
 |选测|G3 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|复用隔离 FDB/模拟写采样，核复制口径和逻辑字节。|
 |T4 取证|记录实际 CDB、复制观测、RSS 及回执，区分整机与应用缓冲。|
@@ -562,6 +597,7 @@ sample "$DATASET" R-03 "$ROUND" --source "$ROUND"
 |需求 / 场景|[F20-006](../specs/functional-specification.md#f20-006)、[F10-002](../specs/functional-specification.md#f10-002)、[F09-003](../specs/functional-specification.md#f09-003)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-05](../specs/invariants.md#inv-05)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-02](../specs/datasets.md#ds-tape-02)|
 |选测|G1 · R0 · 通用 · 人工|
+|实带动作|只读观察|
 |必要验证层|T1 T3 T4|
 |T1 取证|核目录读轨迹与零召回登记|
 |T3 取证|在虚拟库按查询统计命令|

@@ -10,6 +10,44 @@ POINTS = tuple(f'M{i}' for i in range(1, 8))
 TOPO = ('通用', '仅单驱', '双驱及以上', '单驱基线', '跨物理库', '共享槽', '受控共享槽', '独占槽', '外部互通')
 
 
+# Minimum budget for the most invasive real-device action in the complete run.
+HARDWARE_FLOORS = {
+    '只读观察': 'R0', '目录管理': 'R1',
+    '驻驱读写': 'R2', '多驱驻留读写': 'R2',
+    '装卸搬带': 'R3', '设备控制': 'R3', '破坏性风险': 'R4',
+}
+
+
+def hardware_issue(c):
+    action = c.fields.get('实带动作')
+    if 'T4' not in c.levels:
+        return '非实带场景不能标实带动作' if action else ''
+    if action not in HARDWARE_FLOORS:
+        return '缺少实带动作或动作未定义'
+    floor = HARDWARE_FLOORS[action]
+    if c.risk not in ('R0','R1','R2','R3','R4') or c.risk < floor:
+        return f'{action}须至少 {floor}'
+    if c.risk == 'R4' and action != '破坏性风险':
+        return 'R4 实带动作须标为破坏性风险'
+    if floor == 'R4' and '逐卷明确授权' not in c.fields.get('操作限制',''):
+        return '缺逐卷授权'
+    if floor == 'R2':
+        window = c.fields.get('实带窗口','')
+        if '停止' not in window or not any(term in window for term in ('驻驱','分驻')):
+            return '驻驱读写缺少免装卸前提与停止条件'
+        if action == '多驱驻留读写' and c.topology not in ('双驱及以上','跨物理库'):
+            return '多驱驻留读写须有独立驱动'
+    # Inspect executable examples, including vendor-specific replacement steps.
+    for cmd in re.findall(r'`([^`\n]+)`', '\n'.join(c.fields.values())):
+        if floor < 'R4' and re.search(r'--force-format\b|\btape\s+(?:assign|reclaim)\b.*--yes\b', cmd):
+            return '可能初始化介质的命令须按破坏性风险评审'
+        if floor < 'R3' and re.search(
+                r'\b(?:tape\s+(?:online|move|validate|import|assign|reclaim|pickup|deposit|intake)|'
+                r'library\s+(?:acquire|onboard|release))(?=\s|$)', cmd):
+            return '设备命令与低风险实带动作冲突'
+    return ''
+
+
 def read(p):
     return p.read_text(encoding='utf-8')
 
@@ -54,6 +92,14 @@ class Case:
     def branches(self):
         text = self.fields.get('独立分支','')
         return text.split(' / ') if text else []
+
+    @property
+    def hardware_limit(self):
+        action = self.fields.get('实带动作', '未标明')
+        notes = self.fields.get('实带窗口','')
+        if self.risk == 'R4':
+            notes += self.fields.get('操作限制','')
+        return f'【{action}】{notes}'
 
     def evidence(self, tier):
         return self.fields[tier+' 取证']

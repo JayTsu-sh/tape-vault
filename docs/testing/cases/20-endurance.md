@@ -10,7 +10,8 @@
 |---|---|
 |需求 / 场景|[F20-004](../specs/functional-specification.md#f20-004) · 性能 · 长稳|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-06](../specs/datasets.md#ds-tape-06)|
-|选测|G3 · R2 · 通用 · 人工|
+|选测|G3 · R3 · 通用 · 人工|
+|实带动作|装卸搬带|
 |必要验证层|T4|
 |T4 取证|真实挂载成本与介质访问须按轮记录驱动命令和排空前后 RSS、FD 与暂存趋势|
 |故障时点|无|
@@ -53,7 +54,7 @@
 |---|---|
 |需求 / 场景|[F20-004](../specs/functional-specification.md#f20-004)、[F15-004](../specs/functional-specification.md#f15-004) · 长稳 · 性能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10)、[INV-12](../specs/invariants.md#inv-12) · [DS-FILE-01](../specs/datasets.md#ds-file-01)、[DS-ENV-01](../specs/datasets.md#ds-env-01)|
-|选测|G3 · R2 · 通用 · 半自动|
+|选测|G3 · R3 · 通用 · 半自动|
 |必要验证层|T3|
 |T3 取证|混合虚拟卷负载，核后台准入和排空曲线，不推算真实磨损|
 |故障时点|无|
@@ -102,6 +103,7 @@
 |需求 / 场景|[F20-004](../specs/functional-specification.md#f20-004)、[F14-001](../specs/functional-specification.md#f14-001)、[F15-005](../specs/functional-specification.md#f15-005) · 性能 · 长稳|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-TAPE-04](../specs/datasets.md#ds-tape-04)|
 |选测|G3 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|虚拟临界卷加速多轮换带|
 |T4 取证|核真实收尾、位置和持续吞吐|
@@ -147,6 +149,7 @@
 |需求 / 场景|[F20-004](../specs/functional-specification.md#f20-004)、[F13-002](../specs/functional-specification.md#f13-002) · 性能 · 长稳|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-12](../specs/invariants.md#inv-12) · [DS-REP-01](../specs/datasets.md#ds-rep-01)|
 |选测|G3 · R3 · 仅单驱 · 人工|
+|实带动作|设备控制|
 |必要验证层|T3 T4|
 |T3 取证|模拟多轮单驱调度与回收|
 |T4 取证|实测装卸时间、双侧回读与资源趋势|

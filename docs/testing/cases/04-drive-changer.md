@@ -33,9 +33,10 @@
 |需求 / 场景|[F04-001](../specs/functional-specification.md#f04-001)、[F19-001](../specs/functional-specification.md#f19-001) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R1 · 通用 · 半自动|
+|实带动作|目录管理|
 |必要验证层|T1 T4|
 |T1 取证|核对设备序列号去重、策略修订和独占分配，按候选快照复核|
-|T4 取证|实库核全路径 SN、原有装载与注册，凭面板和 PR 排除扫描遗漏或错误接管|
+|T4 取证|只读对照驱动器序列号、当前启停状态和角色，不执行暂停或修改。|
 |故障时点|无|
 |优先级 / 准入|P2 · 按前置条件|
 |适用环境|通用|
@@ -81,6 +82,7 @@
 |需求 / 场景|[F05-002](../specs/functional-specification.md#f05-002) · 功能 · 并发|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -104,6 +106,7 @@
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -134,6 +137,7 @@
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -169,6 +173,7 @@
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -200,6 +205,7 @@
 |需求 / 场景|[F05-002](../specs/functional-specification.md#f05-002) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -231,6 +237,7 @@
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -262,6 +269,7 @@
 |需求 / 场景|[F02-003](../specs/functional-specification.md#f02-003)、[F05-003](../specs/functional-specification.md#f05-003) · 可靠性 · 异常|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -293,6 +301,7 @@
 |需求 / 场景|[F05-002](../specs/functional-specification.md#f05-002)、[F15-001](../specs/functional-specification.md#f15-001) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-07](../specs/invariants.md#inv-07)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|机械手实际地址和位置需面板、原 MOVE 检查点及命令序列佐证，不能从目录推断到位|
@@ -323,6 +332,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -353,6 +363,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -383,6 +394,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -413,6 +425,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -446,6 +459,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -476,6 +490,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -506,6 +521,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G1 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -537,6 +553,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -567,6 +584,7 @@
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 双驱及以上 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|物理路径与设备所有权须以 VPD、PR、执行代次和实际命令轨迹相互印证|
@@ -591,11 +609,13 @@
 <a id="ha-drv-10"></a>
 
 ### HA-DRV-10　无可用候选节点
+
 |字段|测试设计|
 |---|---|
 |需求 / 场景|[F04-003](../specs/functional-specification.md#f04-003) · 可靠性 · 业务恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09)、[INV-10](../specs/invariants.md#inv-10) · [DS-ENV-01](../specs/datasets.md#ds-env-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 取证|D1 依 VPD、PR、执行代次和实际命令证明失联期间无越权、恢复后重新核权并实读。双驱另交 D2 全程实读记录，单驱不得抵扣此项。|
@@ -627,6 +647,7 @@
 |需求 / 场景|[F05-003](../specs/functional-specification.md#f05-003) · 可靠性 · 时序|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-08](../specs/invariants.md#inv-08)、[INV-10](../specs/invariants.md#inv-10) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 半自动|
+|实带动作|设备控制|
 |必要验证层|T2 T4|
 |T2 取证|冻结旧执行者后回放控制路径，比较命令桩与占用，旧端无越权发令|
 |T4 时点|M7|
@@ -650,6 +671,7 @@
 |需求 / 场景|[F04-002](../specs/functional-specification.md#f04-002)、[F04-003](../specs/functional-specification.md#f04-003)、[F15-002](../specs/functional-specification.md#f15-002) · 功能|
 |不变量 / 数据集|[INV-01](../specs/invariants.md#inv-01)、[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|在 D1 已发 WRITE 时申请停用，区分拒绝、排空和已生效，核在途预约与迟到发令。|
 |T3 取证|模拟停用到恢复，记录 D2 的独立操作及各请求最终状态。|
@@ -675,6 +697,7 @@
 |需求 / 场景|[F04-002](../specs/functional-specification.md#f04-002)、[F04-003](../specs/functional-specification.md#f04-003) · 功能|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|模拟全无候选|
 |T3 取证|核恢复后原队列|
@@ -740,6 +763,7 @@
 |需求 / 场景|[F05-002](../specs/functional-specification.md#f05-002)、[F04-003](../specs/functional-specification.md#f04-003) · 功能|
 |不变量 / 数据集|[INV-06](../specs/invariants.md#inv-06)、[INV-07](../specs/invariants.md#inv-07) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G1 · R3 · 双驱及以上 · 人工|
+|实带动作|设备控制|
 |必要验证层|T1 T3 T4|
 |T1 取证|核唯一预约|
 |T3 取证|同步放行两个候选|
@@ -762,6 +786,7 @@
 |需求 / 场景|[F05-002](../specs/functional-specification.md#f05-002)、[F16-003](../specs/functional-specification.md#f16-003) · 可靠性 · 故障恢复|
 |不变量 / 数据集|[INV-04](../specs/invariants.md#inv-04)、[INV-09](../specs/invariants.md#inv-09) · [DS-LIB-01](../specs/datasets.md#ds-lib-01)|
 |选测|G2 · R3 · 通用 · 人工|
+|实带动作|设备控制|
 |必要验证层|T2 T3 T4|
 |T2 取证|模拟机械手不可用但驱动权有效|
 |T3 取证|对照装载卷与槽内卷|
