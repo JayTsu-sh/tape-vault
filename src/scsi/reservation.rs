@@ -10,6 +10,7 @@ use log::{info, warn};
 
 use crate::error::{Result, TapeError};
 use crate::scsi::cdb;
+use crate::scsi::device::ScsiResult;
 use crate::scsi::transport::ScsiTransport;
 
 #[cfg(test)]
@@ -104,9 +105,18 @@ fn pr_in(dev: &dyn ScsiTransport, service_action: u8) -> Result<Vec<u8>> {
 }
 
 fn pr_in_once(dev: &dyn ScsiTransport, service_action: u8) -> Result<Vec<u8>> {
+    pr_in_with(service_action, |cdb, buf| {
+        dev.execute_read(cdb, buf, PR_TIMEOUT_MS)
+    })
+}
+
+fn pr_in_with(
+    service_action: u8,
+    read: impl FnOnce(&[u8], &mut [u8]) -> Result<ScsiResult>,
+) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 1024];
     let c = cdb::persistent_reserve_in(service_action, buf.len() as u16);
-    let r = dev.execute_read(&c, &mut buf, PR_TIMEOUT_MS)?;
+    let r = read(&c, &mut buf)?;
     buf.truncate(r.good_transfer(buf.len())?);
     Ok(buf)
 }
@@ -1093,6 +1103,45 @@ pub(crate) fn complete_fc_registration_evidence(
     })
 }
 
+#[cfg(feature = "fdb")]
+type HolderRead<'a> =
+    dyn Fn(&[u8], usize, &mut dyn FnMut() -> Result<ScsiResult>) -> Result<ScsiResult> + 'a;
+
+/// Only this module constructs requests. Wrappers can retain their normal
+/// per-command checks, but cannot choose an opcode, action, or response buffer.
+#[cfg(feature = "fdb")]
+pub struct HolderSnapshot<'a> {
+    key: ReservationKey,
+    issue: &'a HolderRead<'a>,
+}
+
+#[cfg(feature = "fdb")]
+impl HolderSnapshot<'_> {
+    pub(crate) fn through(
+        self,
+        inner: &dyn ScsiTransport,
+        guard: &HolderRead<'_>,
+    ) -> Option<Result<()>> {
+        inner.guarded_holder_snapshot(HolderSnapshot {
+            key: self.key,
+            issue: &|cdb, len, read| (self.issue)(cdb, len, &mut || guard(cdb, len, read)),
+        })
+    }
+
+    pub(crate) fn verify(&self, dev: &dyn ScsiTransport, expected: ReservationKey) -> Result<()> {
+        if self.key != expected {
+            return Err(TapeError::ReadIntegrity("延迟索引预留键已改变"));
+        }
+        verify_holder_with(dev, expected, |action| {
+            pr_in_with(action, |cdb, buf| {
+                (self.issue)(cdb, buf.len(), &mut || {
+                    dev.execute_read(cdb, buf, PR_TIMEOUT_MS)
+                })
+            })
+        })
+    }
+}
+
 /// For a bracketed read, Unit Attention invalidates the previous observation
 /// even if the current PR holder would still match after a retry.
 pub(crate) fn verify_holder_without_ua_retry(
@@ -1100,10 +1149,25 @@ pub(crate) fn verify_holder_without_ua_retry(
     key: ReservationKey,
 ) -> Result<()> {
     #[cfg(feature = "fdb")]
-    if let Some(binding) = dev.fenced_fc_path() {
-        return verify_fc_holder(dev, key, binding, &pr_in_once(dev, SA_IN_READ_FULL_STATUS)?);
+    if let Some(result) = dev.guarded_holder_snapshot(HolderSnapshot {
+        key,
+        issue: &|_, _, read| read(),
+    }) {
+        return result;
     }
-    read_owned_status(dev, key, |action| pr_in_once(dev, action)).map(|_| ())
+    verify_holder_with(dev, key, |action| pr_in_once(dev, action))
+}
+
+fn verify_holder_with(
+    dev: &dyn ScsiTransport,
+    key: ReservationKey,
+    read: impl Fn(u8) -> Result<Vec<u8>>,
+) -> Result<()> {
+    #[cfg(feature = "fdb")]
+    if let Some(binding) = dev.fenced_fc_path() {
+        return verify_fc_holder(dev, key, binding, &read(SA_IN_READ_FULL_STATUS)?);
+    }
+    read_owned_status(dev, key, read).map(|_| ())
 }
 
 // A single FULL STATUS snapshot preserves the one-CDB read barrier. Check

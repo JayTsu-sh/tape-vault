@@ -235,6 +235,14 @@ impl<'a> SharedCheckpointTransport<'a> {
 #[allow(dead_code)]
 impl crate::scsi::transport::ScsiTransport for SharedCheckpointTransport<'_> {
     crate::scsi::transport::forward_fc_path!(device);
+    #[cfg(feature = "fdb")]
+    fn guarded_holder_snapshot(
+        &self,
+        request: crate::scsi::reservation::HolderSnapshot<'_>,
+    ) -> Option<TapeResult<()>> {
+        request.through(self.device, &|cdb, len, read| self.invoke(cdb, len, read))
+    }
+
     fn execute_no_data(
         &self,
         cdb: &[u8],

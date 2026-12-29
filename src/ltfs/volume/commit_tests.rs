@@ -177,6 +177,8 @@ fn commit_faults_and_reservation_loss_freeze_without_publish_or_retry() {
             commit_vcr: None,
             #[cfg(feature = "fdb")]
             append_witness: None,
+            #[cfg(feature = "fdb")]
+            paged_checkpoint_eod: None,
             block_size: DEFAULT_BLOCK_SIZE,
             write_buffer: None,
             read_buffer: Default::default(),

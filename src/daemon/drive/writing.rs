@@ -1020,7 +1020,7 @@ impl Worker {
                 &active.device,
                 "deferred-ip-maintenance",
             );
-            let checked = Guard::new_bracketed_read(&tracked, || {
+            let check_writer = || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
                 }
@@ -1030,9 +1030,13 @@ impl Worker {
                     epoch,
                     owner.volume,
                 ))
-                .map_err(catalog)?;
+                .map_err(catalog)
+            };
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                check_writer()?;
                 reservation::verify_holder_without_ua_retry(&active.device, key)
-            });
+            })
+            .with_checkpoint_holder(key, &check_writer);
             let started = std::time::Instant::now();
             let mut checked_pre_mount = false;
             let mut deferred_before_mount = false;
@@ -1174,7 +1178,7 @@ impl Worker {
             let _activity = permit.begin_device_activity(active.claim.round)?;
             let tracked =
                 crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
-            let checked = Guard::new_bracketed_read(&tracked, || {
+            let check_writer = || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
                 }
@@ -1184,9 +1188,13 @@ impl Worker {
                     epoch,
                     owner.volume,
                 ))
-                .map_err(catalog)?;
+                .map_err(catalog)
+            };
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                check_writer()?;
                 reservation::verify_holder_without_ua_retry(&active.device, key)
-            });
+            })
+            .with_checkpoint_holder(key, &check_writer);
             let started = std::time::Instant::now();
             let session = active
                 .deferred_session
@@ -1313,6 +1321,11 @@ impl Worker {
                         )
                         .await?;
                     if settled.is_none() {
+                        // Admission may close before the catalog even takes
+                        // this session. Never carry read EOD into another turn.
+                        if let Some(session) = &mut paged_session {
+                            session.clear_checkpoint_read_eod();
+                        }
                         active.deferred_session = paged_session;
                     }
                     settled
@@ -2630,6 +2643,7 @@ pub(crate) enum ReadHopFixture {
     Stale,
     Failed,
     ReanchorFault,
+    PositionFault,
 }
 
 #[cfg(all(test, feature = "fdb"))]
@@ -4800,6 +4814,7 @@ async fn fixture_paged_shared_after_ip_debt(
                         ReadHopFixture::Complete
                             | ReadHopFixture::Stale
                             | ReadHopFixture::ReanchorFault
+                            | ReadHopFixture::PositionFault
                     )
                 );
                 if matches!(
@@ -4839,7 +4854,10 @@ async fn fixture_paged_shared_after_ip_debt(
                     file.read_to_end(&mut bytes).unwrap();
                     assert_eq!(bytes, vec![0x71; size]);
                 }
-                if read_hop == ReadHopFixture::ReanchorFault {
+                if matches!(
+                    read_hop,
+                    ReadHopFixture::ReanchorFault | ReadHopFixture::PositionFault
+                ) {
                     use crate::scsi::cdb::opcode;
                     use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
                     drop(_activity);
@@ -4855,10 +4873,16 @@ async fn fixture_paged_shared_after_ip_debt(
                         .unwrap();
                     let prior_objects = library.cartridge(barcode).unwrap();
                     let before = timing.lock().unwrap().as_ref().unwrap().1.len();
+                    let sealed = read_hop == ReadHopFixture::PositionFault;
+                    let command = if sealed {
+                        crate::scsi::cdb::read_position().to_vec()
+                    } else {
+                        crate::scsi::cdb::locate_eod_16(1).to_vec()
+                    };
                     faults.lock().unwrap().push(Fault {
-                        opcode: opcode::LOCATE_16,
+                        opcode: command[0],
                         action: FaultAction::HostError(0x03),
-                        after: 0,
+                        after: u32::from(sealed),
                         remaining: 1,
                     });
                     let error = worker
@@ -4871,7 +4895,7 @@ async fn fixture_paged_shared_after_ip_debt(
                     );
                     assert!(
                         faults.lock().unwrap().is_empty(),
-                        "the original reanchor LOCATE must reach fault injection"
+                        "the original checkpoint must reach fault injection"
                     );
                     let restriction = catalog
                         .active_drive_write_restrictions(serial, route, &owner.drive)
@@ -4880,7 +4904,7 @@ async fn fixture_paged_shared_after_ip_debt(
                     assert_eq!(restriction["device"]["fault"], "unknown");
                     assert_eq!(
                         restriction["device"]["evidence"]["cdb"],
-                        serde_json::json!(crate::scsi::cdb::locate_eod_16(1))
+                        serde_json::json!(command)
                     );
                     assert!(
                         !catalog
@@ -4906,12 +4930,23 @@ async fn fixture_paged_shared_after_ip_debt(
                     );
                     let after = catalog
                         .published_paged_deferred_group(&leader, route, epoch, key)
-                        .await
-                        .unwrap();
-                    assert!(
-                        published == after,
-                        "failure cannot change the original published body proof"
-                    );
+                        .await;
+                    if sealed {
+                        // An issued plan blocks further continuation of the original prefix.
+                        assert!(matches!(after, Err(CatalogError::Corrupt(_))));
+                        assert_eq!(
+                            catalog
+                                .pending_deferred_body(serial, route, epoch, owner.volume, key)
+                                .await
+                                .unwrap(),
+                            Some(leader)
+                        );
+                    } else {
+                        assert!(
+                            published == after.unwrap(),
+                            "failure cannot change the original published body proof"
+                        );
+                    }
                     let current = library.cartridge(barcode).unwrap();
                     for partition in 0..2 {
                         assert_eq!(
@@ -4928,7 +4963,7 @@ async fn fixture_paged_shared_after_ip_debt(
                                     | opcode::WRITE_FILEMARKS_6
                                     | opcode::WRITE_ATTRIBUTE
                             )),
-                        "failed EOD reanchor must not issue any writes"
+                        "failed original position verification must not issue any writes"
                     );
                     return;
                 }
@@ -4951,12 +4986,12 @@ async fn fixture_paged_shared_after_ip_debt(
                     + 1;
                 let later = &commands[after_write..];
                 let prior = &commands[..after_write];
-                if ordinal == 0
-                    && matches!(
-                        read_hop,
-                        Some(ReadHopFixture::Complete | ReadHopFixture::Baseline)
-                    )
                 {
+                    let mut histogram = std::collections::BTreeMap::new();
+                    for command in commands {
+                        let opcode = format!("0x{:02x}", command.cdb[0]);
+                        *histogram.entry(opcode).or_insert(0usize) += 1;
+                    }
                     let mut partition = 1;
                     let mut locates = 0;
                     let mut crosses = 0;
@@ -4975,7 +5010,7 @@ async fn fixture_paged_shared_after_ip_debt(
                         .filter(|entry| entry.cdb[0] == opcode::READ_6)
                         .count();
                     eprintln!(
-                        "DP checkpoint commands={} LOCATE={} cross-partition={} pre-WRITE READ_6={}",
+                        "DP checkpoint commands={} LOCATE={} cross-partition={} pre-WRITE READ_6={} ordinal={ordinal} opcodes={histogram:?}",
                         commands.len(),
                         locates,
                         crosses,
@@ -4985,6 +5020,22 @@ async fn fixture_paged_shared_after_ip_debt(
                 if ordinal == 2
                     || (ordinal == 0 && read_hop.is_none_or(|hop| hop == ReadHopFixture::Complete))
                 {
+                    assert_eq!(
+                        prior
+                            .iter()
+                            .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                            .count(),
+                        1,
+                        "retained checkpoint must locate the original DP EOD only once"
+                    );
+                    assert_eq!(
+                        prior
+                            .iter()
+                            .filter(|entry| entry.cdb[0] == opcode::READ_POSITION)
+                            .count(),
+                        2,
+                        "check actual EOD and final position immediately before opening filemark"
+                    );
                     assert!(
                         !prior.iter().any(|command| command.cdb[0] == opcode::READ_6),
                         "continuous paged checkpoint must retain original body and index evidence"

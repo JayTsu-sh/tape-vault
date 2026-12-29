@@ -2278,6 +2278,40 @@ fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
     run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true, false, false));
 }
 
+fn assert_fresh_checkpoint_mam_reads(
+    trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
+    vci_partitions: &[u8],
+) {
+    use crate::ltfs::mam::{ATTR_VCI, ATTR_VCR};
+    use crate::scsi::cdb;
+    let barrier = trace
+        .iter()
+        .rposition(|entry| entry.cdb == cdb::write_filemarks(0) && entry.status == Some(0))
+        .expect("fresh checkpoint requires a successful physical barrier");
+    let reads = trace[barrier + 1..]
+        .iter()
+        .filter(|entry| entry.cdb[0] == cdb::opcode::READ_ATTRIBUTE)
+        .map(|entry| {
+            assert_eq!(entry.status, Some(0));
+            (
+                entry.cdb[7],
+                u16::from_be_bytes([entry.cdb[8], entry.cdb[9]]),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut expected = vec![(0, ATTR_VCR)];
+    expected.extend(
+        vci_partitions
+            .iter()
+            .map(|&partition| (partition, ATTR_VCI)),
+    );
+    expected.push((0, ATTR_VCR));
+    assert_eq!(
+        reads, expected,
+        "post-barrier and final VCR must bracket both physical VCI reads"
+    );
+}
+
 #[test]
 #[ignore = "isolated FDB; fresh SG DP index readback loses original lane"]
 fn paged_fresh_dp_readback_loses_lane_recovers_original_checkpoint() {
@@ -2522,6 +2556,12 @@ fn paged_dp_checkpoint_after_verified_get_failed_completion() {
 #[ignore = "requires isolated FoundationDB; failed original read-reanchor EOD LOCATE"]
 fn paged_dp_checkpoint_reanchor_unknown_command_isolated() {
     run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault);
+}
+
+#[test]
+#[ignore = "isolated FDB; failed final position after sealing the original DP plan"]
+fn paged_dp_checkpoint_final_position_fault_preserves_seal() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopPositionFault);
 }
 
 #[test]
@@ -3256,6 +3296,7 @@ enum BodyCase {
     PagedSharedAfterIpDebtReadHopStale,
     PagedSharedAfterIpDebtReadHopFailed,
     PagedSharedAfterIpDebtReadHopReanchorFault,
+    PagedSharedAfterIpDebtReadHopPositionFault,
     PagedSharedRecoveryAfterIpDebt,
     PagedSharedTypedRecovery,
     PagedSharedRangeRecovery,
@@ -3465,6 +3506,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedAfterIpDebtReadHopStale
             | BodyCase::PagedSharedAfterIpDebtReadHopFailed
             | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
     );
     use crate::daemon::drive::ReadHopFixture;
     let read_hop = match case {
@@ -3473,6 +3515,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedAfterIpDebtReadHopStale => Some(ReadHopFixture::Stale),
         BodyCase::PagedSharedAfterIpDebtReadHopFailed => Some(ReadHopFixture::Failed),
         BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault => Some(ReadHopFixture::ReanchorFault),
+        BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => Some(ReadHopFixture::PositionFault),
         _ => None,
     };
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
@@ -3488,6 +3531,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedAfterIpDebtReadHopStale
             | BodyCase::PagedSharedAfterIpDebtReadHopFailed
             | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
             | BodyCase::PagedSharedTypedRecovery
             | BodyCase::PagedSharedRangeRecovery
@@ -3502,6 +3546,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedAfterIpDebtReadHopStale
             | BodyCase::PagedSharedAfterIpDebtReadHopFailed
             | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let shared_recovery = matches!(
@@ -3530,7 +3575,8 @@ async fn run_body_execution(case: BodyCase) {
         | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
         | BodyCase::PagedSharedAfterIpDebtReadHopStale
         | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-        | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault => {
+        | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+        | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::PagedSharedTypedRecovery => {
@@ -11012,6 +11058,7 @@ async fn run_body_execution(case: BodyCase) {
                         // SHA, DP construct, and the retained IP identity.
                         if readback_fault {
                             let before = device.command_log().len();
+                            device.start_timing(std::time::Instant::now());
                             let failed = Box::pin(c.fixture_checkpoint_ordinary_typed_with_hooks(
                                 leader,
                                 route,
@@ -11033,6 +11080,7 @@ async fn run_body_execution(case: BodyCase) {
                             ))
                             .await;
                             assert!(failed.is_err(), "changed lane must not settle a fresh DP");
+                            assert_fresh_checkpoint_mam_reads(&device.finish_timing(), &[0, 1]);
                             let commands = device.command_log();
                             let commands = &commands[before..];
                             let index = commands
@@ -11255,6 +11303,8 @@ async fn run_body_execution(case: BodyCase) {
                             );
                             let trace = device.finish_timing();
                             if sg && !readback_fault {
+                                // Each old VCI is inspected, updated, and independently read back.
+                                assert_fresh_checkpoint_mam_reads(&trace, &[0, 0, 1, 1]);
                                 let locates = trace
                                     .iter()
                                     .filter(|command| {

@@ -1,5 +1,7 @@
 use crate::error::{Result, TapeError};
 use crate::scsi::device::ScsiResult;
+#[cfg(feature = "fdb")]
+use crate::scsi::reservation::{self, ReservationKey};
 use crate::scsi::transport::ScsiTransport;
 use std::sync::Mutex;
 
@@ -80,6 +82,12 @@ type Preflight<'a> = &'a dyn Fn(&[u8]) -> Result<()>;
 type CompletionCheck<'a> = &'a dyn Fn(&[u8], &ScsiResult) -> Result<()>;
 
 #[cfg(feature = "fdb")]
+struct CheckpointHolder<'a> {
+    key: ReservationKey,
+    writer: &'a dyn Fn() -> Result<()>,
+}
+
+#[cfg(feature = "fdb")]
 struct FixedBodyWriteLane<'a> {
     handle: uuid::Uuid,
     _scope: crate::scsi::transport::GuardedLaneScope<'a>,
@@ -96,6 +104,8 @@ pub(in crate::daemon) struct Guard<'a, F> {
     lost: Mutex<Option<String>>,
     command_unconfirmed: std::sync::atomic::AtomicBool,
     latch_unit_attention: bool,
+    #[cfg(feature = "fdb")]
+    checkpoint_holder: Option<CheckpointHolder<'a>>,
     #[cfg(feature = "fdb")]
     fixed_body_authority: Option<&'a dyn Fn() -> Result<()>>,
     #[cfg(feature = "fdb")]
@@ -114,6 +124,8 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             lost: Mutex::new(None),
             command_unconfirmed: std::sync::atomic::AtomicBool::new(false),
             latch_unit_attention: false,
+            #[cfg(feature = "fdb")]
+            checkpoint_holder: None,
             #[cfg(feature = "fdb")]
             fixed_body_authority: None,
             #[cfg(feature = "fdb")]
@@ -153,6 +165,18 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
             latch_unit_attention: true,
             ..Self::new(inner, authority)
         }
+    }
+
+    /// The checkpoint's writer check is independent of the physical holder
+    /// check so the latter can be issued once, still under the original task.
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn with_checkpoint_holder(
+        mut self,
+        key: ReservationKey,
+        writer: &'a dyn Fn() -> Result<()>,
+    ) -> Self {
+        self.checkpoint_holder = Some(CheckpointHolder { key, writer });
+        self
     }
 
     /// On the managed actor's fixed-record body path, the exclusive PR is
@@ -473,6 +497,32 @@ impl<'a, F: Fn() -> Result<()>> Guard<'a, F> {
 
 impl<F: Fn() -> Result<()>> ScsiTransport for Guard<'_, F> {
     crate::scsi::transport::forward_fc_path!(inner);
+    #[cfg(feature = "fdb")]
+    fn guarded_holder_snapshot(
+        &self,
+        request: reservation::HolderSnapshot<'_>,
+    ) -> Option<Result<()>> {
+        let checkpoint = self.checkpoint_holder.as_ref()?;
+        if self.fixed_body_authority.is_some() {
+            return None;
+        }
+        // This child exists only for the complete snapshot. It keeps the same
+        // writer checks, command hooks and guarded transport for every PR IN.
+        // Even an identical raw CDB on the parent retains full PR pre/post.
+        let snapshot = Guard {
+            preflight: self.preflight,
+            completion_check: self.completion_check,
+            ..Guard::new_bracketed_read(self.inner, checkpoint.writer)
+        };
+        // Latch parser errors too, even if a caller discards the probe result.
+        let result = self.check_authority(&|| request.verify(&snapshot, checkpoint.key));
+        if !snapshot.commands_resolved() {
+            self.command_unconfirmed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(result)
+    }
+
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
         self.invoke(cdb, || self.inner.execute_no_data(cdb, timeout))
     }
@@ -542,6 +592,186 @@ mod tests {
     use super::*;
     use crate::error::TapeError;
     use crate::scsi::device::ScsiResult;
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn deferred_checkpoint_verifies_one_holder_snapshot_and_still_guards_raw_pr() {
+        use crate::daemon::executor::monitor::Tracked;
+        use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+        use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
+        use crate::scsi::{cdb, reservation};
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank("T00001L8", 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive("T00001L8", 0).unwrap();
+        let device = library.drive(0);
+        let key = reservation::ReservationKey(42);
+        reservation::fence(&device, key).unwrap();
+        let trace = device.fixture_command_log_handle();
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(10)));
+        let guarded = GuardedTransport::new(Box::new(device), permit, 1);
+        let tracked = Tracked::new(&guarded, "deferred-index");
+        let checks = Cell::new(0);
+        let check_task = || -> Result<()> {
+            checks.set(checks.get() + 1);
+            Ok(())
+        };
+        let checked = Guard::new_bracketed_read(&tracked, || {
+            check_task()?;
+            reservation::verify_holder_without_ua_retry(&guarded, key)
+        })
+        .with_checkpoint_holder(key, &check_task);
+        let pr = cdb::opcode::PERSISTENT_RESERVE_IN;
+        trace.lock().unwrap().clear();
+        reservation::verify_holder_without_ua_retry(&checked, key).unwrap();
+        assert_eq!(*trace.lock().unwrap(), [pr, pr]);
+        assert_eq!(
+            checks.get(),
+            4,
+            "check the writer before and after each PR IN"
+        );
+
+        trace.lock().unwrap().clear();
+        checked
+            .execute_read(&cdb::persistent_reserve_in(0, 1024), &mut [0; 1024], 1_000)
+            .unwrap();
+        assert_eq!(*trace.lock().unwrap(), [pr, pr, pr, pr, pr]);
+
+        trace.lock().unwrap().clear();
+        checked
+            .execute_no_data(&cdb::test_unit_ready(), 1_000)
+            .unwrap();
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [pr, pr, cdb::opcode::TEST_UNIT_READY, pr, pr]
+        );
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn deferred_checkpoint_latches_holder_or_command_failure_before_next_dispatch() {
+        use crate::daemon::executor::monitor::Tracked;
+        use crate::daemon::permission::{GuardedTransport, Permission, Phase};
+        use crate::scsi::cdb::{self, opcode::PERSISTENT_RESERVE_IN as PR};
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Loss {
+            Writer(u8),
+            Permit,
+            Preflight,
+            Completion,
+            Transport,
+            Key,
+            Registration,
+            FcPath,
+        }
+        for (loss, reads) in [
+            (Loss::Writer(1), 0),
+            (Loss::Writer(2), 1),
+            (Loss::Writer(3), 1),
+            (Loss::Writer(4), 2),
+            (Loss::Permit, 1),
+            (Loss::Preflight, 0),
+            (Loss::Completion, 1),
+            (Loss::Transport, 1),
+            (Loss::Key, 0),
+            (Loss::Registration, 1),
+            (Loss::FcPath, 1),
+        ] {
+            let library = SimLibrary::new(1, 1, 1);
+            let device = library.drive(0);
+            let key = ReservationKey(42);
+            reservation::fence(&device, key).unwrap();
+            let trace = device.fixture_command_log_handle();
+            if matches!(loss, Loss::Registration) {
+                reservation::release_and_unregister(&device, key).unwrap();
+            }
+            if matches!(loss, Loss::Transport) {
+                device.inject(Fault {
+                    opcode: PR,
+                    action: FaultAction::HostError(1),
+                    after: 0,
+                    remaining: 1,
+                });
+            }
+            let permit = Arc::new(Permission::default());
+            assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(10)));
+            let mut guarded = GuardedTransport::new(Box::new(device), permit.clone(), 1);
+            if matches!(loss, Loss::FcPath) {
+                guarded.fence_nexus = Some(reservation::FcPrNexus::read(&guarded).unwrap());
+            }
+            let tracked = Tracked::new(&guarded, "deferred-index");
+            let checks = Cell::new(0);
+            let writer = || {
+                checks.set(checks.get() + 1);
+                if matches!(loss, Loss::Writer(n) if checks.get() == n) {
+                    return Err(TapeError::ReadIntegrity("原写入轮次已失效"));
+                }
+                if matches!(loss, Loss::Permit) && checks.get() == 2 {
+                    permit.close(1);
+                }
+                Ok(())
+            };
+            let preflight = |_: &[u8]| {
+                if matches!(loss, Loss::Preflight) {
+                    return Err(TapeError::ReadIntegrity("命令前置条件失效"));
+                }
+                Ok(())
+            };
+            let completion = |_: &[u8], _: &ScsiResult| {
+                if matches!(loss, Loss::Completion) {
+                    return Err(TapeError::ReadIntegrity("命令未确认"));
+                }
+                Ok(())
+            };
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                writer()?;
+                reservation::verify_holder_without_ua_retry(&guarded, key)
+            })
+            .with_checkpoint_holder(key, &writer)
+            .with_preflight(&preflight)
+            .with_completion_check(&completion);
+            if matches!(loss, Loss::FcPath) {
+                trace.lock().unwrap().clear();
+                reservation::verify_holder_without_ua_retry(&checked, key).unwrap();
+                assert_eq!(*trace.lock().unwrap(), [PR]);
+                assert_eq!(checks.get(), 2);
+                library.set_drive_pr_nexus(0, 0, 0x5000_0000_0000_0001, 1);
+            }
+            let requested = if matches!(loss, Loss::Key) {
+                ReservationKey(43)
+            } else {
+                key
+            };
+            trace.lock().unwrap().clear();
+            let error =
+                reservation::verify_holder_without_ua_retry(&checked, requested).unwrap_err();
+            assert!(
+                matches!(error, TapeError::OwnershipLost { .. }),
+                "{loss:?}: {error}"
+            );
+            assert!(checked.verify_proof().is_err());
+            assert!(
+                checked
+                    .execute_no_data(&cdb::test_unit_ready(), 1_000)
+                    .is_err()
+            );
+            assert_eq!(*trace.lock().unwrap(), vec![PR; reads], "{loss:?}");
+            if matches!(loss, Loss::Transport | Loss::Completion) {
+                assert!(!checked.commands_resolved());
+            }
+        }
+    }
 
     #[cfg(feature = "fdb")]
     #[test]

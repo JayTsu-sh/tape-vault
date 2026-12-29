@@ -1118,7 +1118,11 @@ impl ManagedCatalog {
             .as_ref()
             .and_then(|session| session.first_group_usage());
         let mut volume = if let Some(session) = session {
-            session.resume(device, reservation)?
+            strict
+                .as_ref()
+                .ok_or_else(|| catalog(bad()))?
+                .require_unmodified_mount(device)?;
+            session.resume_paged_checkpoint(device, reservation)?
         } else {
             LtfsVolume::mount_for_deferred_recovery(device, reservation)?
         };

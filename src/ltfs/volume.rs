@@ -230,6 +230,20 @@ struct DeferredRecoveryState {
     guarded_handle: Option<uuid::Uuid>,
 }
 
+#[cfg(feature = "fdb")]
+impl DeferredRecoveryState {
+    fn checkpoint_end(&self, end_block: u64) -> SharedBodyEnd {
+        SharedBodyEnd {
+            reservation: self.reservation,
+            end_block,
+            session: self.device_epoch,
+            medium: self.medium_token,
+            execution: self.execution_guard,
+            guarded_handle: self.guarded_handle,
+        }
+    }
+}
+
 /// Original position and current hardware reservation for a clean append.
 #[cfg(feature = "fdb")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,6 +632,10 @@ pub struct LtfsVolume<'a> {
     commit_vcr: Option<Bytes>,
     #[cfg(feature = "fdb")]
     append_witness: Option<recovered_append::Witness>,
+    // Only valid during this fresh, retained DP checkpoint. Yielding to a
+    // foreground request drops it along with the mounted volume.
+    #[cfg(feature = "fdb")]
+    paged_checkpoint_eod: Option<SharedBodyEnd>,
     block_size: u32,
     /// 顺序文件流复用对齐缓冲；借用切片写入不分配它。
     write_buffer: Option<crate::scsi::buffer::TransferBuffer>,
@@ -722,6 +740,7 @@ pub(crate) struct DeferredVolumeSession {
     state: DeferredRecoveryState,
     first_group_usage: Option<(usize, u64)>,
     paged: bool,
+    read_eod: Option<SharedBodyEnd>,
 }
 
 #[cfg(feature = "fdb")]
@@ -815,6 +834,7 @@ impl DeferredVolumeSession {
         }
         self.session.epoch = next.expect("checked epoch");
         self.state.device_epoch = next;
+        self.read_eod = Some(self.state.checkpoint_end(self.session.p1_write_head));
         Ok(true)
     }
 
@@ -860,6 +880,30 @@ impl DeferredVolumeSession {
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         key: crate::scsi::reservation::ReservationKey,
     ) -> Result<LtfsVolume<'a>> {
+        self.resume_inner(device, key, false)
+    }
+
+    pub(crate) fn clear_checkpoint_read_eod(&mut self) {
+        self.read_eod = None;
+    }
+
+    pub(crate) fn resume_paged_checkpoint<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Result<LtfsVolume<'a>> {
+        if !self.paged || !self.first_group_pending() {
+            return Err(TapeError::ReadIntegrity("分页检查点原会话不可用"));
+        }
+        self.resume_inner(device, key, true)
+    }
+
+    fn resume_inner<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+        paged_checkpoint: bool,
+    ) -> Result<LtfsVolume<'a>> {
         if !self.matches_device(device, key) {
             return Err(TapeError::Refused {
                 reason: "延迟正文连续设备状态已改变".into(),
@@ -871,15 +915,35 @@ impl DeferredVolumeSession {
             .map(|id| device.pin_guarded_lane(Some(id)))
             .transpose()?;
         let mut volume = self.session.resume_with_guard(device, key, true)?;
-        volume.deferred_mount = Some((
-            key,
-            self.state.device_epoch,
-            self.state.medium_token,
-            self.state.guarded_handle,
-        ));
         volume.deferred_recovery = Some(self.state);
         volume.require_deferred_pending()?;
-        volume.drive.deferred_position(1, volume.p1_write_head)?;
+        let state = volume.deferred_recovery.as_mut().expect("checked pending");
+        if paged_checkpoint {
+            // A verified GET was already reanchored under the original guard.
+            // Otherwise locate the actual EOD once on the strict, pinned lane.
+            let eod = if let Some(eod) = self.read_eod {
+                eod
+            } else {
+                let next = state
+                    .device_epoch
+                    .and_then(|epoch| epoch.checked_add(1))
+                    .ok_or(TapeError::ReadIntegrity("分页检查点设备代次无效"))?;
+                volume.drive.deferred_locate(1, None)?;
+                volume.drive.deferred_position(1, volume.p1_write_head)?;
+                state.device_epoch = Some(next);
+                state.checkpoint_end(volume.p1_write_head)
+            };
+            eod.check(device)?;
+            volume.paged_checkpoint_eod = Some(eod);
+        } else {
+            volume.drive.deferred_position(1, volume.p1_write_head)?;
+        }
+        volume.deferred_mount = Some((
+            key,
+            state.device_epoch,
+            state.medium_token,
+            state.guarded_handle,
+        ));
         crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
         volume.require_deferred_pending()?;
         Ok(volume)
@@ -1008,6 +1072,8 @@ impl VolumeSession {
             commit_vcr: None,
             #[cfg(feature = "fdb")]
             append_witness: None,
+            #[cfg(feature = "fdb")]
+            paged_checkpoint_eod: None,
             block_size: self.block_size,
             write_buffer: self.write_buffer,
             read_buffer: self.read_buffer,
@@ -1090,6 +1156,13 @@ impl DeferredMountProbe<'_> {
 #[cfg(feature = "fdb")]
 impl crate::scsi::transport::ScsiTransport for DeferredMountProbe<'_> {
     crate::scsi::transport::forward_fc_path!(inner);
+    fn guarded_holder_snapshot(
+        &self,
+        request: crate::scsi::reservation::HolderSnapshot<'_>,
+    ) -> Option<Result<()>> {
+        request.through(self.inner, &|_, _, read| self.issue(read))
+    }
+
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         self.issue(|| self.inner.execute_no_data(cdb, timeout))
     }
@@ -1619,6 +1692,7 @@ impl<'a> LtfsVolume<'a> {
             state,
             first_group_usage: None,
             paged: false,
+            read_eod: None,
         })
     }
 
@@ -1881,6 +1955,8 @@ impl<'a> LtfsVolume<'a> {
             commit_vcr: None,
             #[cfg(feature = "fdb")]
             append_witness: None,
+            #[cfg(feature = "fdb")]
+            paged_checkpoint_eod: None,
             block_size,
             write_buffer: None,
             read_buffer: std::cell::RefCell::new(None),
@@ -3266,8 +3342,7 @@ impl<'a> LtfsVolume<'a> {
     }
 
     /// Match a freshly authenticated FDB prefix to the retained original
-    /// successful body session. The caller still locates and checks the
-    /// actual DP end before sealing an index command.
+    /// successful body session and its physically verified DP end.
     #[cfg(feature = "fdb")]
     pub(crate) fn verify_retained_paged_checkpoint(
         &self,
@@ -3736,8 +3811,7 @@ impl<'a> LtfsVolume<'a> {
             .as_ref()
             .expect("checked pending state");
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, state.reservation)?;
-        self.drive.deferred_locate(1, None)?;
-        self.drive.deferred_position(1, self.p1_write_head)?;
+        self.verify_checkpoint_eod()?;
         if state.medium_token != self.device.medium_change_token() {
             return Err(TapeError::ReadIntegrity("延迟正文检查点介质身份改变"));
         }
@@ -3820,6 +3894,22 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    // Only a fresh retained paged checkpoint carries this exact local EOD
+    // across the FDB seal. Cold and recorded plans still locate independently.
+    fn verify_checkpoint_eod(&self) -> Result<()> {
+        #[cfg(feature = "fdb")]
+        if let Some(eod) = &self.paged_checkpoint_eod {
+            if eod.end_block != self.p1_write_head
+                || Some(eod.reservation) != self.reservation_guard
+            {
+                return Err(TapeError::ReadIntegrity("分页检查点原卷尾或预留不同"));
+            }
+            return eod.check(self.device);
+        }
+        self.drive.deferred_locate(1, None)?;
+        self.drive.deferred_position(1, self.p1_write_head)
+    }
+
     #[cfg(feature = "fdb")]
     fn require_deferred_pending(&self) -> Result<()> {
         let state = self
@@ -3854,7 +3944,7 @@ impl<'a> LtfsVolume<'a> {
     fn commit_prepared_deferred_checkpoint(
         &mut self,
         plan: &PreparedDeferredCheckpoint,
-    ) -> Result<()> {
+    ) -> Result<Option<Bytes>> {
         let checked = (|| {
             self.require_deferred_pending()?;
             let state = self
@@ -3887,13 +3977,13 @@ impl<'a> LtfsVolume<'a> {
             Some(plan),
             None,
         );
-        self.finish_commit(result)?;
+        let post_barrier_vcr = self.finish_commit(result)?;
         self.deferred_recovery
             .as_mut()
             .expect("checked pending state")
             .physical_done = true;
         self.writable = false; // physical result still awaits FDB settlement
-        Ok(())
+        Ok(post_barrier_vcr)
     }
 
     #[cfg(feature = "fdb")]
@@ -3957,7 +4047,7 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("延迟 DP 新检查点原物理证明不同"));
         }
-        self.commit_prepared_deferred_checkpoint(prepared)?;
+        let post_barrier_vcr = self.commit_prepared_deferred_checkpoint(prepared)?;
         check_original()?;
         if self.dirty
             || self.committed_construct != description.dp
@@ -3967,17 +4057,13 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("延迟 DP 新检查点实际目录不同"));
         }
-        // A medium without a valid VCR cannot supply a current VCI proof.
-        // Keep the original independent recovery for this case.
-        if !self
-            .mam
-            .read_vcr_deferred()?
-            .is_some_and(|vcr| super::mam::vcr_is_valid(&vcr))
-        {
+        // Use the actual VCR read after WFM0 for these exact VCI writes.
+        // Without it, retain independent on-media recovery.
+        let Some(vcr) = post_barrier_vcr else {
             check_original()?;
             return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
-        }
-        self.repair_deferred_checkpoint_vci(description, reservation)?;
+        };
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
         check_original()?;
         let dp = recovery::IndexCandidate {
             start_block: description.dp.location.start_block,
@@ -3988,8 +4074,8 @@ impl<'a> LtfsVolume<'a> {
             construct_sha256: description.dp.sha256,
             index: self.index.clone(),
         };
-        // commit_prepared_deferred_checkpoint located the actual old EOD,
-        // verified its position, strictly appended every record/filemark,
+        // The original checkpoint located and verified the actual old EOD,
+        // strictly appended every record/filemark,
         // verified the closing position and completed WFM0. Check the actual
         // new end again after that barrier and VCI readback, before moving
         // backward to read the index. On this same strict transport there
@@ -4121,7 +4207,7 @@ impl<'a> LtfsVolume<'a> {
             }
             self.drive.deferred_position(1, self.p1_write_head)?;
         }
-        self.repair_deferred_checkpoint_vci(description, reservation)?;
+        self.repair_deferred_checkpoint_vci(description, reservation, None)?;
         let expected_medium = self.device.medium_change_token();
         // After the known exact successful barriers, only move once back to
         // the already verified DP end. No post-write index or body READ.
@@ -4540,16 +4626,16 @@ impl<'a> LtfsVolume<'a> {
         self.drive.deferred_position(0, ip_eod)?;
         self.verify_deferred_index_records(0, &ip, reservation)?;
         transport.check_retained_mount_lane(self.device)?;
-        if !self
+        let Some(vcr) = self
             .mam
             .read_vcr_deferred()?
-            .is_some_and(|vcr| super::mam::vcr_is_valid(&vcr))
-        {
+            .filter(|vcr| super::mam::vcr_is_valid(vcr))
+        else {
             transport.check_retained_mount_lane(self.device)?;
             return self.verify_deferred_full_checkpoint_on_media(description, reservation);
-        }
+        };
         self.last_ip = Some((description.dp.generation, P0_INDEX_BLOCK));
-        self.repair_deferred_checkpoint_vci(description, reservation)?;
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
         transport.check_retained_mount_lane(self.device)?;
         // MAM writes may change the medium token, so read both independent
         // constructs again in the resulting lane. Finish at the DP end.
@@ -4793,7 +4879,7 @@ impl<'a> LtfsVolume<'a> {
                 return Err(TapeError::ReadIntegrity("延迟索引屏障后介质状态改变"));
             }
         }
-        observed.repair_deferred_checkpoint_vci(description, reservation)?;
+        observed.repair_deferred_checkpoint_vci(description, reservation, None)?;
         // A deliberate barrier or MAM write can invalidate the medium token.
         // Re-read the exact original constructs under the resulting token.
         let expected_medium = observed.device.medium_change_token();
@@ -4923,7 +5009,7 @@ impl<'a> LtfsVolume<'a> {
         if medium != self.device.medium_change_token() {
             return Err(TapeError::ReadIntegrity("延迟 DP 屏障后介质状态改变"));
         }
-        observed.repair_deferred_checkpoint_vci(description, reservation)?;
+        observed.repair_deferred_checkpoint_vci(description, reservation, None)?;
         let medium = self.device.medium_change_token();
         observed.verify_deferred_index_records(0, ip, reservation)?;
         observed.verify_deferred_index_records(1, dp, reservation)?;
@@ -4969,15 +5055,25 @@ impl<'a> LtfsVolume<'a> {
         &self,
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
+        post_barrier_vcr: Option<Bytes>,
     ) -> Result<()> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         self.check_deferred_handle()?;
-        let Some(vcr) = self.mam.read_vcr_deferred()? else {
-            return Ok(());
+        // Only the fresh strict paths can carry the original VCR across
+        // these commands. Recovery acquires its own independent baseline.
+        let vcr = match post_barrier_vcr {
+            Some(vcr) => vcr,
+            None => {
+                let Some(vcr) = self
+                    .mam
+                    .read_vcr_deferred()?
+                    .filter(|v| super::mam::vcr_is_valid(v))
+                else {
+                    return Ok(());
+                };
+                vcr
+            }
         };
-        if !super::mam::vcr_is_valid(&vcr) {
-            return Ok(());
-        }
         let (ip_generation, ip_block) = self
             .last_ip
             .ok_or(TapeError::ReadIntegrity("延迟索引原 IP VCI 缺少实际索引"))?;
@@ -5023,7 +5119,7 @@ impl<'a> LtfsVolume<'a> {
             .mam
             .read_vcr_deferred()?
             .ok_or(TapeError::ReadIntegrity("延迟索引 VCR 丢失"))?;
-        if !super::mam::vcr_matches(&current, &vcr) {
+        if !super::mam::vcr_is_valid(&current) || !super::mam::vcr_matches(&current, &vcr) {
             return Err(TapeError::ReadIntegrity("延迟索引 VCR 在 VCI 更新期间改变"));
         }
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
@@ -5111,7 +5207,7 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         plan: &PreparedDeferredCheckpoint,
     ) -> Result<()> {
-        self.commit_prepared_deferred_checkpoint(plan)
+        self.commit_prepared_deferred_checkpoint(plan).map(|_| ())
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -7904,12 +8000,12 @@ impl<'a> LtfsVolume<'a> {
         self.finish_commit(result)
     }
 
-    fn finish_commit(
+    fn finish_commit<T>(
         &mut self,
-        result: std::result::Result<(), (&'static str, TapeError)>,
-    ) -> Result<()> {
+        result: std::result::Result<T, (&'static str, TapeError)>,
+    ) -> Result<T> {
         match result {
-            Ok(()) => Ok(()),
+            Ok(value) => Ok(value),
             Err((stage, err)) => {
                 self.freeze_after_commit_failure(stage, &err);
                 Err(TapeError::CommitFailed {
@@ -7931,6 +8027,7 @@ impl<'a> LtfsVolume<'a> {
         adaptive: bool,
     ) -> std::result::Result<(), (&'static str, TapeError)> {
         self.commit_inner_expected(incremental, checkpoint, adaptive, None, None)
+            .map(|_| ())
     }
 
     fn commit_inner_expected(
@@ -7940,7 +8037,7 @@ impl<'a> LtfsVolume<'a> {
         adaptive: bool,
         expected: Option<&PreparedDeferredCheckpoint>,
         mut shared: Option<SharedBodyEnd>,
-    ) -> std::result::Result<(), (&'static str, TapeError)> {
+    ) -> std::result::Result<Option<Bytes>, (&'static str, TapeError)> {
         let strict_shared = shared.is_some();
         let original_handle = shared.as_ref().and_then(|w| w.guarded_handle);
         #[cfg(feature = "fdb")]
@@ -7998,12 +8095,7 @@ impl<'a> LtfsVolume<'a> {
                     },
                 ));
             }
-            self.drive
-                .deferred_locate(1, None)
-                .map_err(|e| ("plan", e))?;
-            self.drive
-                .deferred_position(1, self.p1_write_head)
-                .map_err(|e| ("plan", e))?;
+            self.verify_checkpoint_eod().map_err(|e| ("plan", e))?;
         }
         let p1_index_block = self
             .p1_write_head
@@ -8109,6 +8201,10 @@ impl<'a> LtfsVolume<'a> {
                     "opening_fm",
                     TapeError::ReadIntegrity("延迟索引开始写入前原设备状态改变"),
                 ));
+            }
+            #[cfg(feature = "fdb")]
+            if let Some(eod) = self.paged_checkpoint_eod.take() {
+                eod.check(self.device).map_err(|e| ("opening_fm", e))?;
             }
             check_shared(&shared, "opening_fm")?;
             self.drive
@@ -8219,12 +8315,13 @@ impl<'a> LtfsVolume<'a> {
             crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
         )?;
         check_lane("vci")?;
-        let _vcr = self
+        let vcr = self
             .write_vci_all_mode(p1_index_block, checkpoint, strict, shared.as_mut())
             .map_err(|e| ("vci", e))?;
+        let (deferred_vcr, _append_vcr) = if strict { (vcr, None) } else { (None, vcr) };
         #[cfg(feature = "fdb")]
         {
-            self.commit_vcr = _vcr.filter(|_| !checkpoint && !strict);
+            self.commit_vcr = _append_vcr.filter(|_| !checkpoint);
             self.append_witness = None;
         }
         if strict {
@@ -8290,7 +8387,7 @@ impl<'a> LtfsVolume<'a> {
             xml.len(),
             checkpoint
         );
-        Ok(())
+        Ok(deferred_vcr)
     }
 
     fn begin_dp_index_construct(&self) -> std::result::Result<(), (&'static str, TapeError)> {
