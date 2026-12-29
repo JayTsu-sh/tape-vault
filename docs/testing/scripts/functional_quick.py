@@ -49,6 +49,7 @@ class Quick:
             'F02-004': ('FT-HOF-02 FT-HOF-10', 'FT-HOF-03'),
             'F02-005': ('FT-IDX-05', 'HA-IDX-02'),
             'F07-002': ('FT-FMT-02', 'FT-TAPE-02 FT-FMT-05'),
+            'F13-002': ('FT-REP-02 FT-REP-05', 'HA-WRITE-13'),
             'F13-004': ('FT-DUAL-01 FT-DUAL-02 HA-REP-03', 'FT-DUAL-08'),
             'F14-002': ('FT-REC-01', 'FT-REC-06'),
             'F16-001': ('HA-VIP-01', ''),

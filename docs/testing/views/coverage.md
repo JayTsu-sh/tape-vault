@@ -1108,7 +1108,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |用例|场景|属性|优先级 / 选测|必要层|拓扑|风险|
 |---|---|---|---|---|---|---|
 |[FT-REP-01](../cases/11-replication.md#ft-rep-01)|从已有卷创建多副本池|功能|P0 / G1|T3|通用|R2|
-|[FT-REP-03](../cases/11-replication.md#ft-rep-03)|历史同名异内容的选择|功能|P1 / G2|T1 T4|通用|R2|
+|[FT-REP-03](../cases/11-replication.md#ft-rep-03)|历史同名异内容的选择|功能|P1 / G2|T1 T4|通用|R3|
 |[FT-REP-04](../cases/11-replication.md#ft-rep-04)|多副本桶和原生视图一致|功能|P1 / G2|T3|通用|R2|
 |[FT-DUAL-01](../cases/11-replication.md#ft-dual-01)|双库各一成员创建父池|功能|P0 / G1|T1 T3 T4|跨物理库|R3|
 
@@ -1122,7 +1122,7 @@ MOVE 结果丢失、证据不足不再发令。要求 T2 T4 · 时点 M1 M2 M3 M
 |---|---|---|---|---|---|---|
 |[FT-STAT-02](../cases/05-pool-media.md#ft-stat-02)|普通池和双副本池容量的统计口径|功能|P1 / G1|T1 T3 T4|通用|R3|
 |[FT-EXP-17](../cases/06-media-movement.md#ft-exp-17)|双副本成员卷出库期间保护读写|功能|P0 / G1|T3 T4|独占槽|R3|
-|[FT-REP-02](../cases/11-replication.md#ft-rep-02)|归档新文件与逐成员独立读取|功能|P0 / G1|T1 T4|通用|R2|
+|[FT-REP-02](../cases/11-replication.md#ft-rep-02)|各成员卷已驻驱时归档新文件与逐成员独立读取|功能|P0 / G1|T1 T4|双驱及以上|R2|
 |[FT-REP-05](../cases/11-replication.md#ft-rep-05)|同库单驱双副本串行归档与两侧读回（2+1 盘）|功能|P0 / G1|T1 T3 T4|仅单驱|R3|
 |[FT-REP-06](../cases/11-replication.md#ft-rep-06)|慢成员与取消竞争|功能、并发|P0 / G1|T1 T4|双驱及以上|R2|
 |[HA-WRITE-13](../cases/11-replication.md#ha-write-13)|多副本发布门槛|可靠性、业务恢复|P0 / G1|T2 T3|通用|R2|

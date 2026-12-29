@@ -489,8 +489,8 @@
 |[FT-IDX-09](../cases/10-ltfs.md#ft-idx-09)|完整读后首次追加的标签复用边界|功能、可靠性|P0 / G1|T2 T4|通用|R2|
 |[HA-IDX-05](../cases/10-ltfs.md#ha-idx-05)|多批归档后索引追平期间连续重启|可靠性、故障恢复|P0 / G2|T2 T3 T4|通用|R3|
 |[FT-REP-01](../cases/11-replication.md#ft-rep-01)|从已有卷创建多副本池|功能|P0 / G1|T3|通用|R2|
-|[FT-REP-02](../cases/11-replication.md#ft-rep-02)|归档新文件与逐成员独立读取|功能|P0 / G1|T1 T4|通用|R2|
-|[FT-REP-03](../cases/11-replication.md#ft-rep-03)|历史同名异内容的选择|功能|P1 / G2|T1 T4|通用|R2|
+|[FT-REP-02](../cases/11-replication.md#ft-rep-02)|各成员卷已驻驱时归档新文件与逐成员独立读取|功能|P0 / G1|T1 T4|双驱及以上|R2|
+|[FT-REP-03](../cases/11-replication.md#ft-rep-03)|历史同名异内容的选择|功能|P1 / G2|T1 T4|通用|R3|
 |[FT-REP-04](../cases/11-replication.md#ft-rep-04)|多副本桶和原生视图一致|功能|P1 / G2|T3|通用|R2|
 |[FT-REP-05](../cases/11-replication.md#ft-rep-05)|同库单驱双副本串行归档与两侧读回（2+1 盘）|功能|P0 / G1|T1 T3 T4|仅单驱|R3|
 |[FT-REP-06](../cases/11-replication.md#ft-rep-06)|慢成员与取消竞争|功能、并发|P0 / G1|T1 T4|双驱及以上|R2|

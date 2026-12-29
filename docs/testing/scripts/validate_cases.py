@@ -16,7 +16,8 @@ WINDOWS = {
 
 
 # These combinations require the operation/topology even when their title is observational.
-MEDIA_MOVE_CASES = {'HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02', 'HA-READ-10', 'PERF-X-08', 'FT-S3-04', 'FT-IDX-03', 'FT-IO-06', 'FT-LTFS-01'}
+MEDIA_MOVE_CASES = {'HA-PHY-06', 'FT-IDX-04', 'FT-IDX-08', 'Q-02', 'HA-READ-10', 'PERF-X-08', 'FT-S3-04', 'FT-IDX-03', 'FT-IO-06', 'FT-LTFS-01',
+                    'FT-REP-03', 'FT-REP-05'}
 DUAL_DRIVE_FAULT_CASES = {'HA-COM-02', 'HA-VIP-05'}
 
 
@@ -25,6 +26,10 @@ def check_case(c):
     f = c.fields
     if c.id in MEDIA_MOVE_CASES and c.risk not in {'R3', 'R4'}:
         errors.append('包含装卸或搬带的组合不得低于 R3')
+    if c.id == 'FT-REP-02' and (c.topology != '双驱及以上' or c.risk != 'R2'):
+        errors.append('驻驱逐成员读回须按双驱及以上、R2 选测')
+    if c.id == 'FT-REP-05' and c.topology != '仅单驱':
+        errors.append('串行换带须保留仅单驱拓扑')
     if c.id in DUAL_DRIVE_FAULT_CASES and (c.topology != '双驱及以上' or c.risk != 'R3'):
         errors.append('双驱故障对照须显式标记双驱及 R3')
     if c.id.startswith(('FT-DUAL-', 'PERF-CROSS-', 'HA-CROSS-', 'FT-CROSS-03')):

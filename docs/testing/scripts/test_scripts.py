@@ -103,6 +103,26 @@ class Tests(unittest.TestCase):
                 self.assertEqual(c.fields[point+' 屏障'] in output,point in c.points_at(tier))
         self.assertFalse({'HA-CROSS-05','HA-S3-02'} & Quick(self.cs).cases())
 
+    def test_replica_readback_drive_and_risk_matrix(self):
+        dual, history, single = (self.by['FT-REP-'+n] for n in ('02','03','05'))
+        for suite in ('functional-quick', None):
+            for drives, risk in ((1,2),(1,3),(2,2),(2,3)):
+                with self.subTest(suite=suite, drives=drives, risk=risk):
+                    args = SimpleNamespace(costs=None, gate='all', tier='T4', req=[],
+                                           drives=drives, cap=[], max_risk=risk,
+                                           minutes=None, buffer=20, scope='all', suite=suite)
+                    output = plan(self.cs, args)
+                    self.assertEqual(dual.link in output, drives == 2)
+                    self.assertEqual(single.link in output, drives == 1 and risk >= 3)
+                    self.assertEqual(history.link in output, suite is None and risk >= 3)
+                    if drives == 2:
+                        self.assertIn('成员卷均已装载', output)
+        self.assertFalse(reason(dual,'T1',1,[],0))
+        for c in (dual, single):
+            self.assertTrue(check_case(replace(c, topology='通用')))
+        for c in (history, single):
+            self.assertTrue(check_case(replace(c, risk='R2')))
+
     def test_reviewed_hardware_risk_and_topology(self):
         args = SimpleNamespace(costs=None, gate='all', tier='T4', req=[], drives=1,
                                cap=[], max_risk=2, minutes=None, buffer=20, scope='all')
@@ -324,7 +344,8 @@ class Tests(unittest.TestCase):
             Quick(self.cs,source)
 
     def test_safety_and_external_handoff(self):
-        for f,i in [('F13-004','HA-REP-03'), ('F16-002','HA-PR-10'), ('F07-002','FT-FMT-05')]:
+        for f,i in [('F13-002','FT-REP-02'), ('F13-002','FT-REP-05'),
+                    ('F13-004','HA-REP-03'), ('F16-002','HA-PR-10'), ('F07-002','FT-FMT-05')]:
             source = rows(SOURCE)
             row = next(r for r in source if r[0]==f)
             for j in (1,2):
