@@ -1551,32 +1551,20 @@ impl Worker {
         let _activity = permit
             .begin_device_activity(active.claim.round)
             .map_err(lost)?;
-        let head = control
+        let (head, file_limit, file_count) = control
             .catalog
-            .active_loaded_volume_head(&control.serial, &barcode, control.route, epoch)
+            .loaded_write_group_inputs(
+                &control.serial,
+                &barcode,
+                control.route,
+                epoch,
+                owner.volume,
+                pool,
+            )
             .await
             .map_err(catalog)
             .map_err(lost)?
-            .filter(|head| {
-                head.volume_id == owner.volume
-                    && head.pool_id == pool
-                    && head.online
-                    && !head.blacklisted
-            })
-            .ok_or_else(|| ReadError::Busy("写驱目标卷当前不可追加".into()))?;
-        let policy = control
-            .catalog
-            .active_pool_for_route(&control.serial, control.route, pool)
-            .await
-            .map_err(catalog)
-            .map_err(lost)?
-            .ok_or_else(|| ReadError::Busy("写入池不存在".into()))?;
-        let file_count = control
-            .catalog
-            .active_volume_file_count(&control.serial, control.route, epoch, owner.volume)
-            .await
-            .map_err(catalog)
-            .map_err(lost)?;
+            .ok_or_else(|| ReadError::Busy("写驱目标卷或写入池当前不可追加".into()))?;
         #[cfg(feature = "fdb")]
         let admitted_count = active
             .deferred_session
@@ -1584,7 +1572,7 @@ impl Worker {
             .map_or(file_count, |session| session.staged_file_count());
         #[cfg(not(feature = "fdb"))]
         let admitted_count = file_count;
-        let slots = policy.file_limit.saturating_sub(admitted_count);
+        let slots = file_limit.saturating_sub(admitted_count);
         #[cfg(feature = "fdb")]
         let mut paged_selected = false;
         // Legacy explicit preconstructed cohorts are used by the fault and
@@ -2044,7 +2032,33 @@ impl Worker {
                             head.index.generation
                         );
                     }),
-                    None => LtfsVolume::mount(&checked),
+                    None => {
+                        if let Some(scope) = active
+                            .write_qualification
+                            .as_mut()
+                            .filter(|s| s.initial_available())
+                        {
+                            let owner = active
+                                .owner
+                                .as_ref()
+                                .ok_or_else(|| ReadError::Lost("首次追加缺少已装卷".into()))?;
+                            let mount = control
+                                .catalog
+                                .current_recall_mount(&control.serial, control.route, owner)
+                                .await
+                                .map_err(catalog_guard)?;
+                            let _pin = active
+                                .device
+                                .pin_guarded_lane(active.device.guarded_handle_id())
+                                .map_err(lost)?;
+                            let label = scope
+                                .take_mount_label(&active.device, owner, epoch, mount)
+                                .map_err(lost)?;
+                            LtfsVolume::mount_after_verified_read(&checked, label)
+                        } else {
+                            LtfsVolume::mount(&checked)
+                        }
+                    }
                 }
                 .map_err(lost)?
             };
@@ -2715,7 +2729,8 @@ pub(crate) async fn fixture_paged_worker_cohort(
     };
     let trace = raw.fixture_command_log_handle();
     let faults = raw.fixture_fault_handle();
-    if common_fault || prior_ip_debt {
+    let qualified_short_put = matches!(automatic_members, Some(253 | 254));
+    if common_fault || prior_ip_debt || qualified_short_put {
         raw.start_timing(Instant::now());
     }
     let timing = raw.fixture_timing_handle();
@@ -2766,7 +2781,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         .observed_active_volume_index(&serial, owner.volume)
         .await
         .unwrap();
-    if matches!(automatic_members, Some(253 | 254)) {
+    if qualified_short_put {
         let label = read_label_only(&active.device).unwrap();
         let evidence = crate::managed_catalog::PhysicalWriteEvidence {
             report_sha256: "ab".repeat(32),
@@ -2789,6 +2804,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             })
             .await
             .unwrap();
+        timing.lock().unwrap().as_mut().unwrap().1.clear();
         assert_eq!(
             worker
                 .claim_writer(&mut active, &permit, owner.claim.round, owner.volume)
@@ -2818,6 +2834,18 @@ pub(crate) async fn fixture_paged_worker_cohort(
             },
         ))
         .await;
+        if qualified_short_put {
+            let (_, commands) = timing.lock().unwrap().take().unwrap();
+            let labels = commands
+                .iter()
+                .take_while(|entry| entry.cdb[0] != opcode::WRITE_6)
+                .filter(|entry| entry.cdb == crate::scsi::cdb::locate_16(0, 2, true, false))
+                .count();
+            assert_eq!(
+                labels, 1,
+                "qualification and first PUT share one verified label"
+            );
+        }
         return;
     }
     let mut writes = Vec::new();

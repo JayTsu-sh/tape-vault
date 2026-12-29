@@ -1144,6 +1144,14 @@ fn set_node_index_at(
     );
 }
 
+fn loaded_fence(epoch: u64, barcode: &str) -> ReadCatalogFence<'_> {
+    if volume_write_binding::is_drive_epoch(epoch) {
+        ReadCatalogFence::Writing(epoch, barcode)
+    } else {
+        ReadCatalogFence::Library(epoch)
+    }
+}
+
 impl ManagedCatalog {
     /// Read-only, owner-fenced evidence for deferring an unexplained clean
     /// medium. Any pending write/recovery/rename keeps the strict recovery path.
@@ -1225,15 +1233,59 @@ impl ManagedCatalog {
         volume: Uuid,
     ) -> Result<u64> {
         let tr = self.db.create_trx()?;
-        let ns = volume_write_binding::require_for_route(&tr, serial, route, owner, volume).await?;
-        let placement = control::verified_placement(&tr, volume)
+        Self::active_volume_file_count_at(&tr, serial, route, owner, volume).await
+    }
+
+    async fn active_volume_file_count_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: u64,
+        volume: Uuid,
+    ) -> Result<u64> {
+        let ns = volume_write_binding::require_for_route(tr, serial, route, owner, volume).await?;
+        let placement = control::verified_placement(tr, volume)
             .await?
             .ok_or(CatalogError::Incomplete)?;
         if placement.namespace != ns || placement.library_serial != serial {
             return Err(CatalogError::Invalid("文件数卷与带库作用域不符"));
         }
-        file_count_at(&tr, serial, volume).await
+        file_count_at(tr, serial, volume).await
     }
+
+    /// One read version for the group decision. Reservation still checks the
+    /// writer and physical head again before issuing any body commands.
+    pub(crate) async fn loaded_write_group_inputs(
+        &self,
+        serial: &str,
+        barcode: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+        pool: Uuid,
+    ) -> Result<Option<(ActiveLoadedVolumeHead, u64, u64)>> {
+        control::validate_physical_serial(serial)?;
+        let tr = self.db.create_trx()?;
+        let fence = loaded_fence(epoch, barcode);
+        let (head, policy, count) = tokio::join!(
+            async {
+                let ns = fence.namespace(&tr, serial, route).await?;
+                Self::loaded_volume_head_at(&tr, serial, barcode, ns, fence).await
+            },
+            Self::active_pool_for_route_at(&tr, serial, route, pool),
+            Self::active_volume_file_count_at(&tr, serial, route, epoch, volume)
+        );
+        let Some(head) = head?
+            .filter(|h| h.volume_id == volume && h.pool_id == pool && h.online && !h.blacklisted)
+        else {
+            return Ok(None);
+        };
+        let Some(policy) = policy? else {
+            return Ok(None);
+        };
+        Ok(Some((head, policy.file_limit, count?)))
+    }
+
     /// Resolve loaded-tape placement and the observed DP head from one FDB
     /// read version, after verifying the exact route and owner epoch.
     /// Unassigned, unbound and explicitly unavailable/unimported cartridges return None and must
@@ -1245,11 +1297,7 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         owner_epoch: u64,
     ) -> Result<Option<ActiveLoadedVolumeHead>> {
-        let fence = if volume_write_binding::is_drive_epoch(owner_epoch) {
-            ReadCatalogFence::Writing(owner_epoch, barcode)
-        } else {
-            ReadCatalogFence::Library(owner_epoch)
-        };
+        let fence = loaded_fence(owner_epoch, barcode);
         self.active_loaded_volume_head_with_fence(serial, barcode, route, fence)
             .await
     }
