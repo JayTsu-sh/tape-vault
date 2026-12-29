@@ -2278,6 +2278,28 @@ fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
     run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true, false, false));
 }
 
+fn assert_fresh_ip_dp_readbacks(
+    trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
+    dp_start: u64,
+) {
+    use crate::scsi::cdb;
+    let opening_mark = cdb::locate_16(1, dp_start - 1, true, false);
+    let mut readbacks = vec![0];
+    for command in trace {
+        if command.cdb == cdb::write_filemarks(0) && command.status == Some(0) {
+            readbacks.push(0);
+        }
+        if command.cdb == opening_mark {
+            *readbacks.last_mut().unwrap() += 1;
+        }
+    }
+    assert_eq!(
+        readbacks,
+        [1, 1, 1],
+        "read exact DP once across sealing, again after the DP barrier and after IP/VCI"
+    );
+}
+
 fn assert_fresh_checkpoint_mam_reads(
     trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
     vci_partitions: &[u8],
@@ -11340,6 +11362,7 @@ async fn run_body_execution(case: BodyCase) {
                                 );
                                 eprintln!("{diagnostic}");
                                 assert!(labels <= 1 && changes <= 3, "{diagnostic}");
+                                assert_fresh_ip_dp_readbacks(&trace, settled.location.start_block);
                                 assert_eq!(
                                     trace
                                         .iter()
