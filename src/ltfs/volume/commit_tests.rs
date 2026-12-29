@@ -566,3 +566,57 @@ fn fixed_original_group_unknown_second_member_never_restores_or_barriers() {
     );
     assert_eq!(device.command_log(), trace);
 }
+
+#[cfg(feature = "fdb")]
+#[test]
+fn ip_catchup_rejects_changed_label_on_final_remount_before_barrier() {
+    use crate::ltfs::mkltfs::mkltfs;
+    use crate::scsi::onboarding_test_fixture::{LogicalObject, SimCartridge, SimLibrary};
+    let library = SimLibrary::new(1, 1, 1);
+    let barcode = "L00001L8";
+    library
+        .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
+        .unwrap();
+    library.load_into_drive(barcode, 0).unwrap();
+    let key = ReservationKey::new(1, 1);
+    let device = library.drive(0);
+    mkltfs(&device, &MkltfsOptions::default()).unwrap();
+    crate::scsi::reservation::fence(&device, key).unwrap();
+    let mut volume = LtfsVolume::mount_recovery_labels(&device, key, true).unwrap();
+    let dp = volume.verified_deferred_recovery_index_construct().unwrap();
+    let plan = DeferredCheckpointDescription {
+        base: dp,
+        dp,
+        ip_sha256: volume
+            .recovery
+            .ip
+            .last_index
+            .as_ref()
+            .unwrap()
+            .construct_sha256,
+        incremental_proof: None,
+        body_end: dp.location.start_block - 1,
+        update_time: volume.index.update_time.clone(),
+        source_proof: [1; 32],
+        after_view: [2; 32],
+    };
+    // Both short index records still fit. Their hashes cannot detect this change.
+    assert!(library.with_cartridge_mut(barcode, |tape| {
+        let LogicalObject::Record(bytes) = &mut tape.partitions[0].objects[2] else {
+            panic!("missing IP label")
+        };
+        let mut altered = LtfsLabel::parse(bytes).unwrap();
+        altered.blocksize = 256 * 1024;
+        *bytes = altered.to_xml().unwrap().to_vec();
+    }));
+    let start = device.command_log().len();
+    let result = volume.verify_deferred_full_checkpoint_on_media(&plan, key);
+    assert!(
+        result.is_err(),
+        "a changed label cannot prove the original IP"
+    );
+    assert!(!device.command_log()[start..].iter().any(|op| matches!(
+        *op,
+        cdb::opcode::WRITE_6 | cdb::opcode::WRITE_FILEMARKS_6 | cdb::opcode::WRITE_ATTRIBUTE
+    )));
+}

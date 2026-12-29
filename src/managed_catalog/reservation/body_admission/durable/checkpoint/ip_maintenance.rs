@@ -2,8 +2,13 @@
 //! Full DP and IP checkpoint. There is no new body or file-count change.
 use super::*;
 
+// Old readers must refuse a sealed plan that can precede the first
+// physical label read. V3 remains readable and is never upgraded on retry.
+const FIXED_PAGED_IP: u8 = 5;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MaintenancePlan {
+    fixed_paged_ip: bool,
     operation: Uuid,
     namespace: Uuid,
     scan: Uuid,
@@ -18,7 +23,8 @@ impl MaintenancePlan {
 
     fn encode(&self) -> Result<Vec<u8>> {
         let plan = &self.description;
-        if self.operation.is_nil()
+        if (self.fixed_paged_ip && !self.ip_catchup())
+            || self.operation.is_nil()
             || self.namespace.is_nil()
             || self.scan.is_nil()
             || self.file_count == 0
@@ -46,6 +52,8 @@ impl MaintenancePlan {
         .map_err(|_| CatalogError::Invalid("周期 Full 检查点时间无效"))?;
         let mut payload = vec![if !plan.updates_ip() {
             4
+        } else if self.fixed_paged_ip {
+            FIXED_PAGED_IP
         } else if self.ip_catchup() {
             3
         } else if plan.base.incremental {
@@ -96,12 +104,13 @@ impl MaintenancePlan {
     fn decode(volume: Uuid, raw: &[u8]) -> Result<Self> {
         let corrupt = || CatalogError::Corrupt("周期 Full 检查点原计划损坏");
         if !matches!(
-            (raw.len(), raw.get(32)),
-            (323, Some(1..=3)) | (435, Some(4))
+            (raw.len(), raw.get(32).copied()),
+            (323, Some(1..=3 | FIXED_PAGED_IP)) | (435, Some(4))
         ) {
             return Err(corrupt());
         }
         let plan = Self {
+            fixed_paged_ip: raw[32] == FIXED_PAGED_IP,
             operation: uuid_from(&raw[33..49])?,
             namespace: uuid_from(&raw[49..65])?,
             scan: uuid_from(&raw[65..81])?,
@@ -151,6 +160,7 @@ struct MaintenanceOrigin {
     scan: Uuid,
     file_count: u64,
     plan_sha: [u8; 32],
+    fixed_paged: bool,
     origin: Option<StrictOrigin>,
 }
 
@@ -186,12 +196,17 @@ async fn original_body_at(
                 scan: history.scan,
                 file_count: history.file_count,
                 plan_sha: history.plan_sha,
+                fixed_paged: false,
                 origin: Some(origin),
             },
             proof,
         ));
     };
-    let paged_shared = if typed_checkpoint::is_typed_plan(&raw) {
+    // A validated typed leader decodes through new_deferred_paged_visibility_group,
+    // which binds a 512 KiB record size. Other original formats need the actual
+    // DP label before their first index read. Shared plans use their own path.
+    let typed = typed_checkpoint::is_typed_plan(&raw);
+    let paged_shared = if typed {
         Box::pin(typed_checkpoint::require_optional_history_at(
             tr, &raw, &history,
         ))
@@ -226,6 +241,7 @@ async fn original_body_at(
             scan: history.scan,
             file_count: history.file_count,
             plan_sha: history.plan_sha,
+            fixed_paged: typed && !paged_shared,
             origin: paged_shared.then_some(StrictOrigin::PagedShared),
         },
         proof,
@@ -357,6 +373,7 @@ async fn verified_ip_catchup_at(
     let plan = MaintenancePlan::decode(index.volume_uuid, &raw)?;
     let (original, proof) = original_at(tr, index).await?;
     if !plan.ip_catchup()
+        || (plan.fixed_paged_ip && !original.fixed_paged)
         || ActiveIndexIdentity::from(plan.description.dp) != index
         || plan.namespace != original.namespace
         || plan.scan != original.scan
@@ -398,6 +415,7 @@ struct Context {
     source_proof: [u8; 32],
     original: DeferredIncrementalProof,
     stored: Option<MaintenancePlan>,
+    fixed_paged: bool,
     origin: Option<StrictOrigin>,
 }
 
@@ -463,7 +481,8 @@ async fn context_at(
         return Err(CatalogError::Corrupt("周期 Full 欠账与当前卷不同"));
     }
     if stored.as_ref().is_some_and(|plan| {
-        plan.namespace != namespace
+        (plan.fixed_paged_ip && !history.fixed_paged)
+            || plan.namespace != namespace
             || plan.scan != scan.id
             || plan.file_count != history.file_count
             || ActiveIndexIdentity::from(plan.description.base) != base
@@ -488,6 +507,7 @@ async fn context_at(
         source_proof: history.plan_sha,
         original,
         stored,
+        fixed_paged: history.fixed_paged,
         origin: history.origin,
     }))
 }
@@ -1232,6 +1252,7 @@ impl ManagedCatalog {
                 reservation,
                 committed(context.base),
                 scope.dp_eod,
+                context.fixed_paged,
                 &context.original,
                 context.source_proof,
             )? {
@@ -1262,6 +1283,15 @@ impl ManagedCatalog {
                 context.origin.is_none() && !context.base.incremental && force_ip,
             )?,
         };
+        // A sealed catch-up can resume under the idle policy as well. Two
+        // matching physical labels alone cannot supersede the original layout.
+        if context.fixed_paged
+            && volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES
+        {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "维护恢复卷标块长与 FDB 原分页准入不同",
+            ));
+        }
         let current = volume.verified_deferred_recovery_index_construct()?;
         if let Some(scope) = strict_scope {
             scope.transport.check()?;
@@ -1359,6 +1389,7 @@ impl ManagedCatalog {
                     .map_or(force_ip, |plan| plan.description.updates_ip()),
             )?;
             let plan = MaintenancePlan {
+                fixed_paged_ip: false,
                 operation: context
                     .stored
                     .as_ref()
@@ -1427,6 +1458,7 @@ impl ManagedCatalog {
         } = request;
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let plan = MaintenancePlan {
+            fixed_paged_ip: context.fixed_paged,
             operation: Uuid::new_v4(),
             namespace: context.namespace,
             scan: context.scan,
