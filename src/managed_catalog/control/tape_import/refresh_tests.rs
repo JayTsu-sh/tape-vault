@@ -2584,7 +2584,25 @@ fn paged_get_after_dp_checkpoint_stops_on_unknown_pr() {
 #[ignore = "isolated FDB and guarded SG worker"]
 fn paged_get_after_dp_checkpoint_rereads_label_after_media_change_attention() {
     run_body_fixture(BodyCase::PagedGetAfterDp(
-        crate::daemon::drive::AfterDp::UnitAttention,
+        crate::daemon::drive::AfterDp::UnitAttention(0),
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_ua_after_label_selection() {
+    // First PR snapshot after staging the checkpoint label.
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnitAttention(6),
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_ua_before_body_locate() {
+    // Final PR IN before positioning to the published extent.
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnitAttention(10),
     ));
 }
 
@@ -3580,21 +3598,6 @@ async fn reject_damaged_group_receipt(
 }
 
 async fn run_body_execution(case: BodyCase) {
-    // Reuse the exact physical/FDB scenario with only SG observations.
-    let sg_epoch = matches!(
-        case,
-        BodyCase::MixedWrite(30 | 31 | 32)
-            | BodyCase::SharedDeferredFault(8)
-            | BodyCase::PagedGetAfterDp(_)
-            | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedAfterIpDebtReadHop
-            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-            | BodyCase::PagedSharedAfterIpDebtReadHopStale
-            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-            | BodyCase::PagedSharedAfterIpDebtReadHopYield
-            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
-    );
     use crate::daemon::drive::ReadHopFixture;
     let read_hop = match case {
         BodyCase::PagedGetAfterDp(case) => Some(ReadHopFixture::AfterDp(case)),
@@ -3607,6 +3610,19 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => Some(ReadHopFixture::PositionFault),
         _ => None,
     };
+    // All GET placements use the same SG-only worker cohort.
+    let case = if read_hop.is_some() {
+        BodyCase::PagedSharedAfterIpDebtSg
+    } else {
+        case
+    };
+    // Reuse the exact physical/FDB scenario with only SG observations.
+    let sg_epoch = matches!(
+        case,
+        BodyCase::MixedWrite(30 | 31 | 32)
+            | BodyCase::SharedDeferredFault(8)
+            | BodyCase::PagedSharedAfterIpDebtSg
+    );
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
     let shared_group = matches!(
         case,
@@ -3614,15 +3630,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedRange
             | BodyCase::PagedSharedIpCatchupFault
             | BodyCase::PagedSharedAfterIpDebt
-            | BodyCase::PagedGetAfterDp(_)
             | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedAfterIpDebtReadHop
-            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-            | BodyCase::PagedSharedAfterIpDebtReadHopStale
-            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-            | BodyCase::PagedSharedAfterIpDebtReadHopYield
-            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
             | BodyCase::PagedSharedTypedRecovery
             | BodyCase::PagedSharedRangeRecovery
@@ -3631,15 +3639,7 @@ async fn run_body_execution(case: BodyCase) {
     let prior_ip_debt = matches!(
         case,
         BodyCase::PagedSharedAfterIpDebt
-            | BodyCase::PagedGetAfterDp(_)
             | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedAfterIpDebtReadHop
-            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-            | BodyCase::PagedSharedAfterIpDebtReadHopStale
-            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-            | BodyCase::PagedSharedAfterIpDebtReadHopYield
-            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let shared_recovery = matches!(
@@ -3665,15 +3665,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedIpCatchupFault
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
-        | BodyCase::PagedGetAfterDp(_)
-        | BodyCase::PagedSharedAfterIpDebtSg
-        | BodyCase::PagedSharedAfterIpDebtReadHop
-        | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-        | BodyCase::PagedSharedAfterIpDebtReadHopStale
-        | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-        | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-        | BodyCase::PagedSharedAfterIpDebtReadHopYield
-        | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => {
+        | BodyCase::PagedSharedAfterIpDebtSg => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::PagedSharedTypedRecovery => {

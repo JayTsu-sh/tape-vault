@@ -704,7 +704,7 @@ impl ActiveMediaReader<'_> {
         let same_session_medium = reusable
             .as_ref()
             .is_none_or(|session| session.medium_change == medium_change);
-        let _checkpoint_lane;
+        let mut checkpoint_lane = None;
         let mut session = match reusable {
             Some(session) => session,
             None => {
@@ -715,7 +715,7 @@ impl ActiveMediaReader<'_> {
                     Some(MountedReadLabel::Checkpoint { proof, .. }) => {
                         match proof.into_read(self.device, self.key, head, &vcr) {
                             Some((label, lane)) => {
-                                _checkpoint_lane = lane;
+                                checkpoint_lane = Some(lane);
                                 label
                             }
                             None => read_label_only(self.device)?,
@@ -732,6 +732,11 @@ impl ActiveMediaReader<'_> {
                     return Err(TapeError::Catalog("顺序读介质卷 UUID 不符".into()));
                 }
                 self.check_readable_for(authority).await?;
+                // A PR snapshot can succeed after consuming a media-change UA.
+                // Never use a stale label to interpret or quarantine FDB extents.
+                if let Some(lane) = &checkpoint_lane {
+                    lane.require_current(self.device)?;
+                }
                 ReadSession {
                     device: self.device.identity().into(),
                     route: self.route,
@@ -832,9 +837,29 @@ impl ActiveMediaReader<'_> {
             }
             reject_error()
         };
-        let checked = Guard::new(&tracked, || {
-            verify_command(&check_local, bracketed_read.get())
-        });
+        let authorize = || verify_command(&check_local, bracketed_read.get());
+        // Revalidate after the command's own PR check. Once the read starts
+        // moving tape or switching modes, the bracketed guard rejects any
+        // subsequent UA instead of retrying under a stale label.
+        let preparing = Cell::new(true);
+        let preflight = |cdb: &[u8]| {
+            if preparing.get()
+                && let Some(lane) = &checkpoint_lane
+            {
+                lane.require_current(self.device)?;
+                if crate::scsi::transport::changes_session(cdb)
+                    || cdb.first() == Some(&crate::scsi::cdb::opcode::READ_6)
+                {
+                    preparing.set(false);
+                }
+            }
+            Ok(())
+        };
+        let checked = if checkpoint_lane.is_some() {
+            Guard::new_bracketed_read(&tracked, authorize).with_preflight(&preflight)
+        } else {
+            Guard::new(&tracked, authorize)
+        };
         let mut queued_plans = if let Some(following) = following.as_mut()
             && let Some((control, head)) = following.head
             && let ReadAuthority::LoadedDrive(owner) = authority

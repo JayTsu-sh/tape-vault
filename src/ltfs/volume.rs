@@ -231,6 +231,26 @@ pub(crate) struct CheckpointReadLabel {
     witness: SharedBodyEnd,
 }
 
+/// The lane stays pinned across the GET. Its original epoch is valid only
+/// until the read itself starts positioning or changing block mode.
+#[cfg(feature = "fdb")]
+pub(crate) struct CheckpointReadLane<'a> {
+    _pin: crate::scsi::transport::GuardedLaneScope<'a>,
+    witness: SharedBodyEnd,
+}
+
+#[cfg(feature = "fdb")]
+impl CheckpointReadLane<'_> {
+    pub(crate) fn require_current(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> Result<()> {
+        self.witness
+            .check(device)
+            .map_err(|_| TapeError::NotReady("顺序读准入期间检查点卷标见证失效".into()))
+    }
+}
+
 #[cfg(feature = "fdb")]
 impl CheckpointReadLabel {
     /// Consume only after the ordinary GET's current PR, FDB head and VCR
@@ -241,7 +261,7 @@ impl CheckpointReadLabel {
         key: crate::scsi::reservation::ReservationKey,
         head: crate::managed_catalog::ActiveLoadedVolumeHead,
         vcr: &[u8],
-    ) -> Option<(LtfsLabel, crate::scsi::transport::GuardedLaneScope<'a>)> {
+    ) -> Option<(LtfsLabel, CheckpointReadLane<'a>)> {
         if self.device != device.identity()
             || self.witness.reservation != key
             || self.label.volume_uuid != head.volume_id
@@ -252,7 +272,13 @@ impl CheckpointReadLabel {
         }
         let lane = device.pin_guarded_lane(self.witness.guarded_handle).ok()?;
         self.witness.check(device).ok()?;
-        Some((self.label, lane))
+        Some((
+            self.label,
+            CheckpointReadLane {
+                _pin: lane,
+                witness: self.witness,
+            },
+        ))
     }
 }
 

@@ -2654,7 +2654,7 @@ pub(crate) enum AfterDp {
     Current,
     Sibling,
     VcrChanged,
-    UnitAttention,
+    UnitAttention(u32),
     UnknownPr,
     Reset,
 }
@@ -4749,17 +4749,19 @@ async fn fixture_paged_shared_after_ip_debt(
                 AfterDp::VcrChanged => {
                     assert!(library.with_cartridge_mut(barcode, |cart| cart.vcr += 1));
                 }
-                AfterDp::UnitAttention | AfterDp::UnknownPr => faults.lock().unwrap().push(Fault {
+                AfterDp::UnitAttention(after) => faults.lock().unwrap().push(Fault {
                     opcode: opcode::PERSISTENT_RESERVE_IN,
-                    action: if case == AfterDp::UnitAttention {
-                        FaultAction::CheckCondition {
-                            sense_key: 6,
-                            asc: 0x28,
-                            ascq: 0,
-                        }
-                    } else {
-                        FaultAction::HostError(3)
+                    action: FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x28,
+                        ascq: 0,
                     },
+                    after,
+                    remaining: 1,
+                }),
+                AfterDp::UnknownPr => faults.lock().unwrap().push(Fault {
+                    opcode: opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::HostError(3),
                     after: 0,
                     remaining: 1,
                 }),
@@ -4788,6 +4790,15 @@ async fn fixture_paged_shared_after_ip_debt(
                     Some((request.file_id, 1)),
                 )
                 .await;
+            worker
+                .note_catalog_read(
+                    owner,
+                    permit,
+                    &active.device,
+                    &tracked,
+                    matches!(result, Ok(Some(_))),
+                )
+                .await;
             let timing = timing.lock().unwrap();
             let commands = &timing.as_ref().unwrap().1;
             let get = &commands[get_start..];
@@ -4807,9 +4818,18 @@ async fn fixture_paged_shared_after_ip_debt(
             )));
             if matches!(case, AfterDp::UnknownPr | AfterDp::Reset) {
                 assert!(result.is_err(), "uncertain drive or lost PR must fail GET");
+                assert_eq!(get[0].cdb[0], opcode::PERSISTENT_RESERVE_IN);
+                assert_eq!(get.len(), 1, "no diagnostic PR after a failed command");
+                return;
+            }
+            if matches!(case, AfterDp::UnitAttention(1..)) {
                 assert!(
-                    get.iter()
-                        .all(|entry| entry.cdb[0] == opcode::PERSISTENT_RESERVE_IN)
+                    result.is_err(),
+                    "the checkpoint label became stale during GET admission"
+                );
+                assert!(
+                    !get.iter()
+                        .any(|entry| matches!(entry.cdb[0], opcode::LOCATE_16 | opcode::READ_6))
                 );
                 return;
             }
