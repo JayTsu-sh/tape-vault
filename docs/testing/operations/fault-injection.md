@@ -272,21 +272,11 @@ ltfsctl -e "$ENDPOINT" fdb status upload-v1 --details
 
 ### H · 整库交还与重新取得
 
-仅在整库维护窗口，分别生成并保存 RELEASE 和 RELOAD 两个不同的 UUID。先核对 LIB 与 NAMESPACE。使用固定管理地址，切换终端时沿用原身份。先决条件未满足时不得运行。响应未知只运行对应查询行。
+在整库维护窗口按[交还与接回操作卡](hardware.md#handoff)核对构建并选择唯一入口。令 EP 指向固定管理地址 ENDPOINT，NS 取已核实的 NAMESPACE，核对 LIB。切换终端时保留工作目录、请求文件及原回执。
 
-```bash
-# 提交交还，随后查询同一交还
-ltfsctl -e "$ENDPOINT" -l "$LIB" library release --namespace "$NAMESPACE" --operation "$RELEASE"
-ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE" --operation "$RELEASE"
-```
-
-`released` 仅证明设备交还步骤完成。不得据此授权外部应用读写。若有装载卷，还须取得本次全部相关卷的完整索引同步证明；无法核实则阻塞外部接手，保留原回执。正常重新取得前确认外部业务终止、注册注销。[FT-HOF-13](../cases/02-library-lifecycle.md#ft-hof-13) 是经批准的已知外部占用拒绝分支，须保留原操作身份。若状态为 blocked，先查 detail，严禁手动清键。
-
-```bash
-# 加载引用原交还，随后查询同一加载
-ltfsctl -e "$ENDPOINT" -l "$LIB" library acquire --namespace "$NAMESPACE" --operation "$RELOAD" --release "$RELEASE"
-ltfsctl -e "$ENDPOINT" -l "$LIB" library handoff-status --namespace "$NAMESPACE" --operation "$RELOAD"
-```
+- 交还注入按 R 提交一次。新版保存 release.json、RELEASE 与 RELEASE_TASK，接任后按任务号查询。回包丢失且无法取得任务号时，只按原文件恢复。旧版使用 legacy_status 查询 RELEASE。
+- 接回注入按 A 执行。先核本次封存与 PR 顺序、外部停用和注销，保留 acquire.json、RELOAD 与 ACQUIRE_TASK。旧版以 RELOAD 查询，并核对引用原 RELEASE。禁止重复纳管。
+- 只在指定屏障触发故障。对照原设备步骤、实际位置与命令次数。blocked 保留 detail 和占用，禁止手工清键。身份不明或版本不兼容时阻塞，不切换协议重试。
 
 <a id="stage-01"></a>
 

@@ -1,5 +1,7 @@
 """Offline regression checks for the catalog and planner."""
 import unittest
+from unittest.mock import patch
+import check_cli
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,6 +60,44 @@ class Tests(unittest.TestCase):
             self.assertIn(self.by[i].link, output)
         self.assertIn('只读观察。', output)
         self.assertIn('隔离 FDB 恢复', output)
+
+    def test_cli_help_profiles(self):
+        def probe(argv, **kwargs):
+            self.assertEqual(argv[-1], '--help')
+            self.assertEqual(len(argv), 4)
+            command = ' '.join(argv[1:3])
+            usage = 'Usage: ltfsctl ' + command + ' ' + signatures[command]
+            return SimpleNamespace(returncode=0, stdout=usage, stderr='')
+
+        signatures = {
+            'library release': '[OPTIONS] [SERIAL]\n  --request <REQUEST>\n  --force',
+            'library acquire': '[OPTIONS] [SERIAL]\n  --request <REQUEST>',
+            'library handoff-status': '--namespace <NS> --operation <OP>\n  --namespace <NS>\n  --operation <OP>',
+            'task show': '[OPTIONS] <ID>', 'task cancel': '[OPTIONS] <ID>',
+            'library onboard': '[OPTIONS] <CHANGER_SERIAL>',
+            'tape assign': '[OPTIONS]\n  --request <PATH>\n  --yes',
+            'tape import': '[OPTIONS]\n  --request <PATH>',
+            'tape move': '[OPTIONS]\n  --request <PATH>',
+            'tape reclaim': '[OPTIONS]\n  --request <PATH>\n  --yes',
+        }
+        with patch('check_cli.subprocess.run', side_effect=probe):
+            self.assertEqual(check_cli.check('ltfsctl', full=True), [])
+            self.assertTrue(check_cli.check('ltfsctl', legacy=True))
+            signatures['library acquire'] = '[SERIAL]\n  --request-file <PATH>'
+            self.assertIn('library acquire 缺少 --request', check_cli.check('ltfsctl'))
+            signatures['library release'] = signatures['library handoff-status']
+            signatures['library acquire'] = signatures['library release'] + '\n  --release <ID>'
+            self.assertEqual(check_cli.check('ltfsctl', legacy=True), [])
+            self.assertTrue(check_cli.check('ltfsctl'))
+
+    def test_handoff_cards(self):
+        card = (ROOT/'operations/hardware.md').read_text(encoding='utf8')
+        for action in ('release', 'acquire'):
+            self.assertIn(f'library {action} "${{LIB:?}}" --request {action}.json', card)
+            self.assertIn(f'library {action} --request {action}.json', card)
+        fault = (ROOT/'operations/fault-injection.md').read_text(encoding='utf8')
+        self.assertIn('hardware.md#handoff', fault)
+        self.assertNotIn('library release --namespace', fault)
 
     def test_catalog(self):
         self.assertEqual(validate()[2], [])

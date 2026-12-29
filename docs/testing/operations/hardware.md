@@ -81,16 +81,38 @@ MGMT 是含协议和端口的管理地址。WWPN、NAME 和 OTHER_NAME 分别为
 
 **执行顺序**　先在 online 状态独立做 03、04、17。每轮按实际装载选择 01、02、15 或 16，沿用同一次交还完成 05～09，再走 10～12。新请求按 [交还预览与接回接口](../../reference/library-handoff.md) 执行，原请求文件与 task_id 用于重放和查询。13～14 仅限已具备经批准的外部预留样本。18 单独安排。各条分别记录。先保存库 SN、NS、逐设备执行者、注册与持有键、槽位条码、对象版本、源文件长度与 SHA-256、池和历史任务。空驱样本也可用已归槽卷上的对象。读写须另有介质授权。
 
-**命令卡**　EP 使用稳定管理节点，业务仍走原入口。当前主线按交还预览接口确定原请求，保存 release.json、acquire.json 及各自 task_id。下方原 UUID 命令卡仅供旧请求兼容或从已保存回执核验，不能用无预览方式创建新交还。每次查询存档时间、原操作、状态、detail 和设备证据。单库 VIP 可能撤下。
+**先核构建**　记录实际客户端和各候选服务端的版本。EP 指向稳定管理节点，LIB 为机械手序列号，单库 VIP 可能撤下。在目标客户端执行以下只读检查。仅测新版交还使用默认范围。已确认旧构建用 `--legacy`，禁止出错自动降级。追加 `--all` 检查 library onboard、tape assign、import、move、reclaim 和 task cancel。
 
 ```bash
-hof_release(){ tv library release --namespace "${NS:?}" --operation "${RELEASE:?}"; }
-hof_status(){ tv library handoff-status --namespace "${NS:?}" --operation "${1:?}"; }
-hof_acquire(){ tv library acquire --namespace "${NS:?}" --operation "${RELOAD:?}" --release "${RELEASE:?}"; }
+python3 -B docs/testing/scripts/check_cli.py --binary ltfsctl
 ```
 
-交还检查点 R 在排空后用 `ltfsctl -e "$EP" library release "$LIB" --request release.json` 提交，核对显示的预览并确认。用 `task show TASK_ID` 跟踪 releasing 至 released，核对每台设备。加载检查点 A 在确认外部使用结束且注销后用 `library acquire "$LIB" --request acquire.json` 并通过返回的 task_id 跟踪 loading 至 online。执行 FT-HOF-10。状态跳过须保存服务端时间线。未知结果只查原 UUID，failed 或 blocked 留存 detail 并暂停后续变更。未重新确认 online、执行权、库存与数据前禁止恢复外部业务。
+- **预览接口（main b56fbc3）**　release 与 acquire 支持位置序列号和 --request，task show 接收任务 ID。核对服务端支持相同协议后执行下方检查点。帮助输出只证明参数存在。混合版本或接口不明时保留现场并记录 BLOCKED，不能因超时或 busy 改走旧入口。
+- **仅旧 UUID 接口的构建**　仅当客户端和服务端均明确支持原协议时，按下方旧版卡验证基础交还与恢复。预览专项单列 BLOCKED，不计作通过。当前主线无预览的交还仅限已登记旧请求重试。
+- **两种入口的共同核验**　保存每次查询时间、原操作、状态、detail、逐设备执行权和 PR。RELEASE、RELOAD 分别指原交还和加载的操作 UUID，与 task_id 分开记录。不得从旧请求推断新任务已完成。
 
+**新版命令卡**　每轮在新的独立目录定义以下函数。使用交互终端，重放交还也需再次核对预览并确认。无需 S3 变量。两个请求文件首次提交时必须不存在，生成后保留原件，不得跨轮复用。新入口不传全局 -l。函数仅定义，按步骤单独调用。
+
+```bash
+hof_release(){ test ! -e release.json && ltfsctl -e "${EP:?}" library release "${LIB:?}" --request release.json; }
+hof_acquire(){ test ! -e acquire.json && ltfsctl -e "${EP:?}" library acquire "${LIB:?}" --request acquire.json; }
+hof_status(){ ltfsctl -e "${EP:?}" task show "${1:?}"; }
+hof_retry_release(){ test -s release.json && ltfsctl -e "${EP:?}" library release --request release.json; }
+hof_retry_acquire(){ test -s acquire.json && ltfsctl -e "${EP:?}" library acquire --request acquire.json; }
+```
+
+1. **R 交还**　除指定的忙碌拒绝轮外先排空，再运行 `hof_release`。核对预览中的序列号、目录与受影响的多副本池后交互确认。仅 FT-HOF-19 独立测试跳过输入确认。保存回执的 task_id 为 RELEASE_TASK，用 `hof_status "$RELEASE_TASK"` 跟踪 releasing 至 released。409 busy 或预览过期时查未受理证据，不进入接回。
+2. **交接边界**　沿同一交还核对驻驱范围、逐卷 DP/IP Full 持久证明及 PR 释放顺序。空驱核无介质，不召回槽内或 I/E 卷。仅 released 不足以放行外部写入。EE 互操作另按授权执行。
+3. **A 接回**　确认原库仍为 released，核对原目录与交还回执，外部业务已停止且注册已注销。仅 FT-HOF-13 允许经批准的外部占用负例。调用 `hof_acquire`，保存 ACQUIRE_TASK，以 `hof_status "$ACQUIRE_TASK"` 跟踪 loading 至 online。若返回 already_online，核实既有状态，不虚构任务或认作本轮接回成功。按 FT-HOF-10 核实执行权、库存与原数据后恢复业务。
+4. **结果未知**　有 task_id 先查原任务。回包丢失时核对请求文件的序列号、原 UUID 和目标，按对应的 `hof_retry_release` 或 `hof_retry_acquire` 恢复同一请求。缺文件且无法证明原身份时停止。failed、blocked 留存 detail，禁止改号重提、清 PR 或跳过交接边界。
+
+**旧版命令卡**　仅旧构建使用。分别生成并保存不同的 RELEASE 和 RELOAD，核实 NS。旧版将正文的 hof_release、hof_retry_release 替换为 legacy_release，hof_acquire、hof_retry_acquire 替换为 legacy_acquire，分别用 legacy_status 查询对应操作 UUID。仍遵守上述交接边界，故障后沿用原参数。
+
+```bash
+legacy_release(){ ltfsctl -e "${EP:?}" -l "${LIB:?}" library release --namespace "${NS:?}" --operation "${RELEASE:?}"; }
+legacy_status(){ ltfsctl -e "${EP:?}" -l "${LIB:?}" library handoff-status --namespace "${NS:?}" --operation "${1:?}"; }
+legacy_acquire(){ ltfsctl -e "${EP:?}" -l "${LIB:?}" library acquire --namespace "${NS:?}" --operation "${RELOAD:?}" --release "${RELEASE:?}"; }
+```
 
 ### 逻辑库隔离
 
