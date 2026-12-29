@@ -313,19 +313,25 @@ pub(super) fn decode_copy(bytes: &[u8]) -> Result<PhysicalCopy> {
 }
 
 pub(super) fn encode_reclaimed_copy(version: u64, origin: CopyOrigin) -> Vec<u8> {
-    let mut out = b"X1".to_vec();
+    let mut out = if matches!(origin, CopyOrigin::DeferredBody { .. }) {
+        b"X2".to_vec()
+    } else {
+        b"X1".to_vec()
+    };
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&origin.bytes());
     out
 }
 
 pub(super) fn decode_stored_copy(bytes: &[u8]) -> Result<StoredCopy> {
-    if bytes.starts_with(b"X1") {
+    if bytes.starts_with(b"X1") || bytes.starts_with(b"X2") {
         let mut reader = Reader { bytes, at: 2 };
         let version = reader.u64()?;
         let origin = reader.origin()?;
         reader.finish()?;
-        if version == 0 || matches!(origin, CopyOrigin::DeferredBody { .. }) {
+        if version == 0
+            || bytes.starts_with(b"X2") != matches!(origin, CopyOrigin::DeferredBody { .. })
+        {
             return Err(CatalogError::Corrupt("回收副本版本或原正文来源无效"));
         }
         Ok(StoredCopy::Reclaimed { version, origin })
@@ -479,9 +485,14 @@ mod tests {
     }
 
     #[test]
-    fn reclaimed_origins_keep_their_own_identity_and_only_file_requests_have_receipt_epochs() {
+    fn reclaimed_origins_keep_their_own_identity_and_receipt_epochs() {
         for origin in [
             CopyOrigin::FileRequest { request_epoch: 7 },
+            CopyOrigin::DeferredBody {
+                request_epoch: 8,
+                operation: Uuid::new_v4(),
+                proof: [0x42; 32],
+            },
             CopyOrigin::Imported,
             CopyOrigin::NodeLink {
                 management_epoch: 9,
@@ -497,7 +508,10 @@ mod tests {
                 assert_eq!(stored.receipt_epoch(), origin.receipt_epoch());
                 assert_eq!(
                     stored.receipt_epoch().is_some(),
-                    matches!(origin, CopyOrigin::FileRequest { .. })
+                    matches!(
+                        origin,
+                        CopyOrigin::FileRequest { .. } | CopyOrigin::DeferredBody { .. }
+                    )
                 );
                 assert!(decode_copy(&bytes).is_err());
                 for end in 0..bytes.len() {
@@ -507,7 +521,11 @@ mod tests {
                 bad.push(0);
                 assert!(decode_stored_copy(&bad).is_err());
                 let mut bad = bytes;
-                bad[1] = b'2';
+                bad[1] = if matches!(origin, CopyOrigin::DeferredBody { .. }) {
+                    b'1'
+                } else {
+                    b'2'
+                };
                 assert!(decode_stored_copy(&bad).is_err());
             }
         }

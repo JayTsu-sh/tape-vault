@@ -372,6 +372,55 @@ impl DeferredBodySource {
         Ok(copy)
     }
 
+    /// Reclaim needs a settled physical generation even though the immutable
+    /// logical copy always carries generation zero. A live publication or
+    /// an unrelated later volume head cannot substitute for this checkpoint.
+    pub(in crate::managed_catalog) async fn require_reclaim_checkpoint_at(
+        &self,
+        tr: &Transaction,
+    ) -> Result<u64> {
+        let receipt = &self.receipt;
+        require_no_deferred_body_at(tr, receipt.namespace, receipt.volume_id).await?;
+        let (kind, index) = active_volume::history_at(
+            tr,
+            &receipt.library_serial,
+            receipt.volume_id,
+            receipt.volume_generation,
+        )
+        .await?;
+        if !matches!(kind, active_volume::IndexKind::DeferredCheckpoint(_))
+            || self.baseline.generation.checked_add(1) != Some(index.generation)
+        {
+            return Err(CatalogError::Corrupt("延迟正文回收检查点与原基线不同"));
+        }
+        // Shared source resolution already authenticates the settled group.
+        // For an ordinary body require the original member in the saved plan.
+        if !self.shared_deferred {
+            let key = record_key_for_identity(
+                receipt.namespace,
+                receipt.volume_id,
+                receipt.request_epoch,
+                receipt.operation_id,
+                SUBTYPE,
+            );
+            let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+            let proof = DurableBodyEvidence::decode_for_key(
+                receipt.namespace,
+                receipt.volume_id,
+                receipt.request_epoch,
+                receipt.operation_id,
+                &raw,
+            )?;
+            Box::pin(confirmed_deferred_receipt_at(
+                tr,
+                &proof.admission.original.request(),
+                receipt,
+            ))
+            .await?;
+        }
+        Ok(index.generation)
+    }
+
     fn publication_key(&self) -> Vec<u8> {
         Self::publication_key_for(&self.receipt)
     }

@@ -323,7 +323,15 @@ impl DirectRecord {
             let count = (out.len() - n).min(frame.len());
             frame.copy_to_slice(&mut out[n..n + count]);
             #[cfg(all(test, feature = "hardware-fault-tests"))]
-            crate::daemon::write_perf_fixture::copy(count, _receive);
+            {
+                crate::daemon::write_perf_fixture::copy(count, _receive);
+                if !_receive {
+                    crate::shared_copy_audit::observe(
+                        crate::shared_copy_audit::Stage::Reader,
+                        &out[n..n + count],
+                    );
+                }
+            }
             n += count;
             if frame.is_empty() {
                 self.frames.pop_front();

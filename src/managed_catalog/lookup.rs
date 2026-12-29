@@ -662,25 +662,32 @@ async fn deferred_serving_source_with_scan_at(
         )
         .await?
         .ok_or(CatalogError::Incomplete)?;
-    let mut expected_reverse = copy.version.to_be_bytes().to_vec();
-    if deferred.inherited_copy.is_some() {
-        expected_reverse.extend_from_slice(&Sha256::digest(encode_physical_copy(copy)?));
-    } else {
-        expected_reverse.extend_from_slice(&receipt_fingerprint(&deferred.receipt));
-    }
     if node.kind != NodeKind::File
         || (deferred.inherited_copy.is_none()
             && (node.parent != deferred.receipt.parent
                 || node.name != deferred.receipt.name
                 || node.attributes.as_ref().map(NodeAttributes::digest)
                     != deferred.receipt.metadata_digest))
-        || raw_reverse.as_ref() != expected_reverse
+        || raw_reverse.as_ref() != deferred.reverse_record(copy)?
     {
         return Err(CatalogError::Corrupt("延迟正文原发布 inode 或卷倒排不同"));
     }
     Ok(DeferredServingSource::Canonical((
         placement, deferred, baseline,
     )))
+}
+
+#[cfg(feature = "fdb")]
+impl reservation::DeferredBodySource {
+    pub(super) fn reverse_record(&self, copy: &PhysicalCopy) -> Result<Vec<u8>> {
+        let mut expected_reverse = copy.version.to_be_bytes().to_vec();
+        if self.inherited_copy.is_some() {
+            expected_reverse.extend_from_slice(&Sha256::digest(encode_physical_copy(copy)?));
+        } else {
+            expected_reverse.extend_from_slice(&receipt_fingerprint(&self.receipt));
+        }
+        Ok(expected_reverse)
+    }
 }
 
 /// The typed directory proves canonical member bytes independently.

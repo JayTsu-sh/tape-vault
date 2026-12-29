@@ -387,6 +387,13 @@ impl PackedSharedRecords {
             .as_mut()
             .map(TransferBuffer::as_mut_slice)
             .unwrap_or(&mut []);
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        crate::shared_copy_audit::allocation(
+            plan.members()
+                .iter()
+                .map(|member| member.intent().operation_id),
+            bytes,
+        );
         let mut sources = sources.into_iter();
         for member in &plan.members {
             let mut source = sources
@@ -404,6 +411,8 @@ impl PackedSharedRecords {
                     Err(error) => return Err(error.into()),
                 }
             }
+            #[cfg(all(test, feature = "hardware-fault-tests"))]
+            crate::shared_copy_audit::observe(crate::shared_copy_audit::Stage::MemberDigest, slot);
             if member.original.expected_digest != ContentDigest::Sha256(Sha256::digest(slot).into())
             {
                 return Err(TapeError::ReadIntegrity("共享组成员正文摘要不符"));

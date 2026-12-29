@@ -117,8 +117,12 @@ pub(crate) async fn fixture_queued_shared_actor(
     if shared_first {
         inputs.push(&short);
     }
+    let shared_operations: [_; 3] = std::array::from_fn(|_| uuid::Uuid::new_v4());
     #[cfg(feature = "hardware-fault-tests")]
-    crate::daemon::write_perf_fixture::start();
+    {
+        crate::daemon::write_perf_fixture::start();
+        crate::shared_copy_audit::start(shared_operations, shared.iter().map(Vec::len).sum());
+    }
     let mut replies = Vec::new();
     let mut producers = Vec::new();
     let mut next_arrivals = Vec::new();
@@ -138,7 +142,11 @@ pub(crate) async fn fixture_queued_shared_actor(
                 &ActiveUploadSpec {
                     pool_id: pool,
                     path: format!("/shared-packed-{ordinal}").into_bytes(),
-                    operation_id: uuid::Uuid::new_v4(),
+                    operation_id: if (offset..offset + shared.len()).contains(&ordinal) {
+                        shared_operations[ordinal - offset]
+                    } else {
+                        uuid::Uuid::new_v4()
+                    },
                     expected_version: None,
                     size: payload.len() as u64,
                     digest: ContentDigest::Sha256(digest),
@@ -538,11 +546,18 @@ pub(crate) async fn fixture_queued_shared_actor(
     }
     #[cfg(feature = "hardware-fault-tests")]
     {
-        let counts = crate::daemon::write_perf_fixture::finish();
+        let mut counts = crate::daemon::write_perf_fixture::finish();
+        counts["shared_slice_identity"] = crate::shared_copy_audit::finish();
         println!("SHARED_COPY_AUDIT {counts}");
         {
             assert_eq!(counts["receive_overflow_copy"]["bytes"], 0);
             let shared_bytes = shared.iter().map(Vec::len).sum::<usize>();
+            let identity = &counts["shared_slice_identity"];
+            assert_eq!(identity["reader_bytes"], shared_bytes);
+            assert_eq!(identity["member_digest_bytes"], shared_bytes);
+            assert_eq!(identity["ltfs_digest_bytes"], shared_bytes);
+            assert_eq!(identity["submitted_bytes"], shared_bytes);
+            assert_eq!(identity["commands"], 2);
             if hetero { /* ordinary payloads may use fixed direct windows */
             } else if mixed {
                 let copied = counts["direct_reader_copy"]["bytes"].as_u64().unwrap() as usize;

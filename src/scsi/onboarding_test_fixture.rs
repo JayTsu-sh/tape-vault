@@ -1106,6 +1106,10 @@ impl ScsiTransport for SimTransport {
     }
 
     fn execute_write(&self, cdb: &[u8], buf: &[u8], _timeout_ms: u32) -> Result<ScsiResult> {
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        if cdb.first() == Some(&crate::scsi::cdb::opcode::WRITE_6) {
+            crate::shared_copy_audit::observe(crate::shared_copy_audit::Stage::Submit, buf);
+        }
         self.dispatch(cdb, Some(buf), None)
     }
 

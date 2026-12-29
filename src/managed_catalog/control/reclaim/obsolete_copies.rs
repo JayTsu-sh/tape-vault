@@ -1,6 +1,7 @@
 //! Unversioned historical-copy GC under the original reclaim parent. Each
 //! transaction proves its complete page before retiring any exact C/V pair.
 use super::*;
+use crate::managed_catalog::body_layouts;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,13 +129,6 @@ async fn obsolete_at(
         {
             return Err(CatalogError::Corrupt("旧版本当前副本改变原池或带库"));
         }
-        active_volume::history_at(
-            tr,
-            parent.serial(),
-            primary.volume_id,
-            primary.volume_generation,
-        )
-        .await?;
         let reverse = tr
             .get(
                 &volume_key(
@@ -162,6 +156,33 @@ async fn obsolete_at(
         {
             return Err(CatalogError::Corrupt("旧版本当前副本或请求代次不符"));
         }
+        if matches!(primary.origin, CopyOrigin::DeferredBody { .. }) {
+            let (_, source, _) =
+                lookup::deferred_serving_source_at(tr, ns, file, head.copy_id, &primary).await?;
+            // An immutable publication does not prove that the replacement
+            // still has its canonical GET layout and is safe to serve.
+            let binding = body_layouts::deferred_layout_at(
+                tr,
+                &source,
+                body_layouts::DeferredLayoutAction::Require,
+            )
+            .await?;
+            body_layouts::require_copy_not_quarantined_at(tr, &binding).await?;
+            // A rename or attribute update has its own version-bound Range
+            // pages. The settled group's proof covers only the original ones.
+            if source.inherited_copy.is_some() {
+                body_layouts::load_deferred_digests_at(tr, &binding).await?;
+            }
+            Box::pin(source.require_reclaim_checkpoint_at(tr)).await?;
+        } else {
+            active_volume::history_at(
+                tr,
+                parent.serial(),
+                primary.volume_id,
+                primary.volume_generation,
+            )
+            .await?;
+        }
         json!({"kind":"superseded","head":head_raw.to_vec(),"primary":Sha256::digest(&primary_raw).to_vec(),"primary_reverse":Sha256::digest(&reverse).to_vec()})
     };
     let manifest = tr
@@ -170,9 +191,25 @@ async fn obsolete_at(
         .ok_or(CatalogError::Corrupt("旧版本原扫描记录缺失"))?;
     let (scan, _, state) = decode_scan_manifest(&manifest)?;
     let (_, source_head) = source_state_at(tr, parent).await?;
+    // Deferred copies keep generation zero permanently. An obsolete inode may
+    // now be deleted or overwritten, so verify the original immutable source
+    // independently of the current directory entry.
+    let generation = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        let source = reservation::deferred_body_source_at(tr, ns, file, id, &copy).await?;
+        let (placement, _) = lookup::verify_deferred_body_baseline_at(tr, &source).await?;
+        if placement.library_serial != parent.serial()
+            || placement.pool_id != parent.spec().pool()
+            || raw != source.reverse_record(&copy)?
+        {
+            return Err(CatalogError::Corrupt("旧版本延迟正文来源或反向引用不同"));
+        }
+        Box::pin(source.require_reclaim_checkpoint_at(tr)).await?
+    } else {
+        copy.volume_generation
+    };
     if scan.id != scan_id
-        || scan.generation > copy.volume_generation
-        || copy.volume_generation > source_head.generation
+        || scan.generation > generation
+        || generation > source_head.generation
         || !matches!(state, ScanState::Ready | ScanState::Retired)
     {
         return Err(CatalogError::Corrupt("旧版本原扫描身份或代次不符"));
@@ -307,3 +344,6 @@ impl ManagedCatalog {
             .await?
     }
 }
+
+#[cfg(test)]
+mod shared;
