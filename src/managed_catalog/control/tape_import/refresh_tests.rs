@@ -2284,6 +2284,12 @@ fn paged_ip_catchup_stale_seal_recovers_without_early_write() {
     run_body_fixture(BodyCase::PagedIpStaleSeal);
 }
 
+#[test]
+#[ignore = "隔离 FDB；旧 IP 损坏时禁止覆盖，恢复只结清原计划"]
+fn paged_ip_catchup_conflicting_ip_stops_before_overwrite() {
+    run_body_fixture(BodyCase::PagedIpConflict);
+}
+
 fn assert_fresh_ip_dp_readbacks(
     trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
     dp_start: u64,
@@ -3387,6 +3393,7 @@ enum BodyCase {
     PagedDirectoryCheckpoint,
     PagedDirectoryNormalCheckpoint(bool, bool, bool),
     PagedIpStaleSeal,
+    PagedIpConflict,
     PagedDirectoryNormalPublishRecovery(bool),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
@@ -3661,9 +3668,12 @@ async fn run_body_execution(case: BodyCase) {
     } else {
         None
     };
+    let bad_ip = matches!(case, BodyCase::PagedIpConflict);
     let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal);
     let case = match case {
-        BodyCase::PagedIpStaleSeal => BodyCase::PagedDirectoryNormalCheckpoint(false, true, false),
+        BodyCase::PagedIpStaleSeal | BodyCase::PagedIpConflict => {
+            BodyCase::PagedDirectoryNormalCheckpoint(false, true, false)
+        }
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 0, true, false)
         }
@@ -11383,6 +11393,135 @@ async fn run_body_execution(case: BodyCase) {
                         let dp = library.cartridge(barcode).unwrap().partitions[1]
                             .objects
                             .clone();
+                        if bad_ip {
+                            use crate::ltfs::mam::{ATTR_VCI, VolumeCoherencyInfo};
+                            let saved_mam = library.cartridge(barcode).unwrap().mam;
+                            assert!(library.with_cartridge_mut(barcode, |tape| {
+                                let bytes = &mut tape.mam.get_mut(&(1, ATTR_VCI)).unwrap().1;
+                                let mut vci = VolumeCoherencyInfo::decode(bytes).unwrap();
+                                vci.block += 1;
+                                *bytes = vci.encode().unwrap();
+                            }));
+                            let before = device.command_log().len();
+                            assert!(
+                                Box::pin(c.checkpoint_deferred_ip_maintenance(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    &device
+                                ))
+                                .await
+                                .is_err()
+                            );
+                            assert!(!device.command_log()[before..].iter().any(|op| matches!(
+                                *op,
+                                cdb::opcode::WRITE_6
+                                    | cdb::opcode::WRITE_ATTRIBUTE
+                                    | cdb::opcode::WRITE_FILEMARKS_6
+                                    | cdb::opcode::LOCATE_16
+                            )));
+                            assert!(
+                                library.with_cartridge_mut(barcode, |tape| tape.mam = saved_mam)
+                            );
+
+                            let ip = library.cartridge(barcode).unwrap().partitions[0]
+                                .objects
+                                .clone();
+                            let block = ip.len() - 2;
+                            assert!(library.with_cartridge_mut(barcode, |tape| {
+                                let LogicalObject::Record(bytes) =
+                                    &mut tape.partitions[0].objects[block]
+                                else {
+                                    panic!("missing IP record")
+                                };
+                                bytes[0] ^= 1;
+                            }));
+                            device.start_timing(std::time::Instant::now());
+                            let failure = Box::pin(c.checkpoint_deferred_ip_maintenance(
+                                &serial,
+                                route,
+                                epoch,
+                                volume_id,
+                                reservation,
+                                &device,
+                            ))
+                            .await
+                            .unwrap_err();
+                            let trace = device.finish_timing();
+                            use crate::scsi::cdb;
+                            let mutations: Vec<_> = trace
+                                .iter()
+                                .filter(|e| {
+                                    matches!(
+                                        e.cdb[0],
+                                        cdb::opcode::WRITE_6
+                                            | cdb::opcode::WRITE_FILEMARKS_6
+                                            | cdb::opcode::WRITE_ATTRIBUTE
+                                    )
+                                })
+                                .map(|e| e.cdb.to_vec())
+                                .collect();
+                            assert_eq!(mutations, [cdb::write_filemarks(0).to_vec()], "{failure}");
+                            assert!(
+                                c.deferred_ip_maintenance_due_policy(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    false,
+                                    false
+                                )
+                                .await
+                                .unwrap()
+                            );
+                            assert!(library.with_cartridge_mut(barcode, |tape| {
+                                tape.partitions[0].objects[block] = ip[block].clone();
+                                assert_eq!(tape.partitions[0].objects, ip);
+                            }));
+                            // Even an already sealed plan must not overwrite a cartridge
+                            // whose DP and IP labels disagree on an otherwise valid field.
+                            let label = library.cartridge(barcode).unwrap().partitions[1].objects
+                                [2]
+                            .clone();
+                            assert!(library.with_cartridge_mut(barcode, |tape| {
+                                let LogicalObject::Record(bytes) =
+                                    &mut tape.partitions[1].objects[2]
+                                else {
+                                    panic!("missing DP label")
+                                };
+                                let mut altered =
+                                    crate::ltfs::label::LtfsLabel::parse(bytes).unwrap();
+                                altered.creator.push_str("-conflict");
+                                *bytes = altered.to_xml().unwrap().to_vec();
+                            }));
+                            let before = device.command_log().len();
+                            assert!(
+                                Box::pin(c.checkpoint_deferred_ip_maintenance(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    &device
+                                ))
+                                .await
+                                .is_err(),
+                                "sealed recovery must verify both labels"
+                            );
+                            assert!(!device.command_log()[before..].iter().any(|op| matches!(
+                                *op,
+                                cdb::opcode::WRITE_6
+                                    | cdb::opcode::WRITE_ATTRIBUTE
+                                    | cdb::opcode::WRITE_FILEMARKS_6
+                            )));
+                            assert!(
+                                library.with_cartridge_mut(barcode, |tape| tape.partitions[1]
+                                    .objects[2] = label)
+                            );
+                        }
                         if stale_ip_seal {
                             let before = device.command_log().len();
                             let mut admissions = 0;
@@ -11449,7 +11588,7 @@ async fn run_body_execution(case: BodyCase) {
                                 Some(settled)
                             );
                             let trace = device.finish_timing();
-                            if stale_ip_seal {
+                            if stale_ip_seal || bad_ip {
                                 assert_eq!(
                                     trace
                                         .iter()
@@ -11475,16 +11614,34 @@ async fn run_body_execution(case: BodyCase) {
                                             == crate::scsi::cdb::locate_16(0, 2, true, false)
                                     })
                                     .count();
-                                let changes = locates
-                                    .windows(2)
-                                    .filter(|pair| pair[0].cdb[3] != pair[1].cdb[3])
+                                let changes = std::iter::once(1)
+                                    .chain(locates.iter().map(|c| c.cdb[3]))
+                                    .zip(locates.iter().map(|c| c.cdb[3]))
+                                    .filter(|(from, to)| from != to)
                                     .count();
                                 let diagnostic = format!(
                                     "ordinary SG IP catch-up: {labels} label LOCATE, {} total LOCATE, {changes} partition changes",
                                     locates.len()
                                 );
                                 eprintln!("{diagnostic}");
-                                assert!(labels <= 1 && changes <= 3, "{diagnostic}");
+                                assert_eq!((labels, changes), (1, 2), "{diagnostic}");
+                                assert!(
+                                    locates.iter().all(|c| c.cdb
+                                        != crate::scsi::cdb::locate_16(
+                                            1,
+                                            settled.location.start_block,
+                                            true,
+                                            false
+                                        )),
+                                    "duplicate DP XML seek"
+                                );
+                                assert!(
+                                    locates
+                                        .iter()
+                                        .all(|c| c.cdb
+                                            != crate::scsi::cdb::locate_16(0, 5, true, false)),
+                                    "duplicate IP XML seek"
+                                );
                                 assert_fresh_ip_dp_readbacks(&trace, settled.location.start_block);
                                 assert_eq!(
                                     trace
