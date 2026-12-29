@@ -220,11 +220,18 @@ impl Worker {
         }
         active.clear_write_qualification();
         let control = &self.control;
-        let accepted = match control
+        let lookup = control
             .catalog
-            .drive_write_qualification(&control.serial, &owner.drive, owner.volume)
-            .await
-        {
+            .lookup_drive_write_qualification(
+                &control.serial,
+                &owner.drive,
+                owner.volume,
+                cfg!(feature = "hardware-fault-tests"),
+            )
+            .await;
+        #[cfg(feature = "hardware-fault-tests")]
+        let trial_allowed = lookup.is_ok();
+        let accepted = match lookup {
             Ok(value) => value,
             Err(error)
                 if matches!(
@@ -248,8 +255,8 @@ impl Worker {
             .is_some_and(|r| r.shared_records.is_some());
         let record = accepted.map(|r| r.scope);
         #[cfg(feature = "hardware-fault-tests")]
-        let (paged, shared, record) = if record.is_none() {
-            match lab_validation_scope(control, owner)? {
+        let (paged, shared, record) = if trial_allowed && !shared {
+            match lab_validation_scope(control, owner, record.as_ref())? {
                 Some(candidate) => (
                     candidate.paged_fixed,
                     candidate.shared_records,
@@ -390,12 +397,23 @@ struct LabValidationScope {
     shared_records: bool,
 }
 
+// Avoid mutating the process environment from a multithreaded actor test.
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+thread_local! {
+    pub(super) static TEST_VALIDATION_SCOPE: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(feature = "hardware-fault-tests")]
 fn lab_validation_scope(
     control: &DeviceCatalog,
     owner: &DriveReadOwner,
+    approved: Option<&PhysicalWriteScope>,
 ) -> Result<Option<LabValidationScope>> {
-    let Some(value) = std::env::var_os("TAPE_RS_PHYSICAL_WRITE_VALIDATION_SCOPE") else {
+    let value = std::env::var_os("TAPE_RS_PHYSICAL_WRITE_VALIDATION_SCOPE");
+    #[cfg(test)]
+    let value = TEST_VALIDATION_SCOPE.with_borrow(Clone::clone).or(value);
+    let Some(value) = value else {
         return Ok(None);
     };
     let candidate: LabValidationScope = serde_json::from_slice(value.as_encoded_bytes())
@@ -404,15 +422,24 @@ fn lab_validation_scope(
     if candidate.shared_records && !candidate.paged_fixed {
         return Err(unavailable("共享实带验收必须同时启用分页连续原组"));
     }
+    // With paged-only approval the operator can trial the missing shared
+    // layout, but cannot replace the reviewed identity or omit formatTime.
+    if let Some(scope) = approved
+        && (!candidate.shared_records || &candidate.scope != scope)
+    {
+        return Ok(None);
+    }
     if candidate.scope.library_serial == control.serial
         && candidate.scope.drive_serial == owner.drive
         && candidate.scope.volume_uuid == owner.volume
         && (candidate.paged_fixed || candidate.shared_records)
     {
         log::warn!(
-            "正在验证尚未资格化的实带范围 drive={} volume={}",
+            "正在试验尚未登记的实带写入能力 drive={} volume={} paged={} shared={}",
             owner.drive,
-            owner.volume
+            owner.volume,
+            candidate.paged_fixed,
+            candidate.shared_records
         );
         Ok(Some(candidate))
     } else {

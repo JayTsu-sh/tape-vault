@@ -2676,6 +2676,70 @@ pub(crate) enum ReadHopFixture {
 }
 
 #[cfg(all(test, feature = "fdb"))]
+async fn assert_paged_publication(
+    control: &DeviceCatalog,
+    owner: &DriveReadOwner,
+    epoch: u64,
+    pool: uuid::Uuid,
+    published: &[(ActiveFileRequest, usize, u8)],
+    members: &[(ActiveFileRequest, usize, u8)],
+) {
+    let catalog = &control.catalog;
+    let serial = &control.serial;
+    let route = control.route;
+    let key = owner.claim.reservation();
+    let leader = catalog
+        .pending_deferred_body(serial, route, epoch, owner.volume, key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(leader.request(), published[0].0);
+    let prefix = catalog
+        .published_paged_deferred_group(&leader, route, epoch, key)
+        .await
+        .unwrap();
+    assert_eq!(prefix.files(), published.len());
+    assert_eq!(prefix.group_count(), published.len().div_ceil(17) as u64);
+    assert_eq!(prefix.bytes(), published.len() as u64 * (8 << 20));
+    let root = crate::managed_catalog::pool_catalog_path(pool, b"/").unwrap();
+    let listed = catalog
+        .list_active_children_for_route(serial, &root, None, 100, route)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.items.len(), published.len());
+    assert!(published.iter().all(|(request, _, _)| {
+        listed
+            .items
+            .iter()
+            .any(|entry| entry.id == request.file_id && entry.name == request.name)
+    }));
+    for (request, _, _) in members {
+        use crate::managed_catalog::{ResolvedPath, UploadReceiptOutcome};
+        let path = crate::managed_catalog::pool_catalog_path(
+            pool,
+            request.ltfs_path().unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            catalog.resolve_active_metadata_for_route(serial, &path, route).await.unwrap(),
+            Some(ResolvedPath::File {id, head, copy, ..})
+            if id == request.file_id && head.version == 1 && head.size == request.expected_size
+            && copy.content_digest == request.expected_digest
+        ));
+        let UploadReceiptOutcome::Committed(receipt) = catalog
+            .active_upload_receipt(request, route, 1 << 20)
+            .await
+            .unwrap()
+        else {
+            panic!("expected original receipt");
+        };
+        assert_eq!(receipt.receipt.file_id, request.file_id);
+        assert_eq!(receipt.version, 1);
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
 pub(crate) async fn fixture_paged_worker_cohort(
     control: DeviceCatalog,
     owner: DriveReadOwner,
@@ -2715,7 +2779,8 @@ pub(crate) async fn fixture_paged_worker_cohort(
     };
     let trace = raw.fixture_command_log_handle();
     let faults = raw.fixture_fault_handle();
-    if common_fault || prior_ip_debt {
+    let scale = matches!(automatic_members, Some(16 | 17 | 32 | 64));
+    if common_fault || prior_ip_debt || scale {
         raw.start_timing(Instant::now());
     }
     let timing = raw.fixture_timing_handle();
@@ -2820,7 +2885,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         .await;
         return;
     }
-    let mut writes = Vec::new();
+    let mut payloads = Vec::new();
     let mut originals = Vec::new();
     let mut producers = Vec::new();
     let member_count = automatic_members.unwrap_or(if paged { 17u8 } else { 16u8 });
@@ -2830,7 +2895,11 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .unwrap(),
     );
     for index in 0..member_count {
-        let size = if index == 0 { 32 << 20 } else { 8 << 20 };
+        let size = if index == 0 && !scale {
+            32 << 20
+        } else {
+            8 << 20
+        };
         let data = bytes::Bytes::from(vec![index; size]);
         let digest: [u8; 32] = Sha256::digest(&data).into();
         let spec = ActiveUploadSpec {
@@ -2861,49 +2930,59 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .await
                 .unwrap();
         }
-        let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
-        producers.push(std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    let mut data = data;
-                    let frames = std::iter::from_fn(move || {
-                        (!data.is_empty())
-                            .then(|| Ok::<_, std::io::Error>(data.split_to(65539.min(data.len()))))
-                    });
-                    crate::daemon::http::receive_stream(
-                        axum::body::Body::from_stream(futures_util::stream::iter(frames)),
-                        sender,
-                        size as u64,
-                        digest,
-                        Duration::from_secs(60),
-                    )
-                    .await
-                    .unwrap();
-                });
-        }));
-        // Ready cohort selection is the caller's job. No bodies wait behind
-        // the leader for missing input while the tape is moving.
-        body.prime_direct().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !body.ready_for(size as u64) {
-            assert!(Instant::now() < deadline, "direct prefix not ready");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        writes.push(QueuedWrite {
-            request: request.clone(),
-            queue: WriteArrival {
-                independent: true,
-                parent_plan_free: scheduled && automatic_members.is_none(),
-                at: Instant::now(),
-            },
-            body,
-            reply: mpsc::channel().0,
-        });
+        payloads.push((data, digest));
         originals.push((request, size, index));
     }
+    // Acquire real receive credits lazily. Refill only the windows released by
+    // the previous group, keeping the same drive, queue and guarded session.
+    let mut ready = originals
+        .iter()
+        .zip(payloads)
+        .map(|((request, size, _), (data, digest))| {
+            let size = *size;
+            let (body, sender) = WriteBody::stream_with_window(UploadWindow::acquire(0).unwrap());
+            producers.push(std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let mut data = data;
+                        let frames = std::iter::from_fn(move || {
+                            (!data.is_empty()).then(|| {
+                                Ok::<_, std::io::Error>(data.split_to(65539.min(data.len())))
+                            })
+                        });
+                        crate::daemon::http::receive_stream(
+                            axum::body::Body::from_stream(futures_util::stream::iter(frames)),
+                            sender,
+                            size as u64,
+                            digest,
+                            Duration::from_secs(60),
+                        )
+                        .await
+                        .unwrap();
+                    });
+            }));
+            // Ready cohort selection is the caller's job. No bodies wait behind
+            // the leader for missing input while the tape is moving.
+            body.prime_direct().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !body.ready_for(size as u64) {
+                assert!(Instant::now() < deadline, "direct prefix not ready");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            QueuedWrite {
+                request: request.clone(),
+                queue: WriteArrival {
+                    independent: true,
+                    parent_plan_free: scheduled && automatic_members.is_none(),
+                    at: Instant::now(),
+                },
+                body,
+                reply: mpsc::channel().0,
+            }
+        });
     // A new arrival on the same volume cannot be consumed or reserved while
     // the bounded original remains unsettled. No input has been supplied.
     let later_size = if range_group {
@@ -2963,33 +3042,83 @@ pub(crate) async fn fixture_paged_worker_cohort(
     let before = trace.lock().unwrap().len();
     let results = if scheduled {
         let (send, receive) = mpsc::channel();
-        for write in writes.split_off(1) {
-            send.send(ExecRequest::WriteLoadedDrive {
-                round: owner.claim.round,
-                epoch,
-                intent: Box::new(write.request),
-                body: write.body,
-                queue: write.queue,
-                reply: write.reply,
-            })
-            .unwrap();
-        }
         let mut state = crate::daemon::executor::write_queue::AdaptiveQueue::default();
-        let mut rolling = RollingWriteQueue::new(
-            &receive,
-            &mut state,
-            Default::default(),
-            (owner.claim.round, epoch),
-        );
-        assert_eq!(writes.len(), 1);
-        let result =
-            Box::pin(worker.write_group(&mut active, &permit, &mut writes, Some(&mut rolling)))
-                .await
+        let mut results = Vec::new();
+        let mut credits = 32;
+        for members in originals.chunks(17) {
+            for write in ready.by_ref().take(credits) {
+                send.send(ExecRequest::WriteLoadedDrive {
+                    round: owner.claim.round,
+                    epoch,
+                    intent: Box::new(write.request),
+                    body: write.body,
+                    queue: write.queue,
+                    reply: write.reply,
+                })
                 .unwrap();
-        assert!(state.is_empty());
+            }
+            let ExecRequest::WriteLoadedDrive {
+                intent,
+                body,
+                queue,
+                reply,
+                ..
+            } = receive.try_recv().unwrap()
+            else {
+                unreachable!()
+            };
+            let mut writes = vec![QueuedWrite {
+                request: *intent,
+                body,
+                queue,
+                reply,
+            }];
+            let mut rolling = RollingWriteQueue::new(
+                &receive,
+                &mut state,
+                worker.files.policy(),
+                (owner.claim.round, epoch),
+            );
+            let group =
+                Box::pin(worker.write_group(&mut active, &permit, &mut writes, Some(&mut rolling)))
+                    .await
+                    .unwrap();
+            assert_eq!(group.len(), members.len(), "{group:?}");
+            assert!(
+                writes
+                    .iter()
+                    .zip(members)
+                    .all(|(write, (request, _, _))| write.request == *request)
+            );
+            assert!(state.is_empty());
+            assert!(
+                group.iter().all(|result| matches!(result, Ok(1))),
+                "{group:?}"
+            );
+            credits = group.len();
+            results.extend(group);
+            if scale {
+                assert_paged_publication(
+                    &worker.control,
+                    &owner,
+                    epoch,
+                    pool,
+                    &originals[..results.len()],
+                    members,
+                )
+                .await;
+                if let Some((next, _, _)) = originals.get(results.len()) {
+                    assert_eq!(
+                        catalog.active_upload_progress(next, route).await.unwrap(),
+                        ActiveUploadProgress::Ready
+                    );
+                }
+            }
+        }
         assert!(receive.try_recv().is_err());
-        result
+        results
     } else {
+        let mut writes = ready.collect();
         Box::pin(worker.write_group(&mut active, &permit, &mut writes, None))
             .await
             .unwrap()
@@ -3018,26 +3147,46 @@ pub(crate) async fn fixture_paged_worker_cohort(
         commands.iter().filter(|&&op| op == opcode::WRITE_6).count(),
         usize::from(member_count) * 4
     );
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|&&op| op == opcode::WRITE_FILEMARKS_6)
-            .count(),
-        1
-    );
     assert!(!commands.contains(&opcode::WRITE_ATTRIBUTE));
-    let first = commands
-        .iter()
-        .position(|&op| op == opcode::WRITE_6)
-        .unwrap();
-    let last = commands
-        .iter()
-        .rposition(|&op| op == opcode::WRITE_6)
-        .unwrap();
-    assert!(commands[first..=last].iter().all(|op| !matches!(
-        *op,
-        opcode::PERSISTENT_RESERVE_IN | opcode::READ_POSITION | opcode::MODE_SELECT_10
-    )));
+    let mut barriers = commands.split(|&op| op == opcode::WRITE_FILEMARKS_6);
+    for members in originals.chunks(17) {
+        let group = barriers.next().unwrap();
+        assert_eq!(
+            group.iter().filter(|&&op| op == opcode::WRITE_6).count(),
+            members.len() * 4
+        );
+        let first = group.iter().position(|&op| op == opcode::WRITE_6).unwrap();
+        let last = group.iter().rposition(|&op| op == opcode::WRITE_6).unwrap();
+        assert!(group[first..=last].iter().all(|op| !matches!(
+            *op,
+            opcode::PERSISTENT_RESERVE_IN | opcode::READ_POSITION | opcode::MODE_SELECT_10
+        )));
+    }
+    assert_eq!(barriers.count(), 1, "one barrier per original group");
+    if scale {
+        let timing = timing.lock().unwrap();
+        let mut rows =
+            timing.as_ref().unwrap().1.iter().filter(|entry| {
+                matches!(entry.cdb[0], opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6)
+            });
+        for members in originals.chunks(17) {
+            for _ in 0..members.len() * 4 {
+                let write = rows.next().unwrap();
+                assert_eq!(write.cdb, crate::scsi::cdb::write_6(true, 4));
+                assert_eq!(write.status, Some(0));
+                assert_eq!(write.transferred_bytes, Some(2 << 20));
+            }
+            let barrier = rows.next().unwrap();
+            assert_eq!(barrier.cdb, crate::scsi::cdb::write_filemarks(0));
+            assert_eq!(barrier.status, Some(0));
+            eprintln!(
+                "v9 原组 {} 文件，{} 条 2 MiB 固定 WRITE 和一次 WFM0 均为 GOOD",
+                members.len(),
+                members.len() * 4
+            );
+        }
+        assert!(rows.next().is_none());
+    }
     for (request, _, _) in &originals {
         assert_eq!(
             catalog.active_upload_result(request, route).await.unwrap(),
@@ -3958,18 +4107,22 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     if paged {
         // Exercise the read path used by ReadLoadedDrive / HTTP before any
-        // physical index is written. Both ends of the marker's complete
-        // membership must resolve their exact version-one body layout.
+        // physical index is written. Scale cases read every member across
+        // all markers at its exact original version.
         use std::io::Read;
         let before_read = trace.lock().unwrap().len();
-        let mut read_members = vec![0, originals.len() - 1];
+        let mut read_members = if scale {
+            (0..originals.len()).collect()
+        } else {
+            vec![0, originals.len() - 1]
+        };
         if shared_group {
             read_members.push(17);
             if range_group {
                 read_members.extend([18, 19]);
             }
         }
-        if range_group {
+        if range_group && !scale {
             read_members.push(
                 originals
                     .iter()
@@ -4520,8 +4673,10 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     let mounted = LtfsVolume::mount(&active.device).unwrap();
     if shared_group && range_group {
-        // One common physical generation covers all four body cohorts.
         assert_eq!(originals.len(), 22);
+    }
+    if (shared_group && range_group) || scale {
+        // One common physical generation covers all body cohorts.
         for partition in [&mounted.recovery().dp, &mounted.recovery().ip] {
             let index = &partition.last_index.as_ref().unwrap().index;
             assert_eq!(index.generation, base.generation + 1);
