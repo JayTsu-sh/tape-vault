@@ -103,17 +103,25 @@ impl ManagedCatalog {
         route: ActiveLibraryRoute,
         id: Uuid,
     ) -> Result<Option<PoolRecord>> {
+        let tr = self.db.create_trx()?;
+        Self::active_pool_for_route_at(&tr, serial, route, id).await
+    }
+
+    pub(in crate::managed_catalog) async fn active_pool_for_route_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        id: Uuid,
+    ) -> Result<Option<PoolRecord>> {
         validate_physical_serial(serial)?;
         if id.is_nil() {
             return Err(CatalogError::Invalid("pool ID 不能为 nil"));
         }
-        let tr = self.db.create_trx()?;
-        let namespace =
-            routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
+        let namespace = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
         let Some(raw) = tr.get(&pool_key(namespace, id), false).await? else {
             return Ok(None);
         };
-        checked_pool(&tr, namespace, serial, decode_pool(id, &raw)?).await
+        checked_pool(tr, namespace, serial, decode_pool(id, &raw)?).await
     }
 
     /// Exact name-index lookup; no first-page scan or inferred alias.

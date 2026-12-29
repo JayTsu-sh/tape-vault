@@ -2475,19 +2475,28 @@ impl ManagedCatalog {
             {
                 return Err(catalog(CatalogError::Corrupt("原延迟正文组已有封存记录")));
             }
-            for member in members {
-                member
-                    .evidence
-                    .require_registration_at(&tr)
+            // Bound outstanding reads and consume errors in original member
+            // order. Nothing is staged or sent to the drive until all pass.
+            {
+                use futures_util::{StreamExt, TryStreamExt, stream};
+                let tx = &tr;
+                stream::iter(members.iter())
+                    .map(|member| async move {
+                        let evidence = &member.evidence;
+                        let (current, saved) = tokio::join!(
+                            evidence.require_registration_at(tx),
+                            IndexDebt::load_at(tx, &evidence.admission.original),
+                        );
+                        current?;
+                        if saved?.is_some() {
+                            return Err(CatalogError::Invalid("原正文组已有持久证明"));
+                        }
+                        Ok(())
+                    })
+                    .buffered(8)
+                    .try_for_each(|()| async { Ok(()) })
                     .await
                     .map_err(catalog)?;
-                if IndexDebt::load_at(&tr, &member.evidence.admission.original)
-                    .await
-                    .map_err(catalog)?
-                    .is_some()
-                {
-                    return Err(catalog(CatalogError::Invalid("原正文组已有持久证明")));
-                }
             }
             if first.evidence.admission.frontier_group && format != DeferredManifestFormat::Frontier
             {
