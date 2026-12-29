@@ -1594,6 +1594,9 @@ where
     Ok(total)
 }
 
+#[cfg(feature = "fdb")]
+mod dp_first;
+
 enum MountEvidence {
     Fresh,
     #[cfg(feature = "fdb")]
@@ -1831,6 +1834,15 @@ impl<'a> LtfsVolume<'a> {
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<Self> {
+        Self::mount_recovery_labels(device, reservation, false)
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(crate) fn mount_recovery_labels(
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        reservation: crate::scsi::reservation::ReservationKey,
+        require_pair: bool,
+    ) -> Result<Self> {
         let guarded_handle = device.qualify_guarded_lane()?;
         let _lane = guarded_handle
             .map(|id| device.pin_guarded_lane(Some(id)))
@@ -1851,7 +1863,14 @@ impl<'a> LtfsVolume<'a> {
             device,
             &probe,
             None,
-            MountEvidence::Fresh,
+            if require_pair {
+                // The subsequent scan starts on IP. Read DP first so this
+                // label check does not add an IP → DP → IP round trip.
+                let dp = read_data_label(&probe)?;
+                MountEvidence::ReadLabel(verify_label_pair(read_index_label(&probe)?, dp)?)
+            } else {
+                MountEvidence::Fresh
+            },
             &RecoveryBudget::default(),
             false,
             false,
@@ -1971,6 +1990,17 @@ impl<'a> LtfsVolume<'a> {
                 |entry| mount_chain.push(entry),
             )?
         };
+        Self::from_recovery_report(device, label, report, mount_chain, budget)
+    }
+
+    fn from_recovery_report(
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        label: LtfsLabel,
+        report: RecoveryReport,
+        mount_chain: Vec<recovery::IndexEvidence>,
+        budget: &RecoveryBudget,
+    ) -> Result<Self> {
+        let block_size = label.blocksize;
         if let Some(reason) = report.restricted_reason() {
             return Err(TapeError::RecoveryRestricted { reason });
         }
@@ -4445,13 +4475,27 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("IP 追平原 DP/IP 或目录不同"));
         }
-        let description = DeferredCheckpointDescription {
+        let description =
+            Self::ip_copy_description(&self.index, &self.label, base, original, source_proof)?;
+        self.require_exact_deferred_dp(&description)?;
+        Ok(description)
+    }
+
+    #[cfg(feature = "fdb")]
+    fn ip_copy_description(
+        index: &LtfsIndex,
+        label: &LtfsLabel,
+        base: CommittedIndexConstruct,
+        original: &DeferredIncrementalProof,
+        source_proof: [u8; 32],
+    ) -> Result<DeferredCheckpointDescription> {
+        Ok(DeferredCheckpointDescription {
             base,
             dp: base,
             ip_sha256: Sha256::digest(full_ip_xml(
-                &self.index,
-                self.label.index_partition,
-                self.label.data_partition,
+                index,
+                label.index_partition,
+                label.data_partition,
                 base.location.start_block,
             )?)
             .into(),
@@ -4461,12 +4505,10 @@ impl<'a> LtfsVolume<'a> {
                 .start_block
                 .checked_sub(1)
                 .ok_or(TapeError::ReadIntegrity("IP 追平原 DP 位置无效"))?,
-            update_time: self.index.update_time.clone(),
+            update_time: index.update_time.clone(),
             source_proof,
             after_view: original.materialized_sha256,
-        };
-        self.require_exact_deferred_dp(&description)?;
-        Ok(description)
+        })
     }
 
     #[cfg(feature = "fdb")]
@@ -4557,7 +4599,11 @@ impl<'a> LtfsVolume<'a> {
         let mut remounted = if retained_transport.is_some() {
             None
         } else {
-            Some(Self::mount_for_deferred_recovery(device, reservation)?)
+            Some(Self::mount_recovery_labels(
+                device,
+                reservation,
+                catchup.is_some(),
+            )?)
         };
         let observed = remounted.as_mut().unwrap_or(self);
         let expected_medium = observed.device.medium_change_token();
@@ -4660,28 +4706,13 @@ impl<'a> LtfsVolume<'a> {
                 ));
             }
             check_lane()?;
-            if let Err((stage, error)) = observed.write_ip_xml(&xml, true) {
-                observed.freeze_after_commit_failure(stage, &error);
-                return Err(TapeError::CommitFailed {
-                    stage: stage.into(),
-                    source: Box::new(error),
-                });
-            }
-            check_lane()?;
-            observed.drive.deferred_body_barrier()?;
-            check_lane()?;
-            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
-            if let Some(transport) = retained_transport {
-                // Both barriers and the new IP construct succeeded on the
-                // independently verified original lane. Read the exact IP/DP
-                // records and EODs rather than re-auditing the DP history.
-                let verified = observed.verify_fresh_deferred_ip_catchup(
-                    description,
-                    reservation,
-                    &xml,
-                    transport,
-                )?;
-                check_lane()?;
+            if let Some(verified) = observed.write_and_verify_ip_copy(
+                description,
+                reservation,
+                &xml,
+                retained_transport,
+                check_lane,
+            )? {
                 return Ok(verified);
             }
         } else if ip.construct_sha256 != description.ip_sha256 {
@@ -4696,6 +4727,41 @@ impl<'a> LtfsVolume<'a> {
         let verified = self.verify_deferred_full_checkpoint_on_media(description, reservation)?;
         check_lane()?;
         Ok(verified)
+    }
+
+    #[cfg(feature = "fdb")]
+    fn write_and_verify_ip_copy(
+        &mut self,
+        description: &DeferredCheckpointDescription,
+        reservation: crate::scsi::reservation::ReservationKey,
+        xml: &[u8],
+        retained_transport: Option<
+            &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
+        >,
+        check_lane: impl Fn() -> Result<()>,
+    ) -> Result<Option<VerifiedDeferredCheckpoint>> {
+        check_lane()?;
+        if let Err((stage, error)) = self.write_ip_xml(xml, true) {
+            self.freeze_after_commit_failure(stage, &error);
+            return Err(TapeError::CommitFailed {
+                stage: stage.into(),
+                source: Box::new(error),
+            });
+        }
+        check_lane()?;
+        self.drive.deferred_body_barrier()?;
+        check_lane()?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        if let Some(transport) = retained_transport {
+            // Both barriers and the new IP construct succeeded on the
+            // independently verified original lane. Read the exact IP/DP
+            // records and EODs rather than re-auditing the DP history.
+            let verified =
+                self.verify_fresh_deferred_ip_catchup(description, reservation, xml, transport)?;
+            check_lane()?;
+            return Ok(Some(verified));
+        }
+        Ok(None)
     }
 
     /// Finalize a newly written IP Full with positive physical readback. The
@@ -4868,12 +4934,32 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         append_end: Option<&SharedBodyEnd>,
     ) -> Result<()> {
+        Self::verify_index_on_device(
+            self.device,
+            self.block_size,
+            partition,
+            candidate,
+            reservation,
+            append_end,
+        )
+    }
+
+    #[cfg(feature = "fdb")]
+    fn verify_index_on_device(
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        block_size: u32,
+        partition: u8,
+        candidate: &recovery::IndexCandidate,
+        reservation: crate::scsi::reservation::ReservationKey,
+        append_end: Option<&SharedBodyEnd>,
+    ) -> Result<()> {
+        let drive = TapeDrive::new(device);
         let start = candidate
             .start_block
             .checked_sub(1)
             .ok_or(TapeError::ReadIntegrity("延迟索引起始文件标记无效"))?;
         if let Some(witness) = append_end {
-            witness.check(self.device)?;
+            witness.check(device)?;
             if partition != 1
                 || witness.reservation != reservation
                 || candidate.end_block.checked_add(1) != Some(witness.end_block)
@@ -4881,19 +4967,19 @@ impl<'a> LtfsVolume<'a> {
                 return Err(TapeError::ReadIntegrity("延迟 DP 新检查点原追加末块不同"));
             }
         }
-        let medium = self.device.medium_change_token();
-        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
-        self.drive.deferred_locate(partition, Some(start))?;
-        self.drive.deferred_position(partition, start)?;
-        let mut buffer = vec![0u8; self.block_size as usize];
-        if self.drive.deferred_read_index_record(&mut buffer)? != 0 {
+        let medium = device.medium_change_token();
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
+        drive.deferred_locate(partition, Some(start))?;
+        drive.deferred_position(partition, start)?;
+        let mut buffer = vec![0u8; block_size as usize];
+        if drive.deferred_read_index_record(&mut buffer)? != 0 {
             return Err(TapeError::ReadIntegrity("延迟索引起始文件标记不同"));
         }
         let mut sha = Sha256::new();
         let mut total = 0usize;
         for block in candidate.start_block..candidate.end_block {
-            self.drive.deferred_position(partition, block)?;
-            let n = self.drive.deferred_read_index_record(&mut buffer)?;
+            drive.deferred_position(partition, block)?;
+            let n = drive.deferred_read_index_record(&mut buffer)?;
             if n == 0 || (block + 1 != candidate.end_block && n != buffer.len()) {
                 return Err(TapeError::ReadIntegrity("延迟索引记录边界不同"));
             }
@@ -4905,10 +4991,9 @@ impl<'a> LtfsVolume<'a> {
             }
             sha.update(&buffer[..n]);
         }
-        self.drive
-            .deferred_position(partition, candidate.end_block)?;
+        drive.deferred_position(partition, candidate.end_block)?;
         if total == 0
-            || self.drive.deferred_read_index_record(&mut buffer)? != 0
+            || drive.deferred_read_index_record(&mut buffer)? != 0
             || <[u8; 32]>::from(sha.finalize()) != candidate.construct_sha256
         {
             return Err(TapeError::ReadIntegrity("延迟索引实际构造不同"));
@@ -4917,16 +5002,16 @@ impl<'a> LtfsVolume<'a> {
             .end_block
             .checked_add(1)
             .ok_or(TapeError::ReadIntegrity("延迟索引尾部溢出"))?;
-        self.drive.deferred_position(partition, end)?;
+        drive.deferred_position(partition, end)?;
         if append_end.is_none() {
-            self.drive.deferred_locate(partition, None)?;
-            self.drive.deferred_position(partition, end)?;
+            drive.deferred_locate(partition, None)?;
+            drive.deferred_position(partition, end)?;
         }
-        let epoch = self.device.session_epoch();
-        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        let epoch = device.session_epoch();
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
         if epoch.is_none()
-            || self.device.session_epoch() != epoch
-            || self.device.medium_change_token() != medium
+            || device.session_epoch() != epoch
+            || device.medium_change_token() != medium
         {
             return Err(TapeError::ReadIntegrity("延迟索引核验期间设备状态改变"));
         }
@@ -9085,7 +9170,21 @@ pub fn read_label_only(device: &dyn crate::scsi::transport::ScsiTransport) -> Re
 pub(crate) fn read_label_pair(
     device: &dyn crate::scsi::transport::ScsiTransport,
 ) -> Result<LtfsLabel> {
-    let drive = TapeDrive::new(device);
+    verify_label_pair(read_index_label(device)?, read_data_label(device)?)
+}
+
+#[cfg(feature = "fdb")]
+fn read_data_label(device: &dyn crate::scsi::transport::ScsiTransport) -> Result<LtfsLabel> {
+    LtfsLabel::parse(&read_single_block(
+        &TapeDrive::new(device),
+        1,
+        LABEL_BLOCK,
+        64 << 10,
+    )?)
+}
+
+#[cfg(feature = "fdb")]
+fn read_index_label(device: &dyn crate::scsi::transport::ScsiTransport) -> Result<LtfsLabel> {
     let first = read_label_only(device)?;
     if first.location != crate::ltfs::label::PART_INDEX
         || first.index_partition != crate::ltfs::label::PART_INDEX
@@ -9093,8 +9192,11 @@ pub(crate) fn read_label_pair(
     {
         return Err(TapeError::Ltfs("原卷标签分区映射不是 LTFS a/b 布局".into()));
     }
-    let bytes = read_single_block(&drive, 1, LABEL_BLOCK, 64 << 10)?;
-    let mut second = LtfsLabel::parse(&bytes)?;
+    Ok(first)
+}
+
+#[cfg(feature = "fdb")]
+fn verify_label_pair(first: LtfsLabel, mut second: LtfsLabel) -> Result<LtfsLabel> {
     if second.location != crate::ltfs::label::PART_DATA {
         return Err(TapeError::Ltfs("原数据分区标签 location 无效".into()));
     }

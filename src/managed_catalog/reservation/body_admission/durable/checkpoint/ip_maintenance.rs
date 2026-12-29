@@ -636,6 +636,16 @@ struct RetainedIpCatchupScope<'a, 'device> {
     dp_eod: u64,
 }
 
+#[derive(Clone, Copy)]
+struct MaintenanceRequest<'a> {
+    serial: &'a str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume_id: Uuid,
+    reservation: ReservationKey,
+    context: &'a Context,
+}
+
 impl ManagedCatalog {
     /// An ordinary loaded-drive restart may preserve settled DP Full debt.
     /// A previously sealed maintenance operation still follows its recovery path.
@@ -1157,11 +1167,9 @@ impl ManagedCatalog {
                         super::super::super::shared_records::SharedCheckpointTransport::new(
                             device,
                         )?;
-                    let mounted = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
                     if !admit() {
                         return Ok(None);
                     }
-                    transport.permit_mutations()?;
                     return Box::pin(self.checkpoint_deferred_maintenance_inner(
                         serial,
                         route,
@@ -1179,7 +1187,7 @@ impl ManagedCatalog {
                             plan_sha: context.source_proof,
                             dp_eod,
                         }),
-                        Some(mounted),
+                        None,
                     ))
                     .await;
                 }
@@ -1209,9 +1217,50 @@ impl ManagedCatalog {
         if context.stored.is_none() && !admit() {
             return Ok(None);
         }
+        let request = MaintenanceRequest {
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            context: &context,
+        };
+        if let Some(scope) = strict_scope.filter(|scope| scope.origin.is_none()) {
+            let lane = scope.transport;
+            if let Some(prepared) = LtfsVolume::prepare_dp_first(
+                lane,
+                reservation,
+                committed(context.base),
+                scope.dp_eod,
+                &context.original,
+                context.source_proof,
+            )? {
+                let Some((plan, recorded)) = self
+                    .seal_ip_copy(request, strict_scope, admit, prepared.description().clone())
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let (volume, receipt) = prepared.commit(
+                    &recorded,
+                    || lane.permit_recovery_body_barrier(),
+                    || lane.permit_mutations(),
+                )?;
+                return self
+                    .settle_maintenance(request, strict_scope, volume, plan, receipt)
+                    .await;
+            }
+            lane.permit_mutations()?;
+        }
         let mut volume = match verified_mount {
             Some(mounted) => mounted,
-            None => LtfsVolume::mount_for_deferred_recovery(device, reservation)?,
+            // Never bypass a conflicting DP label just because a fresh
+            // attempt sealed its plan before reaching the original IP.
+            None => LtfsVolume::mount_recovery_labels(
+                device,
+                reservation,
+                context.origin.is_none() && !context.base.incremental && force_ip,
+            )?,
         };
         let current = volume.verified_deferred_recovery_index_construct()?;
         if let Some(scope) = strict_scope {
@@ -1280,74 +1329,17 @@ impl ManagedCatalog {
                 context.source_proof,
                 retained_scope.map(|scope| scope.transport),
             )?;
-            let plan = MaintenancePlan {
-                operation: Uuid::new_v4(),
-                namespace: context.namespace,
-                scan: context.scan,
-                file_count: context.file_count,
-                description: prepared.description().clone(),
+            let Some((plan, recorded)) = self
+                .seal_ip_copy(
+                    request,
+                    retained_scope,
+                    admit,
+                    prepared.description().clone(),
+                )
+                .await?
+            else {
+                return Ok(None);
             };
-            let raw = plan.encode().map_err(catalog)?;
-            {
-                let tr = self
-                    .db
-                    .create_trx()
-                    .map_err(CatalogError::from)
-                    .map_err(catalog)?;
-                let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
-                    .await
-                    .map_err(catalog)?;
-                if fresh.as_ref() != Some(&context) {
-                    return Err(catalog(CatalogError::Incomplete));
-                }
-                require_quiet(&tr, &context).await.map_err(catalog)?;
-                if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
-                    if ordinary_ip_retained_eod_at(&tr, &context, epoch)
-                        .await
-                        .map_err(catalog)?
-                        != Some(scope.dp_eod)
-                    {
-                        return Err(catalog(CatalogError::Incomplete));
-                    }
-                    scope.transport.check()?;
-                }
-                if !admit() {
-                    return Ok(None);
-                }
-                tr.set(&active_volume::deferred_maintenance_key(volume_id), &raw);
-                tr.commit()
-                    .await
-                    .map_err(foundationdb::FdbError::from)
-                    .map_err(CatalogError::from)
-                    .map_err(catalog)?;
-            }
-            let recorded = RecordedDeferredCheckpoint {
-                description: plan.description.clone(),
-                reservation,
-            };
-            if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
-                let tr = self
-                    .db
-                    .create_trx()
-                    .map_err(CatalogError::from)
-                    .map_err(catalog)?;
-                let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
-                    .await
-                    .map_err(catalog)?
-                    .ok_or_else(|| catalog(CatalogError::Incomplete))?;
-                let mut expected = context.clone();
-                expected.stored = Some(plan.clone());
-                if fresh != expected
-                    || ordinary_ip_retained_eod_at(&tr, &fresh, epoch)
-                        .await
-                        .map_err(catalog)?
-                        != Some(scope.dp_eod)
-                {
-                    return Err(catalog(CatalogError::Incomplete));
-                }
-                require_quiet(&tr, &fresh).await.map_err(catalog)?;
-                scope.transport.check()?;
-            }
             let receipt = prepared.commit(&recorded)?;
             (plan, receipt)
         } else {
@@ -1414,6 +1406,114 @@ impl ManagedCatalog {
             let receipt = volume.commit_continuous_deferred_checkpoint(&sealed, true)?;
             (plan, receipt)
         };
+        self.settle_maintenance(request, strict_scope, volume, plan, receipt)
+            .await
+    }
+
+    async fn seal_ip_copy(
+        &self,
+        request: MaintenanceRequest<'_>,
+        retained_scope: Option<RetainedIpCatchupScope<'_, '_>>,
+        admit: &mut dyn FnMut() -> bool,
+        description: DeferredCheckpointDescription,
+    ) -> crate::error::Result<Option<(MaintenancePlan, RecordedDeferredCheckpoint)>> {
+        let MaintenanceRequest {
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            context,
+        } = request;
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
+        let plan = MaintenancePlan {
+            operation: Uuid::new_v4(),
+            namespace: context.namespace,
+            scan: context.scan,
+            file_count: context.file_count,
+            description,
+        };
+        let raw = plan.encode().map_err(catalog)?;
+        {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                .await
+                .map_err(catalog)?;
+            if fresh.as_ref() != Some(context) {
+                return Err(catalog(CatalogError::Incomplete));
+            }
+            require_quiet(&tr, context).await.map_err(catalog)?;
+            if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
+                if ordinary_ip_retained_eod_at(&tr, context, epoch)
+                    .await
+                    .map_err(catalog)?
+                    != Some(scope.dp_eod)
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                scope.transport.check()?;
+            }
+            if !admit() {
+                return Ok(None);
+            }
+            tr.set(&active_volume::deferred_maintenance_key(volume_id), &raw);
+            tr.commit()
+                .await
+                .map_err(foundationdb::FdbError::from)
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+        }
+        let recorded = RecordedDeferredCheckpoint {
+            description: plan.description.clone(),
+            reservation,
+        };
+        if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
+            let tr = self
+                .db
+                .create_trx()
+                .map_err(CatalogError::from)
+                .map_err(catalog)?;
+            let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                .await
+                .map_err(catalog)?
+                .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+            let mut expected = context.clone();
+            expected.stored = Some(plan.clone());
+            if fresh != expected
+                || ordinary_ip_retained_eod_at(&tr, &fresh, epoch)
+                    .await
+                    .map_err(catalog)?
+                    != Some(scope.dp_eod)
+            {
+                return Err(catalog(CatalogError::Incomplete));
+            }
+            require_quiet(&tr, &fresh).await.map_err(catalog)?;
+            scope.transport.check()?;
+        }
+        Ok(Some((plan, recorded)))
+    }
+
+    async fn settle_maintenance(
+        &self,
+        request: MaintenanceRequest<'_>,
+        strict_scope: Option<RetainedIpCatchupScope<'_, '_>>,
+        mut volume: LtfsVolume<'_>,
+        plan: MaintenancePlan,
+        receipt: VerifiedDeferredCheckpoint,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        let MaintenanceRequest {
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            context,
+        } = request;
+        let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         if receipt.description() != &plan.description
             || receipt.reservation() != reservation
             || receipt.file_count() != plan.file_count

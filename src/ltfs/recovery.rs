@@ -319,6 +319,7 @@ impl IndexConstruct {
 /// 一个记录大小的 BufRead；完整保留设备错误，XML 错误不能遮盖 SCSI 错误。
 struct ConstructReader<'a, 'd> {
     drive: &'a TapeDrive<'d>,
+    strict_partition: Option<u8>,
     buf: Vec<u8>,
     offset: usize,
     available: usize,
@@ -349,6 +350,7 @@ impl<'a, 'd> ConstructReader<'a, 'd> {
         }
         Ok(Self {
             drive,
+            strict_partition: None,
             buf: vec![0; block_size],
             offset: 0,
             available: 0,
@@ -361,12 +363,24 @@ impl<'a, 'd> ConstructReader<'a, 'd> {
             sha: Sha256::new(),
         })
     }
+
+    fn next_record(&mut self) -> Result<usize> {
+        let Some(partition) = self.strict_partition else {
+            return self.drive.read_block(&mut self.buf);
+        };
+        self.drive.deferred_position(partition, self.next)?;
+        let n = self.drive.deferred_read_index_record(&mut self.buf)?;
+        if n != 0 && self.available != 0 && self.available != self.buf.len() {
+            return Err(TapeError::ReadIntegrity("Full 索引中间记录过短"));
+        }
+        Ok(n)
+    }
 }
 
 impl BufRead for ConstructReader<'_, '_> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         if self.offset == self.available && !self.done {
-            match self.drive.read_block(&mut self.buf) {
+            match self.next_record() {
                 Ok(0) => {
                     self.next += 1;
                     self.ended = true;
@@ -501,7 +515,16 @@ fn read_with_prefix(
     prefix_limit: usize,
 ) -> Result<(IndexConstruct, bool, u64)> {
     drive.locate(partition, start, true)?;
-    let mut reader = ConstructReader::new(drive, start, block_size, max_bytes)?;
+    parse_construct(
+        ConstructReader::new(drive, start, block_size, max_bytes)?,
+        prefix_limit,
+    )
+}
+
+fn parse_construct(
+    mut reader: ConstructReader<'_, '_>,
+    prefix_limit: usize,
+) -> Result<(IndexConstruct, bool, u64)> {
     // 前缀可跨短记录，解析时将这些字节接回流的开头。
     let mut prefix = Vec::new();
     while prefix.len() < prefix_limit {
@@ -2045,14 +2068,9 @@ fn recover_inner(
     // - 没有 IP 数据时，IP 自身的尾部状态不影响追加安全，只要 DP 末索引完整可作视图。
     //   典型情形：上次提交在 IP 阶段失败，IP 只剩开头文件标记。
     let index_partition = label.index_partition;
-    let mut ip_has_data = false;
-    if let Some(view) = report.view() {
-        view.index.walk_files(|_, f| {
-            if f.extents.iter().any(|e| e.partition == index_partition) {
-                ip_has_data = true;
-            }
-        });
-    }
+    let ip_has_data = report
+        .view()
+        .is_some_and(|view| references_ip_data(&view.index, index_partition));
     if ip_has_data {
         report
             .notes
@@ -2187,4 +2205,132 @@ mod candidate_tests {
         copy.unknown_elements.push("extension".into());
         assert!(!same_full_view(&original, &copy));
     }
+}
+
+/// Point lookup for a managed Full head. FDB supplies the expected identity,
+/// not a substitute for the actual XML, closing filemark or physical EOD.
+/// Read the opening mark, every record and the closing mark once on the strict lane.
+#[cfg(feature = "fdb")]
+pub(super) fn read_managed_full_head(
+    drive: &TapeDrive<'_>,
+    label: &LtfsLabel,
+    expected: super::volume::CommittedIndexConstruct,
+    vci: &VolumeCoherencyInfo,
+) -> Result<PartitionScan> {
+    let start = expected.location.start_block;
+    let partition = if expected.location.partition == label.data_partition {
+        1
+    } else if expected.location.partition == label.index_partition {
+        0
+    } else {
+        return Err(TapeError::ReadIntegrity("受管索引分区不同"));
+    };
+    if expected.incremental
+        || expected.volume_uuid != label.volume_uuid
+        || vci.volume_uuid != label.volume_uuid
+        || vci.block != start
+        || vci.generation != expected.generation
+        || start > u32::MAX as u64
+        || start < super::volume::FIRST_INDEX_BLOCK
+    {
+        return Err(TapeError::ReadIntegrity("受管 Full 的卷、代次或位置不同"));
+    }
+    let mut reader = ConstructReader::new(
+        drive,
+        start,
+        label.blocksize as usize,
+        RecoveryBudget::default().max_index_bytes,
+    )?;
+    reader.strict_partition = Some(partition);
+    drive.deferred_locate(partition, Some(start - 1))?;
+    drive.deferred_position(partition, start - 1)?;
+    if drive.deferred_read_index_record(&mut reader.buf)? != 0 {
+        return Err(TapeError::ReadIntegrity("受管 Full 缺少起始文件标记"));
+    }
+    let (bytes, ended, eod) = parse_construct(reader, 512)?;
+    if !ended || eod <= start || bytes.sha256 != expected.sha256 {
+        return Err(TapeError::ReadIntegrity(
+            "受管 Full 的摘要或结束文件标记不同",
+        ));
+    }
+    let index = bytes.parse()?;
+    validate_candidate(&index, label, expected.location.partition, start)
+        .map_err(TapeError::Ltfs)?;
+    if index.incremental || index.generation != expected.generation {
+        return Err(TapeError::ReadIntegrity("受管原索引类型或代次不同"));
+    }
+    drive.deferred_position(partition, eod)?;
+    drive.deferred_locate(partition, None)?;
+    drive.deferred_position(partition, eod)?;
+    Ok(PartitionScan {
+        partition,
+        eod,
+        last_index: Some(IndexCandidate {
+            start_block: start,
+            end_block: eod - 1,
+            construct_sha256: expected.sha256,
+            index,
+        }),
+        tail: TailKind::Complete,
+        hint_used: true,
+        back_steps: 0,
+        budget_exhausted: false,
+        notes: vec![],
+    })
+}
+
+/// The caller has independently read the exact DP through its exclusive
+/// EOD before switching to IP. This proof is only for finishing that copy.
+#[cfg(feature = "fdb")]
+pub(super) fn verified_full_pair_for_ip(
+    dp: PartitionScan,
+    ip: PartitionScan,
+    hints: &[Option<VolumeCoherencyInfo>; 2],
+) -> Result<RecoveryReport> {
+    if !fresh_current_index(&dp, &ip, hints) {
+        return Err(TapeError::ReadIntegrity("原 DP/IP 构造不满足同代追平条件"));
+    }
+    let head = dp
+        .last_index
+        .as_ref()
+        .ok_or(TapeError::ReadIntegrity("缺少原 DP Full"))?;
+    let previous = ip
+        .last_index
+        .as_ref()
+        .ok_or(TapeError::ReadIntegrity("缺少原 IP Full"))?;
+    if head.index.incremental
+        || previous.index.generation >= head.index.generation
+        || head.end_block.checked_add(1) != Some(dp.eod)
+        || previous.end_block.checked_add(1) != Some(ip.eod)
+        || references_ip_data(&head.index, previous.index.self_location.partition)
+    {
+        return Err(TapeError::ReadIntegrity(
+            "同代追平原双分区索引或卷尾无法确认",
+        ));
+    }
+    Ok(RecoveryReport {
+        last_dp_full_time: Some(head.index.update_time.clone()),
+        append_position: Some(dp.eod),
+        dp,
+        ip,
+        chain_ok: true,
+        history_checked: false,
+        chain_depth: 0,
+        incremental_depth: 0,
+        chain_truncated_by_budget: false,
+        ip_debt: true,
+        append_ok: true,
+        notes: vec![],
+    })
+}
+
+pub(super) fn references_ip_data(index: &LtfsIndex, partition: char) -> bool {
+    let mut found = false;
+    index.walk_files(|_, file| {
+        found |= file
+            .extents
+            .iter()
+            .any(|extent| extent.partition == partition)
+    });
+    found
 }
