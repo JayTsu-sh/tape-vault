@@ -634,6 +634,11 @@ impl ScsiTransport for GuardedTransport {
     fn medium_change_token(&self) -> Option<[u8; 32]> {
         self.inner.medium_change_token()
     }
+    #[cfg(feature = "fdb")]
+    fn exclude_home_interference(&self) -> Result<Option<Box<dyn Send + Sync>>> {
+        self.inner.exclude_home_interference()
+    }
+
     fn supports_single_medium_mutation(&self) -> bool {
         self.inner.supports_single_medium_mutation()
     }

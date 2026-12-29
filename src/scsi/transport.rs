@@ -97,6 +97,7 @@ macro_rules! forward_fc_path {
         fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
         fn guarded_handle_id(&self)->Option<uuid::Uuid>{self.$($field)+.guarded_handle_id()}
         fn has_sg_session_epoch(&self)->bool{self.$($field)+.has_sg_session_epoch()}
+        fn exclude_home_interference(&self)->$crate::error::Result<Option<Box<dyn Send + Sync>>>{self.$($field)+.exclude_home_interference()}
         fn qualify_guarded_lane(&self)->$crate::error::Result<Option<uuid::Uuid>>{self.$($field)+.qualify_guarded_lane()}
         fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>)->$crate::error::Result<$crate::scsi::transport::GuardedLaneScope<'_>>{self.$($field)+.pin_guarded_lane(expected)}
     };
@@ -250,6 +251,17 @@ pub trait ScsiTransport {
     /// within the managed, pinned execution lane and strict command checks.
     fn has_sg_session_epoch(&self) -> bool {
         false
+    }
+
+    /// An owned drive-wide exclusion for home return. Until drop, even
+    /// independent opens on the same initiator must not be able to move the
+    /// tape or change its contents. A PR or dispatcher pin alone is weaker.
+    /// An intervening PR OUT must revoke the proof. Check the original
+    /// reservation and continuous device evidence atomically at UNLOAD.
+    /// Unsupported transports must retain the full DP readback.
+    #[cfg(feature = "fdb")]
+    fn exclude_home_interference(&self) -> Result<Option<Box<dyn Send + Sync>>> {
+        Ok(None)
     }
 
     /// Whether the transport provides the global token mutation attestation.

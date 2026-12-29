@@ -48,7 +48,7 @@ mod validate;
 mod checkpoint_read;
 mod writing;
 #[cfg(all(test, feature = "fdb"))]
-pub(crate) use writing::{AfterDp, ReadHopFixture, fixture_paged_worker_cohort};
+pub(crate) use writing::{AfterDp, IpCatchupFixture, ReadHopFixture, fixture_paged_worker_cohort};
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {

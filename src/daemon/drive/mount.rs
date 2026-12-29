@@ -222,6 +222,19 @@ impl Worker {
         writer: Option<u64>,
         mount: Option<RecallMount>,
     ) -> Result<Option<crate::managed_catalog::ActiveIndexIdentity>> {
+        self.verify_unload_for(active, permit, volume, writer, mount, None)
+            .await
+    }
+
+    pub(super) async fn verify_unload_for(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        volume: Uuid,
+        writer: Option<u64>,
+        mount: Option<RecallMount>,
+        home: Option<&mut crate::ltfs::volume::HomeUnload>,
+    ) -> Result<Option<crate::managed_catalog::ActiveIndexIdentity>> {
         if active
             .owner
             .as_ref()
@@ -233,7 +246,7 @@ impl Worker {
         let checked = async {
             match writer {
                 Some(epoch) if active.writer == Some(epoch) => self
-                    .verify_writer_boundary(active, permit, epoch, volume)
+                    .verify_writer_boundary(active, permit, epoch, volume, home)
                     .await
                     .map(Some),
                 Some(_) => Err(unavailable("写驱尚未恢复原会话")),

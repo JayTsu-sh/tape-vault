@@ -140,6 +140,7 @@ impl<'a> PendingIpRead<'a> {
     pub(crate) fn commit(
         self,
         recorded: &RecordedDeferredCheckpoint,
+        home: Option<&mut HomeUnload>,
         permit_barrier: impl FnOnce() -> Result<()>,
         permit_overwrite: impl FnOnce() -> Result<()>,
     ) -> Result<(LtfsVolume<'a>, VerifiedDeferredCheckpoint)> {
@@ -208,7 +209,7 @@ impl<'a> PendingIpRead<'a> {
         }
         permit_overwrite()?;
         let receipt = volume
-            .write_and_verify_ip_copy(&self.description, key, &xml, Some(lane), || {
+            .write_and_verify_ip_copy(&self.description, key, &xml, Some(lane), home, || {
                 lane.check_retained_mount_lane(lane)
             })?
             .ok_or(TapeError::ReadIntegrity("缺少同代追平物理回执"))?;

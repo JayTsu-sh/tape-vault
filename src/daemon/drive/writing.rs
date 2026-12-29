@@ -594,14 +594,23 @@ impl Worker {
         permit: &Permission,
         epoch: u64,
         id: uuid::Uuid,
+        mut home: Option<&mut crate::ltfs::volume::HomeUnload>,
     ) -> Result<ActiveIndexIdentity> {
-        #[cfg(feature = "fdb")]
-        let boundary =
-            Box::pin(self.checkpoint_ip_maintenance_boundary(active, permit, true, || true))
-                .await?
-                .filter(|proof| proof.matches(active, epoch, id, proof.session));
-        #[cfg(not(feature = "fdb"))]
-        let _ = permit;
+        let boundary = Box::pin(self.checkpoint_ip_maintenance_boundary(
+            active,
+            permit,
+            true,
+            || true,
+            home.as_deref_mut(),
+        ))
+        .await?
+        .filter(|proof| proof.matches(active, epoch, id, proof.session));
+        if home
+            .as_ref()
+            .is_some_and(|h| h.retained() && boundary.is_none())
+        {
+            return Err(unavailable("原归槽检查点的设备连续性已失效"));
+        }
         active.session = None;
         active.read_session = None;
         active.recalled_label = None;
@@ -641,13 +650,25 @@ impl Worker {
                     return Err(unavailable("归槽前原检查点执行通道已改变"));
                 }
                 let drive = TapeDrive::new(&checked);
-                drive.deferred_locate(1, None)?;
-                let session = proof
-                    .session
-                    .checked_add(1)
-                    .ok_or_else(|| unavailable("归槽前设备会话代次溢出"))?;
-                let eod = drive.read_known_position()?.block_number;
-                drive.deferred_position(1, eod)?;
+                let (session, eod) = if let Some(dp_eod) = home
+                    .as_ref()
+                    .map(|h| h.check(&checked, proof.index, key))
+                    .transpose()?
+                    .flatten()
+                {
+                    // READ POSITION confirmed the actual IP end. Only the
+                    // earlier physical DP end belongs in the FDB comparison.
+                    (proof.session, dp_eod)
+                } else {
+                    drive.deferred_locate(1, None)?;
+                    let session = proof
+                        .session
+                        .checked_add(1)
+                        .ok_or_else(|| unavailable("归槽前设备会话代次溢出"))?;
+                    let eod = drive.read_known_position()?.block_number;
+                    drive.deferred_position(1, eod)?;
+                    (session, eod)
+                };
                 control
                     .catalog
                     .verify_settled_writer_boundary(
@@ -953,7 +974,7 @@ impl Worker {
         force: bool,
         admit: impl FnMut() -> bool,
     ) -> Result<()> {
-        self.checkpoint_ip_maintenance_boundary(active, permit, force, admit)
+        self.checkpoint_ip_maintenance_boundary(active, permit, force, admit, None)
             .await
             .map(|_| ())
     }
@@ -965,6 +986,7 @@ impl Worker {
         permit: &Permission,
         force: bool,
         mut admit: impl FnMut() -> bool,
+        home: Option<&mut crate::ltfs::volume::HomeUnload>,
     ) -> Result<Option<CompletedCheckpointBoundary>> {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(None);
@@ -1062,19 +1084,16 @@ impl Worker {
                 ))
                 .await
             } else {
-                Box::pin(
-                    control
-                        .catalog
-                        .checkpoint_deferred_ip_maintenance_with_admission(
-                            &control.serial,
-                            control.route,
-                            epoch,
-                            owner.volume,
-                            key,
-                            &checked,
-                            admit,
-                        ),
-                )
+                Box::pin(control.catalog.checkpoint_ip_at_boundary(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                    key,
+                    &checked,
+                    admit,
+                    home,
+                ))
                 .await
             };
             if !deferred_before_mount {
@@ -2650,6 +2669,42 @@ impl Worker {
 
 #[cfg(all(test, feature = "fdb"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpCatchupFixture {
+    Ordinary,
+    SharedVciFault,
+    Home,
+    HomeSg,
+    HomeSgLateOverwrite,
+    HomeSgColdLateOverwrite,
+    HomeSgMissingVcr,
+    HomeConflict,
+    HomeDispatchConflict,
+    HomeDispatchUnknown,
+    HomeDispatchLost,
+    HomeMoved,
+    HomeLostReply,
+}
+
+#[cfg(all(test, feature = "fdb"))]
+impl IpCatchupFixture {
+    pub(crate) fn sg_return_fault(self) -> bool {
+        matches!(
+            self,
+            Self::HomeSgLateOverwrite | Self::HomeSgColdLateOverwrite | Self::HomeSgMissingVcr
+        )
+    }
+
+    pub(crate) fn sg_epoch(self) -> bool {
+        self == Self::HomeSg || self.sg_return_fault()
+    }
+
+    fn home(self) -> bool {
+        !matches!(self, Self::Ordinary | Self::SharedVciFault)
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AfterDp {
     Current,
     Sibling,
@@ -2695,7 +2750,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     prior_ip_debt: bool,
     sg_epoch: bool,
     read_hop: Option<ReadHopFixture>,
-    ip_catchup_fault: bool,
+    ip_catchup: IpCatchupFixture,
     automatic_members: Option<u8>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
@@ -2708,7 +2763,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     let serial = control.serial.clone();
     let route = control.route;
     let raw = library.drive_as(0, u32::from(owner.claim.node));
-    let raw = if sg_epoch {
+    let mut raw = if sg_epoch {
         raw.fixture_sg_epoch()
     } else {
         raw
@@ -2719,6 +2774,98 @@ pub(crate) async fn fixture_paged_worker_cohort(
         raw.start_timing(Instant::now());
     }
     let timing = raw.fixture_timing_handle();
+    let sg_return_fault = ip_catchup.sg_return_fault();
+    let force_cold = Arc::new(AtomicBool::new(false));
+    let injected = Arc::new(AtomicBool::new(false));
+    let probe = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    if ip_catchup == IpCatchupFixture::Home {
+        let other = library.drive_as(0, u32::from(owner.claim.node));
+        let state = Arc::clone(&probe);
+        raw.before_command = Some(Box::new(move |cdb| {
+            if state.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let bit = match cdb[0] {
+                opcode::WRITE_FILEMARKS_6 if cdb[4] == 1 => 2,
+                opcode::LOAD_UNLOAD if cdb[4] == 0 => 4,
+                _ => return,
+            };
+            assert!(matches!(
+                TapeDrive::new(&other).deferred_locate(1, None),
+                Err(TapeError::Busy { .. })
+            ));
+            state.fetch_or(bit, Ordering::AcqRel);
+        }));
+    }
+    if sg_return_fault {
+        let cold = Arc::clone(&force_cold);
+        let changed = Arc::clone(&injected);
+        let inject = Arc::clone(&faults);
+        let observed = Arc::clone(&timing);
+        let other = library.drive_as(0, u32::from(owner.claim.node));
+        raw.before_command = Some(Box::new(move |cdb| {
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+            if cdb[0] == opcode::READ_ATTRIBUTE
+                && cdb[8..10] == crate::ltfs::mam::ATTR_VCR.to_be_bytes()
+                && cold.swap(false, Ordering::AcqRel)
+            {
+                // No baseline at lane selection. The later VCI repair
+                // obtains a valid VCR during full remount verification.
+                inject.lock().unwrap().push(Fault {
+                    opcode: opcode::READ_ATTRIBUTE,
+                    action: FaultAction::GoodShort(4),
+                    after: 0,
+                    remaining: 1,
+                });
+                return;
+            }
+            // Intervene on return to DP after VCI repair and IP readback.
+            // Match the semantic boundary rather than a fixed CDB count.
+            if cdb[0] != opcode::LOCATE_16 || cdb[3] != 1 || changed.load(Ordering::Acquire) {
+                return;
+            }
+            let after_ip = observed.lock().unwrap().as_ref().is_some_and(|(_, trace)| {
+                trace
+                    .iter()
+                    .rposition(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE && cmd.cdb[7] == 1)
+                    .is_some_and(|last| {
+                        let tail = &trace[last + 1..];
+                        // The full remount reads DP first. Do not corrupt IP
+                        // until its own reread and EOD check have completed.
+                        let mut seeks = tail.iter().filter(|cmd| cmd.cdb[0] == opcode::LOCATE_16);
+                        let first = seeks.next();
+                        if !seeks.next_back().is_some_and(|cmd| cmd.cdb[3] == 0) {
+                            return false;
+                        }
+                        assert_eq!(
+                            first.unwrap().cdb[3],
+                            u8::from(ip_catchup == IpCatchupFixture::HomeSgColdLateOverwrite)
+                        );
+                        tail.iter().any(|cmd| cmd.cdb[0] == opcode::READ_6)
+                    })
+            });
+            if !after_ip {
+                return;
+            }
+            if ip_catchup == IpCatchupFixture::HomeSgMissingVcr {
+                // A complete empty attribute list does not supply a VCR.
+                inject.lock().unwrap().push(Fault {
+                    opcode: opcode::READ_ATTRIBUTE,
+                    action: FaultAction::GoodShort(4),
+                    after: 0,
+                    remaining: 1,
+                });
+            } else {
+                // A separate open by this initiator shares its PR.
+                let tape = TapeDrive::new(&other);
+                tape.deferred_locate(0, Some(crate::ltfs::volume::P0_INDEX_BLOCK))
+                    .unwrap();
+                tape.deferred_write_record(b"other index").unwrap();
+                tape.deferred_filemark(1, false).unwrap();
+            }
+            changed.store(true, Ordering::Release);
+        }));
+    }
     let permit = Arc::new(Permission::default());
     let deadline = Instant::now() + Duration::from_secs(300);
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
@@ -4328,6 +4475,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
     }
 
+    let ip_catchup_fault = ip_catchup == IpCatchupFixture::SharedVciFault;
     let ip_recovery_start = if ip_catchup_fault {
         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
         let key = owner.claim.reservation();
@@ -4512,6 +4660,305 @@ pub(crate) async fn fixture_paged_worker_cohort(
             entry.cdb[0],
             opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
         )));
+    } else if ip_catchup.home() {
+        let key = owner.claim.reservation();
+        let original_dp = library.cartridge(barcode).unwrap().partitions[1]
+            .objects
+            .clone();
+        let before = trace.lock().unwrap().len();
+        use crate::managed_catalog::{ManagementRequest, MoveLocation, MoveLocationKind, MovePlan};
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        use serde_json::json;
+        let changer = DeviceClaim {
+            node: 2,
+            round: 103,
+        };
+        catalog
+            .fence_test_changer(&serial, route, changer)
+            .await
+            .unwrap();
+        let assignment = catalog
+            .tape_assignment(&serial, barcode)
+            .await
+            .unwrap()
+            .unwrap();
+        let request = ManagementRequest::parse(json!({
+            "version":1,"library":serial,"namespace":route.route.namespace,"epoch":1,
+            "operation":uuid::Uuid::new_v4(),"change":{"kind":"media-move","pool": pool,
+            "volume":owner.volume,"revision":assignment.revision,"barcode":barcode,"destination":"homeslot"}
+        })).unwrap();
+        let robot = library.changer();
+        let map = crate::changer::commands::MediumChanger::new(&robot)
+            .load_address_map()
+            .unwrap()
+            .clone();
+        let plan = MovePlan {
+            version: 1,
+            barcode: barcode.into(),
+            captured_at: crate::ltfs::label::ltfs_time_now(),
+            source: MoveLocation {
+                address: map.dt_start,
+                kind: MoveLocationKind::Drive,
+                drive_serial: Some(owner.drive.clone()),
+            },
+            destination: MoveLocation {
+                address: map.storage_start,
+                kind: MoveLocationKind::Storage,
+                drive_serial: None,
+            },
+            home_address: Some(map.storage_start),
+            map,
+        };
+        catalog
+            .admit_changer_move(&serial, route, &request)
+            .await
+            .unwrap();
+        catalog
+            .prepare_changer_move(&serial, route, changer, &request, &plan)
+            .await
+            .unwrap();
+        if ip_catchup == IpCatchupFixture::HomeConflict {
+            faults.lock().unwrap().push(Fault {
+                opcode: opcode::WRITE_ATTRIBUTE,
+                action: FaultAction::InvalidateMediumEvidence,
+                after: 0,
+                remaining: 1,
+            });
+            assert!(
+                worker
+                    .verify_unload_for(
+                        &mut active,
+                        &permit,
+                        owner.volume,
+                        Some(epoch),
+                        None,
+                        Some(&mut crate::ltfs::volume::HomeUnload::default())
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                catalog
+                    .deferred_ip_maintenance_due(&serial, route, epoch, owner.volume, key, true)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                trace.lock().unwrap()[before..]
+                    .iter()
+                    .filter(|&&op| op == opcode::WRITE_6)
+                    .count(),
+                1
+            );
+        }
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        let moves = library.move_commands();
+        if sg_return_fault {
+            force_cold.store(
+                ip_catchup == IpCatchupFixture::HomeSgColdLateOverwrite,
+                Ordering::Release,
+            );
+            let result = worker.unload_for_move(&mut active, &permit).await;
+            assert!(injected.load(Ordering::Acquire));
+            assert!(
+                matches!(&result, Err(TapeError::OwnershipLost {detail,..}) if detail.contains("VCR")),
+                "SG must reject missing or stale VCR after returning to DP: {result:?}"
+            );
+            assert!(faults.lock().unwrap().is_empty());
+            assert!(active.suspended.is_some());
+            assert!(active.move_command.is_none());
+            assert!(!trace.lock().unwrap()[before..].contains(&opcode::LOAD_UNLOAD));
+            assert_eq!(moves, library.move_commands());
+            return;
+        }
+        if !matches!(
+            ip_catchup,
+            IpCatchupFixture::Home | IpCatchupFixture::HomeSg | IpCatchupFixture::HomeConflict
+        ) {
+            let result = worker
+                .unload_for_move_inner(&mut active, &permit, || {
+                    let action = match ip_catchup {
+                        IpCatchupFixture::HomeDispatchConflict => {
+                            FaultAction::InvalidateMediumEvidence
+                        }
+                        IpCatchupFixture::HomeDispatchUnknown => FaultAction::HostError(1),
+                        IpCatchupFixture::HomeDispatchLost => {
+                            permit.close(owner.claim.round);
+                            return Ok(());
+                        }
+                        IpCatchupFixture::HomeMoved => {
+                            let other = library.drive_as(0, u32::from(owner.claim.node));
+                            let original = other.medium_change_token();
+                            assert!(TapeDrive::new(&other).deferred_locate(1, None).is_err());
+                            // Unexpected physical drift still needs a final
+                            // position check even with exclusive dispatch.
+                            library.simulate_position_drift(0);
+                            assert_eq!(other.medium_change_token(), original);
+                            return Ok(());
+                        }
+                        IpCatchupFixture::HomeLostReply => {
+                            return Err(unavailable("模拟卸载准入提交后丢失答复"));
+                        }
+                        _ => unreachable!(),
+                    };
+                    faults.lock().unwrap().push(Fault {
+                        opcode: opcode::PERSISTENT_RESERVE_IN,
+                        action,
+                        after: 0,
+                        remaining: 1,
+                    });
+                    Ok(())
+                })
+                .await;
+            assert!(
+                result.is_err(),
+                "invalid evidence must stop before UNLOAD, got {result:?}"
+            );
+            assert!(faults.lock().unwrap().is_empty());
+            assert!(active.move_command.is_none());
+            let pending = catalog
+                .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending.request.operation(), request.operation());
+            assert!(!pending.settled);
+            let original = pending.unload_command.unwrap();
+            let _ = worker.unload_for_move(&mut active, &permit).await;
+            let retry = catalog
+                .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retry.unload_command, Some(original));
+            assert!(!retry.settled);
+            let blocked = catalog
+                .stage_changer_move(&serial, route, changer, &request, uuid::Uuid::new_v4())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                blocked.domain(),
+                crate::managed_catalog::CatalogError::PoolBusy
+            ));
+            assert!(!trace.lock().unwrap()[before..].contains(&opcode::LOAD_UNLOAD));
+            assert_eq!(moves, library.move_commands());
+            return;
+        }
+        probe.store(1, Ordering::Release);
+        assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+        if ip_catchup == IpCatchupFixture::Home {
+            assert_eq!(probe.swap(0, Ordering::AcqRel), 7);
+            // The drive is no longer excluded after submission.
+            assert!(active.device.exclude_home_interference().unwrap().is_some());
+        }
+        let step = catalog
+            .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.request.operation(), request.operation());
+        assert!(step.settled);
+        assert_eq!(
+            trace.lock().unwrap()[before..]
+                .iter()
+                .filter(|&&op| op == opcode::LOAD_UNLOAD)
+                .count(),
+            1
+        );
+        let index = catalog
+            .observed_active_volume_index(&serial, owner.volume)
+            .await
+            .unwrap();
+        assert_eq!(index.generation, base.generation + 1);
+        let (_, commands) = timing.lock().unwrap().take().unwrap();
+        assert_eq!(
+            library.cartridge(barcode).unwrap().partitions[1].objects,
+            original_dp
+        );
+        assert_eq!(
+            trace.lock().unwrap()[before..]
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_6)
+                .count(),
+            1,
+            "must not rewrite the original IP"
+        );
+        // The unload transaction requires settled eviction (including zero IP debt)
+        // and drains this writer. Its old epoch must no longer authorize maintenance.
+        assert!(matches!(
+            catalog
+                .deferred_ip_maintenance_due(&serial, route, epoch, owner.volume, key, true)
+                .await
+                .unwrap_err()
+                .domain(),
+            crate::managed_catalog::CatalogError::OwnerFenced
+        ));
+        let after_mam = commands
+            .iter()
+            .rposition(|entry| entry.cdb[0] == opcode::WRITE_ATTRIBUTE)
+            .unwrap()
+            + 1;
+        let seeks: Vec<_> = commands[after_mam..]
+            .iter()
+            .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+            .map(|entry| entry.cdb[3])
+            .collect();
+        assert_eq!(commands.last().unwrap().cdb[0], opcode::LOAD_UNLOAD);
+        if ip_catchup == IpCatchupFixture::Home {
+            assert_eq!(commands[commands.len() - 2].cdb[0], opcode::READ_POSITION);
+        }
+        if ip_catchup == IpCatchupFixture::HomeSg {
+            let tail = &commands[after_mam..];
+            let closing: Vec<_> = tail
+                .iter()
+                .enumerate()
+                .filter(|(_, cmd)| {
+                    cmd.cdb[0] == opcode::READ_ATTRIBUTE
+                        && cmd.cdb[8..10] == crate::ltfs::mam::ATTR_VCR.to_be_bytes()
+                })
+                .collect();
+            assert_eq!(closing.len(), 1);
+            let dp_seeks: Vec<_> = tail
+                .iter()
+                .enumerate()
+                .filter_map(|(i, cmd)| {
+                    (cmd.cdb[0] == opcode::LOCATE_16 && cmd.cdb[3] == 1).then_some(i)
+                })
+                .collect();
+            let [_, eod, preflight] = dp_seeks[..] else {
+                panic!("unexpected DP seeks: {dp_seeks:?}")
+            };
+            assert!((eod + 1..preflight).contains(&closing[0].0));
+            assert!(
+                tail[eod + 1..closing[0].0]
+                    .iter()
+                    .any(|cmd| cmd.cdb[0] == opcode::READ_POSITION)
+            );
+            assert!(
+                closing[0].0
+                    > tail
+                        .iter()
+                        .rposition(|cmd| cmd.cdb[0] == opcode::READ_6)
+                        .unwrap()
+            );
+        }
+        TapeDrive::new(&active.device).load().unwrap();
+        match ip_catchup {
+            IpCatchupFixture::Home => assert_eq!(
+                seeks,
+                [0, 0],
+                "normal home unload must finish at the verified IP EOD"
+            ),
+            IpCatchupFixture::HomeSg => assert_eq!(
+                seeks,
+                [0, 0, 1, 1, 1],
+                "SG session is not global medium evidence"
+            ),
+            IpCatchupFixture::HomeConflict => {
+                assert_eq!(seeks.last(), Some(&1), "sealed recovery must return to DP")
+            }
+            _ => unreachable!(),
+        }
     } else {
         worker
             .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)

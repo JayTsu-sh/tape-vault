@@ -120,7 +120,14 @@ impl SimCartridge {
 }
 
 #[derive(Debug, Clone)]
+struct SimHomeOwner {
+    handle: uuid::Uuid,
+    revision: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 struct DriveState {
+    home_owner: Option<SimHomeOwner>,
     serial: String,
     cartridge: Option<String>,
     loaded: bool,
@@ -216,6 +223,27 @@ enum ElemRef {
 impl LibState {
     fn invalidate_change_evidence(&mut self) {
         self.change_revision = self.change_revision.and_then(|v| v.checked_add(1));
+        for drive in &mut self.drives {
+            if let Some(owner) = &mut drive.home_owner {
+                owner.revision = None;
+            }
+        }
+    }
+
+    // Outside the exclusive home interval retain the conservative library
+    // revision. Inside it, only this drive's own confirmed writes advance
+    // its proof. An unrelated drive can neither spend nor revoke that proof.
+    fn record_device_change(&mut self, target: Target, writer: Option<uuid::Uuid>) {
+        self.change_revision = self.change_revision.and_then(|v| v.checked_add(1));
+        if let Target::Drive(i) = target
+            && let Some(owner) = self.drives.get_mut(i).and_then(|d| d.home_owner.as_mut())
+        {
+            owner.revision = if writer == Some(owner.handle) {
+                owner.revision.and_then(|v| v.checked_add(1))
+            } else {
+                None
+            };
+        }
     }
 
     fn resolve(&self, addr: u16) -> Option<ElemRef> {
@@ -307,7 +335,7 @@ impl SimLibrary {
     #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn set_drive_source_address(&self, drive: usize, source: Option<u16>) {
         let mut state = lock(&self.state);
-        state.invalidate_change_evidence();
+        state.record_device_change(Target::Drive(drive), None);
         state.drives[drive].source_address = source;
     }
 
@@ -331,6 +359,7 @@ impl SimLibrary {
         let drives = drive_serials
             .into_iter()
             .map(|serial| DriveState {
+                home_owner: None,
                 serial,
                 cartridge: None,
                 loaded: false,
@@ -390,7 +419,6 @@ impl SimLibrary {
     /// 把磁带放进存储槽（0 基）。
     pub fn insert_cartridge(&self, cart: SimCartridge, slot: usize) -> Result<()> {
         let mut st = lock(&self.state);
-        st.invalidate_change_evidence();
         let target = st.storage.get(slot).ok_or_else(|| TapeError::Refused {
             reason: format!("存储槽 {} 越界", slot),
         })?;
@@ -405,6 +433,7 @@ impl SimLibrary {
             });
         }
         let bc = cart.barcode.clone();
+        st.record_device_change(Target::Changer, None);
         st.cartridges.insert(bc.clone(), cart);
         st.storage[slot] = Some(bc);
         Ok(())
@@ -413,7 +442,6 @@ impl SimLibrary {
     /// 测试便利：把指定磁带直接放入驱动器并装载（绕过机械手）。
     pub fn load_into_drive(&self, barcode: &str, drive: usize) -> Result<()> {
         let mut st = lock(&self.state);
-        st.invalidate_change_evidence();
         if !st.cartridges.contains_key(barcode) {
             return Err(TapeError::Refused {
                 reason: format!("未知条码 {}", barcode),
@@ -429,6 +457,16 @@ impl SimLibrary {
                 reason: format!("驱动器 {} 已有介质", drive),
             });
         }
+        if st
+            .drives
+            .iter()
+            .any(|d| d.cartridge.as_deref() == Some(barcode))
+        {
+            return Err(TapeError::Refused {
+                reason: format!("磁带 {barcode} 已位于驱动器中"),
+            });
+        }
+        st.record_device_change(Target::Drive(drive), None);
         let LibState { storage, ie, .. } = &mut *st;
         for s in storage.iter_mut().chain(ie.iter_mut()) {
             if s.as_deref() == Some(barcode) {
@@ -469,7 +507,7 @@ impl SimLibrary {
     /// 显式启用换带器 PR 模型；默认仍模拟不支持 PR 的旧设备。
     pub fn enable_changer_pr(&self) {
         let mut st = lock(&self.state);
-        st.invalidate_change_evidence();
+        st.record_device_change(Target::Changer, None);
         st.changer_pr.get_or_insert_with(PrState::default);
     }
 
@@ -482,6 +520,8 @@ impl SimLibrary {
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             timing: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_command: None,
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -511,6 +551,8 @@ impl SimLibrary {
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             timing: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_command: None,
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -547,7 +589,13 @@ impl SimLibrary {
 
     /// 给模拟发令方指定 FC 端口标识，允许同一 initiator 使用不同目标端口。
     pub fn set_drive_pr_nexus(&self, drive: usize, issuer: u32, initiator: u64, target: u16) {
-        lock(&self.state).drives[drive]
+        let mut state = lock(&self.state);
+        if state.drives[drive].pr.fc_nexus(issuer) != (initiator, target)
+            && let Some(owner) = &mut state.drives[drive].home_owner
+        {
+            owner.revision = None;
+        }
+        state.drives[drive]
             .pr
             .fc_nexuses
             .insert(issuer, (initiator, target));
@@ -557,7 +605,7 @@ impl SimLibrary {
     /// 位置回到 (0, 0)，所有发起方的下一条命令先收到 29/00。
     pub fn reset_drive(&self, idx: usize) {
         let mut st = lock(&self.state);
-        st.invalidate_change_evidence();
+        st.record_device_change(Target::Drive(idx), None);
         let barcode = st.drives[idx].cartridge.clone();
         if let Some(c) = barcode.and_then(|b| st.cartridges.get_mut(&b)) {
             for p in c.partitions.iter_mut() {
@@ -592,6 +640,11 @@ impl SimLibrary {
         }
     }
 
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn simulate_position_drift(&self, drive: usize) {
+        lock(&self.state).drives[drive].pos = 0;
+    }
+
     /// 读取磁带快照（克隆）。
     pub fn cartridge(&self, barcode: &str) -> Option<SimCartridge> {
         lock(&self.state).cartridges.get(barcode).cloned()
@@ -600,7 +653,15 @@ impl SimLibrary {
     /// 直接修改磁带内容（用于构造异常尾部等测试场景）。
     pub fn with_cartridge_mut<F: FnOnce(&mut SimCartridge)>(&self, barcode: &str, f: F) -> bool {
         let mut st = lock(&self.state);
-        st.invalidate_change_evidence();
+        if !st.cartridges.contains_key(barcode) {
+            return false;
+        }
+        let target = st
+            .drives
+            .iter()
+            .position(|d| d.cartridge.as_deref() == Some(barcode))
+            .map_or(Target::Changer, Target::Drive);
+        st.record_device_change(target, None);
         match st.cartridges.get_mut(barcode) {
             Some(c) => {
                 f(c);
@@ -655,6 +716,8 @@ pub struct SimTransport {
     log: Arc<Mutex<Vec<u8>>>,
     #[cfg(test)]
     timing: SimTimingHandle,
+    #[cfg(test)]
+    pub(crate) before_command: Option<Box<dyn Fn(&[u8]) + Send + Sync>>,
     session_epoch: std::sync::atomic::AtomicU64,
     handle_id: uuid::Uuid,
     handle_continuous: std::sync::atomic::AtomicBool,
@@ -719,7 +782,12 @@ impl SimTransport {
         }
         let mut token = [0; 32];
         token[..16].copy_from_slice(&st.change_scope);
-        token[16..24].copy_from_slice(&st.change_revision?.to_be_bytes());
+        let global = st.change_revision?;
+        let revision = match &loaded.home_owner {
+            Some(owner) => owner.revision?,
+            None => global,
+        };
+        token[16..24].copy_from_slice(&revision.to_be_bytes());
         token[24..].copy_from_slice(&(u64::try_from(drive).ok()?).to_be_bytes());
         Some(token)
     }
@@ -825,6 +893,10 @@ impl SimTransport {
             (None, None) => (SimTransferDirection::None, 0),
             (Some(_), Some(_)) => unreachable!("simulator transport is unidirectional"),
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.before_command {
+            hook(cdb);
+        }
         let result = self.dispatch_inner(cdb, data_in, data_out);
         #[cfg(test)]
         {
@@ -871,10 +943,15 @@ impl SimTransport {
         if matches!(self.target, Target::Changer) && op == opcode::MOVE_MEDIUM {
             lock(&self.lib).move_commands += 1;
         }
+        let mut invalidate_during_command = false;
+        let mut lose_lane = false;
         if let Some(action) = self.take_fault(op) {
             if matches!(&action, FaultAction::InvalidateMediumEvidence) {
-                lock(&self.lib).invalidate_change_evidence();
+                // This fault models evidence lost during a successful CDB,
+                // distinct from a PR change before device submission.
+                invalidate_during_command = true;
             } else if matches!(&action, FaultAction::InvalidateGuardedLane) {
+                lose_lane = true;
                 self.handle_continuous
                     .store(false, std::sync::atomic::Ordering::Release);
             } else {
@@ -887,7 +964,7 @@ impl SimTransport {
                             | FaultAction::SgCheckCondition { sense_key: 6, .. }
                     )
                 {
-                    lock(&self.lib).invalidate_change_evidence();
+                    lock(&self.lib).record_device_change(self.target, None);
                 }
                 return match action {
                     FaultAction::CheckCondition {
@@ -939,32 +1016,77 @@ impl SimTransport {
             }
         }
         let mut st = lock(&self.lib);
+        // Check under the very lock that executes the modeled CDB. Leave
+        // path probes and fencing available even while home return runs.
+        if let Target::Drive(i) = self.target
+            && let Some(drive) = st.drives.get(i)
+            && let Some(owner) = &drive.home_owner
+        {
+            if owner.handle == self.handle_id {
+                // PR OUT, including release and preempt by another open,
+                // invalidates the original proof even if the holder returns.
+                let held = drive.pr.holder
+                    == Some((
+                        self.initiator,
+                        crate::scsi::reservation::PR_TYPE_EXCLUSIVE_ACCESS,
+                    ));
+                if st.change_revision.is_none()
+                    || owner.revision.is_none()
+                    || (op == opcode::LOAD_UNLOAD && !held)
+                {
+                    return Err(TapeError::ReadIntegrity("模拟归槽原执行权或介质证明已失效"));
+                }
+            } else if !matches!(
+                op,
+                opcode::INQUIRY
+                    | opcode::TEST_UNIT_READY
+                    | opcode::PERSISTENT_RESERVE_IN
+                    | opcode::PERSISTENT_RESERVE_OUT
+            ) {
+                return Err(TapeError::Busy {
+                    device: self.identity.clone(),
+                });
+            }
+        }
+        if invalidate_during_command {
+            st.record_device_change(self.target, None);
+        }
+        // A probe may complete successfully as its lane is lost. Revoke
+        // the proof before returning GOOD, and never dispatch a mutation
+        // (in particular UNLOAD) on an already lost lane.
+        if lose_lane
+            && let Target::Drive(i) = self.target
+            && let Some(owner) = st.drives.get_mut(i).and_then(|d| d.home_owner.as_mut())
+        {
+            owner.revision = None;
+            if crate::scsi::transport::changes_session(cdb) {
+                return Err(TapeError::ReadIntegrity("模拟归槽通道已失效"));
+            }
+        }
         let previous = self.medium_token_at(&st);
         let previous_session = self.session_epoch();
         let outcome = match self.target {
             Target::Changer => changer_with_pr(&mut st, self.initiator, cdb, data_in, data_out),
             Target::Drive(i) => drive_command(&mut st, i, self.initiator, cdb, data_in, data_out),
         };
-        // One shared conservative revision covers this entire Sim library.
-        // Target writes therefore invalidate a source proof too. Increment
-        // while the same lock still protects the actual modeled mutation.
+        let completed_write = matches!(
+            op,
+            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+        ) && outcome
+            .as_ref()
+            .is_ok_and(|completion| completion.status == 0);
         if changes_content(cdb, data_in)
             || outcome.as_ref().is_err()
             || outcome
                 .as_ref()
                 .is_ok_and(|completion| completion.sense.sense_key == 6)
         {
-            st.invalidate_change_evidence();
+            // Changer moves involving an excluded drive are rejected under
+            // this same lock. Other moves cannot affect its loaded medium.
+            st.record_device_change(self.target, completed_write.then_some(self.handle_id));
         }
-        // This is positive evidence from the actual modeled device command.
-        // Fault-injected early returns never reach this point, even if they
-        // report GOOD with an exact-size (including zero) transfer.
-        if matches!(
-            op,
-            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
-        ) && outcome
-            .as_ref()
-            .is_ok_and(|completion| completion.status == 0)
+        // Only actual modeled writes can supply positive mutation evidence.
+        if completed_write
             && let (Some(previous), Some(current), Some(previous_session)) =
                 (previous, self.medium_token_at(&st), previous_session)
             && let Some(current_session) = previous_session.checked_add(1)
@@ -991,7 +1113,52 @@ impl SimTransport {
     }
 }
 
+#[cfg(feature = "fdb")]
+struct SimHomeExclusion {
+    lib: Arc<Mutex<LibState>>,
+    drive: usize,
+}
+
+#[cfg(feature = "fdb")]
+impl Drop for SimHomeExclusion {
+    fn drop(&mut self) {
+        lock(&self.lib).drives[self.drive].home_owner = None;
+    }
+}
+
 impl ScsiTransport for SimTransport {
+    #[cfg(feature = "fdb")]
+    fn exclude_home_interference(&self) -> Result<Option<Box<dyn Send + Sync>>> {
+        let Target::Drive(drive) = self.target else {
+            return Ok(None);
+        };
+        if !self.supports_single_medium_mutation() {
+            return Ok(None);
+        }
+        let mut state = lock(&self.lib);
+        let Some(revision) = state.change_revision else {
+            return Ok(None);
+        };
+        let owner = &mut state
+            .drives
+            .get_mut(drive)
+            .ok_or_else(|| TapeError::NotReady(format!("sim drive {drive} 不存在")))?
+            .home_owner;
+        if owner.is_some() {
+            return Err(TapeError::Busy {
+                device: self.identity.clone(),
+            });
+        }
+        *owner = Some(SimHomeOwner {
+            handle: self.handle_id,
+            revision: Some(revision),
+        });
+        Ok(Some(Box::new(SimHomeExclusion {
+            lib: Arc::clone(&self.lib),
+            drive,
+        })))
+    }
+
     #[cfg(test)]
     fn has_sg_session_epoch(&self) -> bool {
         self.sg_epoch_evidence
@@ -1360,6 +1527,12 @@ fn changer_command(st: &mut LibState, cdb: &[u8], out: Option<&mut [u8]>) -> Res
             let (Some(s), Some(d)) = (st.resolve(src), st.resolve(dst)) else {
                 return illegal_request();
             };
+            if [s, d]
+                .iter()
+                .any(|e| matches!(*e, ElemRef::Drive(i) if st.drives[i].home_owner.is_some()))
+            {
+                return check(SENSE_KEY_ILLEGAL_REQUEST, 0x53, 0x02);
+            }
             if matches!(s, ElemRef::Transport) || matches!(d, ElemRef::Transport) {
                 return illegal_request();
             }
@@ -2222,6 +2395,165 @@ mod tests {
         lib.load_into_drive("T00001L8", 0).unwrap();
         let dev = lib.drive(0);
         (lib, dev)
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn release_at_unload_submission_invalidates_original_home_proof() {
+        use crate::scsi::reservation::{self, ReservationKey};
+        let (lib, mut owner) = one_drive();
+        let sibling = lib.drive(0);
+        let key = ReservationKey::new(1, 1);
+        reservation::fence(&owner, key).unwrap();
+        let _lease = owner.exclude_home_interference().unwrap().unwrap();
+        owner.before_command = Some(Box::new(move |cdb| {
+            if cdb[0] == opcode::LOAD_UNLOAD {
+                reservation::release_and_unregister(&sibling, key).unwrap();
+            }
+        }));
+        assert!(matches!(
+            owner.execute_no_data(&cdb::load_unload(false), 0),
+            Err(TapeError::ReadIntegrity(_))
+        ));
+        let state = lock(&lib.state);
+        assert!(state.drives[0].loaded);
+        assert!(state.drives[0].pr.holder.is_none());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn path_change_at_unload_submission_invalidates_original_home_proof() {
+        use crate::scsi::reservation::{self, ReservationKey};
+        let (lib, mut owner) = one_drive();
+        reservation::fence(&owner, ReservationKey::new(1, 1)).unwrap();
+        let _lease = owner.exclude_home_interference().unwrap().unwrap();
+        let changer = lib.clone();
+        let (port, target) = owner.fc_nexus();
+        owner.before_command = Some(Box::new(move |cdb| {
+            if cdb[0] == opcode::LOAD_UNLOAD {
+                changer.set_drive_pr_nexus(0, 0, port, target + 1);
+                changer.set_drive_pr_nexus(0, 0, port, target);
+            }
+        }));
+        assert!(matches!(
+            owner.execute_no_data(&cdb::load_unload(false), 0),
+            Err(TapeError::ReadIntegrity(_))
+        ));
+        assert!(lock(&lib.state).drives[0].loaded);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn lost_inner_lane_revokes_home_proof_even_after_successful_position() {
+        use crate::scsi::reservation::{self, ReservationKey};
+        let (lib, owner) = one_drive();
+        reservation::fence(&owner, ReservationKey::new(1, 1)).unwrap();
+        let _lease = owner.exclude_home_interference().unwrap().unwrap();
+        owner.inject(Fault {
+            opcode: opcode::READ_POSITION,
+            action: FaultAction::InvalidateGuardedLane,
+            after: 0,
+            remaining: 1,
+        });
+        owner
+            .execute_read(&cdb::read_position(), &mut [0; 20], 0)
+            .unwrap()
+            .require_good()
+            .unwrap();
+        assert!(owner.medium_change_token().is_none());
+        assert!(owner.execute_no_data(&cdb::load_unload(false), 0).is_err());
+        assert!(lock(&lib.state).drives[0].loaded);
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn home_exclusion_only_tracks_changes_to_its_cartridge() {
+        let lib = SimLibrary::new(2, 2, 0);
+        lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 20), 0)
+            .unwrap();
+        lib.load_into_drive("T00001L8", 0).unwrap();
+        let owner = lib.drive(0);
+        let _lease = owner.exclude_home_interference().unwrap().unwrap();
+        let before = owner.medium_change_token().unwrap();
+        assert!(lib.load_into_drive("T00001L8", 1).is_err());
+        lib.insert_cartridge(SimCartridge::blank("T00002L8", 8 << 20), 1)
+            .unwrap();
+        lib.load_into_drive("T00002L8", 1).unwrap();
+        assert!(lib.with_cartridge_mut("T00002L8", |c| c.write_protected = true));
+        assert_eq!(owner.medium_change_token(), Some(before));
+        assert!(lib.with_cartridge_mut("T00001L8", |c| c.write_protected = true));
+        assert!(owner.medium_change_token().is_none());
+    }
+
+    #[test]
+    fn a_simulated_cartridge_cannot_be_loaded_in_two_drives() {
+        let lib = SimLibrary::new(2, 1, 0);
+        lib.insert_cartridge(SimCartridge::blank("T00001L8", 8 << 20), 0)
+            .unwrap();
+        lib.load_into_drive("T00001L8", 0).unwrap();
+        assert!(lib.load_into_drive("T00001L8", 1).is_err());
+        let state = lock(&lib.state);
+        assert_eq!(state.drives[0].cartridge.as_deref(), Some("T00001L8"));
+        assert!(state.drives[1].cartridge.is_none());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn independent_drive_writes_do_not_revoke_home_dispatch() {
+        use crate::scsi::reservation::{self, ReservationKey};
+        let lib = SimLibrary::new(2, 2, 1);
+        for (idx, label) in ["T00001L8", "T00002L8"].into_iter().enumerate() {
+            lib.insert_cartridge(SimCartridge::blank(label, 8 << 20), idx)
+                .unwrap();
+            lib.load_into_drive(label, idx).unwrap();
+        }
+        let owner = lib.drive(0);
+        let other = lib.drive(1);
+        reservation::fence(&owner, ReservationKey::new(1, 1)).unwrap();
+        let _lease = owner.exclude_home_interference().unwrap().unwrap();
+        let original = owner.medium_change_token().unwrap();
+        reservation::fence(&other, ReservationKey::new(2, 1)).unwrap();
+        other
+            .execute_write(&cdb::write_6(false, 1), b"x", 0)
+            .unwrap()
+            .require_good()
+            .unwrap();
+        assert_eq!(owner.medium_change_token(), Some(original));
+        owner
+            .execute_no_data(&cdb::load_unload(false), 0)
+            .unwrap()
+            .require_good()
+            .unwrap();
+        assert!(!lock(&lib.state).drives[0].loaded);
+        lib.power_cut();
+        assert!(owner.execute_no_data(&cdb::rewind(), 0).is_err());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn home_exclusion_is_drive_scoped_and_released_on_drop() {
+        let lib = SimLibrary::new(2, 2, 1);
+        let owner = lib.drive(0);
+        let sibling = lib.drive(0);
+        let remote = lib.drive_as(0, 1);
+        let lease = owner.exclude_home_interference().unwrap().unwrap();
+        assert!(lib.drive(1).exclude_home_interference().unwrap().is_some());
+        for other in [&sibling, &remote] {
+            assert!(other.exclude_home_interference().is_err());
+            assert!(matches!(
+                other.execute_no_data(&cdb::rewind(), 0),
+                Err(TapeError::Busy { .. })
+            ));
+        }
+        drop(lease);
+        assert!(sibling.exclude_home_interference().unwrap().is_some());
+        assert!(
+            lib.drive(0)
+                .fixture_sg_epoch()
+                .exclude_home_interference()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -610,7 +610,8 @@ fn ip_catchup_rejects_changed_label_on_final_remount_before_barrier() {
         *bytes = altered.to_xml().unwrap().to_vec();
     }));
     let start = device.command_log().len();
-    let result = volume.verify_deferred_full_checkpoint_on_media(&plan, key);
+    let result =
+        volume.verify_deferred_full_checkpoint_on_media(&plan, key, CheckpointOrigin::Other);
     assert!(
         result.is_err(),
         "a changed label cannot prove the original IP"

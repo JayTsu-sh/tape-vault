@@ -110,6 +110,18 @@ pub(crate) struct DriveUnloadWork {
     pub(crate) refused: bool,
 }
 
+impl DriveUnloadWork {
+    pub(crate) fn ordinary_managed_home(&self) -> bool {
+        // The validated move plan binds homeslot to the original storage address.
+        self.phase == MovePhase::Prepared
+            && !self.requires_preflight
+            && self.drive_return.is_none()
+            && self.volume.is_some()
+            && self.writer_epoch.is_some()
+            && self.request.value()["change"]["destination"] == "homeslot"
+    }
+}
+
 fn volume_for(request: &ManagementRequest) -> Option<Uuid> {
     request.value()["change"]["volume"]
         .as_str()
