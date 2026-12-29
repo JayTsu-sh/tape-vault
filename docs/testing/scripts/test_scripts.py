@@ -44,6 +44,21 @@ class Tests(unittest.TestCase):
             self.assertEqual(c.link in out['protocol-regression'], protocol)
             self.assertEqual(c.link in out['business-acceptance'], not protocol)
 
+    def test_same_file_journey_uses_file_evidence(self):
+        card = (ROOT/'operations/hardware.md').read_text(encoding='utf8')
+        journey = card.split('<a id="same-file-journey"></a>')[1].split('\n### D')[0]
+        matrix = next(line for line in card.splitlines() if line.startswith('|文件跨入口'))
+        case = self.by['FT-E2E-06']
+        for text in (journey, matrix, *case.fields.values()):
+            self.assertNotRegex(text, r'附录 E|notify (read|watch)|查事件|删除事件|目录和事件')
+        for label, path in [('v1','REMOTE'), ('v2','REMOTE'), ('stale','REMOTE'), ('v3','DEST')]:
+            self.assertIn(f'snapshot {label} "${path}"', journey)
+        self.assertIn('fdb status e2e-v1 --details', journey)
+        self.assertIn('os.fstat(handle.fileno()).st_ino', journey)
+        self.assertIn('missing old "$REMOTE"', journey)
+        self.assertIn('missing deleted "$DEST"', journey)
+        self.assertIn('except FileNotFoundError:', journey)
+
     def test_s3_card_upload_digests(self):
         card = (ROOT/'operations/hardware.md').read_text(encoding='utf8')
         helpers = re.findall(r'^s3_put\(\)\{.*?^\}', card, re.M | re.S)

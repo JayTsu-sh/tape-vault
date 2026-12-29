@@ -212,7 +212,7 @@ FT-EXP-09 用认证网关按原逻辑库提交三盘：`ltfsctl -e "$GATEWAY" ta
 |链路与前置|顺序与操作入口|拒绝、等待与恢复|最终独立核验|
 |---|---|---|---|
 |首次纳管与两轮 EE 交接，空驱、独占、获准外部改写|FT-ONB-03 → 按 FT-LOG-03 划分授权资源并以 FT-LOG-01 查验 → FT-POOL-01 → FT-EE-01。按附录 N 在不同目录归档 A1/A2，记录属性并保留有欠账的装载卷。先用 FT-EE-06 的清单步骤留证。调用一次 R，沿同一 RELEASE 观察 FT-IDX-05 和 FT-HOF-02；移交后仅执行 FT-EE-06 的 EE 验读步骤。忙碌拒绝及单卷归槽重装另轮执行|按原 release UUID 查封存和 PR。EE 先独立读取 A1/A2，再新增 E1/E2，分别对专用样本覆盖、改名、删除。EE 持有期间验证拒绝，正常同步并释放后按 FT-HOF-10 重获，FT-EE-07～09 刷新。中断按 HA-HOF-01/05 和 FT-EE-08 恢复原请求|FT-EE-10 追加新文件，再交还给 EE 实读。对照两轮清单，检验未变文件、新版、删除缺席、链接、索引代次及正文。槽内对照卷不应被整库交还召回|
-|文件跨入口，原生、S3 和 FUSE 指向同一资源|按[同一文件操作序列](#same-file-journey)执行 FT-E2E-06，从原生 V1 到 S3 V2，再在 FUSE 原写句柄上提交 V3|复用 FT-CLI-01/02，分轮省略必填项、错库、旧 ETag、错误原 ID、重启后跨节点查原请求。故障时保留客户端请求与句柄日志，按 HA-WRITE-11 核实原尝试|按 FT-FILE-05 从三个入口分别读回，对照同一版本和字节差异。旧句柄按已确认语义验收，禁止跨版本拼接。再删除并核目录和事件|
+|文件跨入口，原生、S3 和 FUSE 指向同一资源|按[同一文件操作序列](#same-file-journey)执行 FT-E2E-06，从原生 V1 到 S3 V2，再在 FUSE 原写句柄上提交 V3|复用 FT-CLI-01/02，分轮省略必填项、错库、旧 ETag、错误原 ID、重启后跨节点查原请求。故障时保留客户端请求与句柄日志，按 HA-WRITE-11 核实原尝试|按 FT-FILE-05 从三个入口分别读回，对照同一版本和字节差异。旧句柄按已确认语义验收，禁止跨版本拼接。留存各版 stat、原回执和服务日志，按新 ETag 删除后三入口复查路径|
 |双逻辑库、共享 I/E 与历史副本，要求受控取放、双驱及 EE|按 FT-LOG-03 分配两域独占资源并用 FT-LOG-01 核验，各建普通对照池。FT-IE-05～08 接收两组获准 EE 卷，按 FT-REP-01 使用未被其他池占用的卷创建成员，附录 P 归档新版本|错逻辑库认领、陈旧门代次、重复 MOVE 及跨池直接写分别拒绝。按 FT-EE-10 交接并外部修改专用历史样本，重获后仅按支持的刷新协议处理，保留原成员和旧引用。接口缺失记 BLOCKED，禁止绕过父池|FT-E2E-07 核实际副本来源，历史单份不虚增。逐成员指定读新版本，未确认或损坏成员不得代答，合法健康侧仍可读。核普通池、站锁和预约未串用|
 |长期介质循环，专用源卷、目的卷、备用卷和独立外部读取窗口|FT-ONB-03 → FT-EE-01 → FT-E2E-05，连续新增、覆盖、改名、删除，归槽后冷读。FT-E2E-04 触发安全换卷，附录 C 迁移幸存版本|HA-REC-01～03/05 分别中断迁移、发布和初始化；先核目的持久性、引用与摘要。只有逐卷明确授权后才可初始化。FT-REC-02 解除归属，按 FT-EXP-01 和 FT-INB-02 将未分池源卷出入库，FT-REC-08 重新分配后写入新对象，再按 FT-E2E-03 核带数据卷出入库和复读。搬带丢应答先核原位置再决定是否继续|核源卷新身份、目的卷全部幸存版本、属性和历史回执，禁止旧对象复活。按 FT-EE-06 交还目的卷所在库，由 EE 核对有效文件及独立摘要|
 
@@ -396,12 +396,39 @@ with open("old","rb") as f:
 
 ### 同一文件的 N → S → F 连续操作
 
-仅用于 FT-E2E-06。使用全新 ASCII 前缀 K、同一逻辑库和池，按附录 F 的可写命令启动挂载并核实 MNT。以下命令按顺序在操作端执行；每条保存原请求和证据。事先按附录 E 建立本轮事件观察点。
+仅用于 FT-E2E-06。使用全新 ASCII 前缀 K、同一逻辑库和池，按附录 F 的可写命令启动挂载并核实 MNT。以下命令按顺序在操作端执行；每条保存原请求和证据。在新的本地取证目录运行，禁用 Python 优化模式。按操作时间、路径和可用的请求 ID 关联上传及文件变更回执、服务日志与各阶段 stat。V1～V3 是内容阶段名，逻辑版本取 version，不用介质 generation 或 ETag 代替。
 
 ```bash
 (
-set -eu
+set -euo pipefail
+mountpoint -q "${MNT:?}"
 DIR="/${K:?}"
+snapshot(){
+  tv -p "$P" fdb --logical-library "$LL" stat "$2" > "e2e-$1.stat.json"
+  python3 - "$1" "$3" <<'PY'
+import json, sys
+from pathlib import Path
+stage, source = sys.argv[1:]
+def load(label):
+    return json.loads(Path(f"e2e-{label}.stat.json").read_text())
+current = load(stage)
+assert current["kind"] == "file" and current["size"] == Path(source).stat().st_size
+previous = {"v2": "v1", "stale": "v2", "v3": "v2"}.get(stage)
+if previous:
+    old = load(previous)
+    assert all(current[k] == old[k] for k in ("library_serial", "namespace", "pool_id", "id"))
+    if stage == "stale":
+        assert current["version"] == old["version"] and current["digest"] == old["digest"]
+    else:
+        assert current["version"] > old["version"]
+PY
+}
+missing(){
+  if tv -p "$P" fdb --logical-library "$LL" stat "$2" > "e2e-$1.out" 2> "e2e-$1.err"; then
+    return 1
+  fi
+  grep -Fxq '错误: 路径不存在' "e2e-$1.err"
+}
 REMOTE="$DIR/object.bin"
 DEST="$DIR/renamed.bin"
 OBJ="$BASE$REMOTE"
@@ -413,7 +440,8 @@ ctl fdb fs run e2e-parent
 ctl fdb fs status e2e-parent
 tv -p "$P" fdb --logical-library "$LL" prepare "$V1" "$REMOTE" --request e2e-v1
 ctl fdb upload e2e-v1
-ctl fdb status e2e-v1 --details
+ctl fdb status e2e-v1 --details | tee e2e-v1.receipt
+snapshot v1 "$REMOTE" "$V1"
 [[ $(req e2e-head-v1 -I "$OBJ") == 200\ * ]] || exit 1
 OLDTAG=$(etag e2e-head-v1.headers)
 test -n "$OLDTAG"
@@ -421,12 +449,14 @@ SUM=$(sha256sum "$V2" | cut -d' ' -f1)
 [[ $(req e2e-v2 -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $SUM" -T "$V2" "$OBJ") == 200\ * ]] || exit 1
 [[ $(req e2e-get-v2 "$OBJ") == 200\ * ]] || exit 1
 cmp "$V2" e2e-get-v2.body || exit 1
+snapshot v2 "$REMOTE" "$V2"
 TAG_V2=$(etag e2e-get-v2.headers)
 test -n "$TAG_V2"
 test "$TAG_V2" != "$OLDTAG"
 STALE_SUM=$(sha256sum "$V1" | cut -d' ' -f1)
 [[ $(req e2e-stale -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $STALE_SUM" -T "$V1" "$OBJ") == 412\ * ]] || exit 1
-python3 - "$MNT$REMOTE" "$MNT$DEST" "$V2" <<'PY'
+snapshot stale "$REMOTE" "$V2"
+python3 - "$MNT$REMOTE" "$MNT$DEST" "$V2" > e2e-handle.log <<'PY'
 import os
 import sys
 from pathlib import Path
@@ -437,16 +467,20 @@ with source.open("r+b") as handle:
     assert handle.read() == v2
     inode = os.fstat(handle.fileno()).st_ino
     source.rename(target)
-    assert target.stat().st_ino == inode and not source.exists()
+    print("rename", source, target, inode, target.stat().st_ino)
+    assert os.fstat(handle.fileno()).st_ino == target.stat().st_ino == inode and not source.exists()
     handle.seek(2)
     handle.write(b"XY")
     handle.flush()
     os.fsync(handle.fileno())
+    print("fsync", os.fstat(handle.fileno()).st_ino)
+print("close", target.stat().st_ino)
 expected = v2[:2] + b"XY" + v2[4:]
 assert target.read_bytes() == expected
 Path("e2e-v3.expected").write_bytes(expected)
 PY
-tv -p "$P" fdb --logical-library "$LL" stat "$DEST"
+snapshot v3 "$DEST" e2e-v3.expected
+missing old "$REMOTE"
 tv -p "$P" fdb --logical-library "$LL" get "$DEST" e2e-v3.native
 [[ $(req e2e-get-v3 "$NEW_OBJ") == 200\ * ]] || exit 1
 cmp e2e-v3.expected e2e-v3.native && cmp e2e-v3.native e2e-get-v3.body || exit 1
@@ -457,10 +491,23 @@ test -n "$ETAG"
 test "$ETAG" != "$TAG_V2"
 [[ $(req e2e-delete -H "If-Match: $ETAG" -X DELETE "$NEW_OBJ") == 204\ * ]] || exit 1
 [[ $(req e2e-deleted -I "$NEW_OBJ") == 404\ * ]] || exit 1
+[[ $(req e2e-old-final -I "$OBJ") == 404\ * ]] || exit 1
+missing old-final "$REMOTE"
+missing deleted "$DEST"
+mountpoint -q "$MNT"
+python3 - "$MNT$REMOTE" "$MNT$DEST" <<'PY'
+import os, sys
+for path in sys.argv[1:]:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    raise SystemExit(f"删除后路径仍可见 {path}")
+PY
 )
 ```
 
-按附录 E 核对同一 inode 的 V1/V2/V3、改名及最终删除事件，并查询原生旧路径与删除后的新路径均不可见。命令异常时停止后续变更，保存原请求并核原尝试。
+对照四份 stat 快照、V1 回执、S3 响应头、句柄日志及服务端记录。确认 V2 仅覆盖一次，过期条件返回 412 且无新增正文 WRITE 或发布，改名后原句柄提交 V3。FDB 文件 id 在各快照间保持一致，FUSE 的 st_ino 仅在同一挂载内比较，两者不作数值换算。删除须核对 204 和三入口新查询，权限错误、超时或挂载失效不能视为路径消失。管理通知只可辅助排查设备或任务变化，不作为文件验收条件。命令异常时停止后续变更，保存原请求并核原尝试。
 
 ### D　实带调度
 
