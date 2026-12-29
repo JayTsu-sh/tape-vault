@@ -77,6 +77,12 @@ pub(crate) async fn fixture_queued_shared_actor(
         paged_fixed: hetero.then_some(evidence.clone()),
         shared_records: Some(evidence),
     };
+    // Exercise the operator's pre-acceptance path in the fault build. In
+    // the normal build all three scenarios require both approved reports.
+    let trial = cfg!(feature = "hardware-fault-tests") && initial_short;
+    let mut paged_only = qualification.clone();
+    paged_only.shared_records = None;
+    let expected_approval = if trial { &paged_only } else { &qualification }.clone();
     let initial = catalog
         .observed_active_volume_index(&serial, owner.volume)
         .await
@@ -269,6 +275,10 @@ pub(crate) async fn fixture_queued_shared_actor(
                         worker_owner.volume,
                     ))
                 };
+                let catalog = &worker.control.catalog;
+                let record = |approval: &_| {
+                    runtime.block_on(catalog.record_drive_write_qualification(approval))
+                };
                 let before = qualification_trace.lock().unwrap().len();
                 assert_eq!(claim(&mut active).unwrap(), epoch);
                 assert!(!qualification_trace.lock().unwrap()[before..].contains(&opcode::INQUIRY));
@@ -288,14 +298,7 @@ pub(crate) async fn fixture_queued_shared_actor(
                         r
                     },
                 ] {
-                    runtime
-                        .block_on(
-                            worker
-                                .control
-                                .catalog
-                                .record_drive_write_qualification(&stale),
-                        )
-                        .unwrap();
+                    record(&stale).unwrap();
                     // A fresh guarded writer ownership boundary, with the same
                     // physically retained PR in this isolated simulator.
                     active.clear_write_qualification();
@@ -328,28 +331,90 @@ pub(crate) async fn fixture_queued_shared_actor(
                     FenceOutcome::Fenced { .. }
                 ));
                 active.clear_write_qualification();
-                let mut paged_only = qualification.clone();
-                paged_only.shared_records = None;
-                runtime
-                    .block_on(
-                        worker
-                            .control
-                            .catalog
-                            .record_drive_write_qualification(&paged_only),
-                    )
-                    .unwrap();
+                record(&paged_only).unwrap();
                 assert_eq!(claim(&mut active).unwrap(), epoch);
                 assert!(active.paged_continuation_qualified);
                 assert!(!active.shared_records_qualified);
+                let mut missing_ltfs = qualification.clone();
+                missing_ltfs
+                    .shared_records
+                    .as_mut()
+                    .unwrap()
+                    .ltfs_report_sha256 = None;
+                assert!(record(&missing_ltfs).is_err());
                 active.clear_write_qualification();
-                runtime
-                    .block_on(
-                        worker
-                            .control
-                            .catalog
-                            .record_drive_write_qualification(&qualification),
-                    )
-                    .unwrap();
+                if trial {
+                    #[cfg(feature = "hardware-fault-tests")]
+                    {
+                        let candidate = serde_json::json!({
+                            "scope": qualification.scope,
+                            "paged_fixed": true,
+                            "shared_records": true,
+                        });
+                        let stale_scopes = [
+                            ("format_time", ""),
+                            ("format_time", "different-format"),
+                            ("firmware", "0002"),
+                            ("drive_serial", "other-drive"),
+                            ("volume_uuid", "00000000-0000-0000-0000-000000000001"),
+                        ]
+                        .map(|(field, stale)| {
+                            let mut other = candidate.clone();
+                            other["scope"][field] = stale.into();
+                            other.to_string()
+                        });
+                        // A broken global trial cannot revoke an independently
+                        // reviewed grant or confer a new one.
+                        let mut invalid_flags = candidate.clone();
+                        invalid_flags["paged_fixed"] = false.into();
+                        let mut other_flags = invalid_flags.clone();
+                        other_flags["scope"]["drive_serial"] = "other-drive".into();
+                        let mut unknown_profile = candidate.clone();
+                        unknown_profile["scope"]["drive_serial"] = "other-drive".into();
+                        unknown_profile["scope"]["profile"] = "unknown".into();
+                        for invalid in stale_scopes.into_iter().chain([
+                            unknown_profile.to_string(),
+                            other_flags.to_string(),
+                            invalid_flags.to_string(),
+                            "{".to_owned(),
+                        ]) {
+                            write_qualification::TEST_VALIDATION_SCOPE
+                                .replace(Some(invalid.into()));
+                            assert_eq!(claim(&mut active).unwrap(), epoch);
+                            assert!(active.paged_continuation_qualified);
+                            assert!(!active.shared_records_qualified);
+                            active.clear_write_qualification();
+                        }
+                        write_qualification::TEST_VALIDATION_SCOPE
+                            .replace(Some(candidate.to_string().into()));
+                        // A failed lookup cannot stand in for a clean,
+                        // unqualified volume even with an exact lab scope.
+                        let mut unknown = paged_only.clone();
+                        unknown.scope.profile = "unrecognized".into();
+                        let mut wrong_drive = paged_only.clone();
+                        wrong_drive.scope.drive_serial = "other-drive".into();
+                        let mut admitted = Vec::new();
+                        for value in [
+                            vec![0xff],
+                            serde_json::to_vec(&unknown).unwrap(),
+                            serde_json::to_vec(&wrong_drive).unwrap(),
+                        ] {
+                            runtime.block_on(
+                                catalog.fixture_replace_qualification(&qualification.scope, &value),
+                            );
+                            assert_eq!(claim(&mut active).unwrap(), epoch);
+                            admitted.push((
+                                active.paged_continuation_qualified,
+                                active.shared_records_qualified,
+                            ));
+                            active.clear_write_qualification();
+                        }
+                        assert_eq!(admitted, [(false, false); 3]);
+                        record(&paged_only).unwrap();
+                    }
+                } else {
+                    record(&qualification).unwrap();
+                }
                 // Preemption and an unconfirmed LOCATE both end the original
                 // qualification observation before a later READ or PR query.
                 use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
@@ -403,6 +468,7 @@ pub(crate) async fn fixture_queued_shared_actor(
                 // The injected responses did not change simulated PR or media;
                 // the ordinary successful fixture uses its separate handle.
                 assert_eq!(claim(&mut active).unwrap(), epoch);
+                assert!(active.paged_continuation_qualified && active.shared_records_qualified);
             } else {
                 // Historical isolated terminal-shared protocol exercises.
                 // Production qualification requires continuous paged capability.
@@ -714,6 +780,15 @@ pub(crate) async fn fixture_queued_shared_actor(
         .unwrap();
     stopped.recv_timeout(Duration::from_secs(120)).unwrap();
     worker.join().unwrap();
+    if hetero {
+        assert_eq!(
+            catalog
+                .drive_write_qualification(&serial, &owner.drive, owner.volume)
+                .await
+                .unwrap(),
+            Some(expected_approval)
+        );
+    }
     if mixed || hetero {
         let permit = Arc::new(Permission::default());
         let deadline = Instant::now() + Duration::from_secs(120);

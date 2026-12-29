@@ -147,6 +147,19 @@ impl ManagedCatalog {
         drive: &str,
         volume: Uuid,
     ) -> Result<Option<DriveWriteQualification>> {
+        self.lookup_drive_write_qualification(library, drive, volume, false)
+            .await
+    }
+
+    /// A physical trial may bootstrap only on an absent key. In that case
+    /// an unsupported profile must surface as invalid, not as absence.
+    pub(crate) async fn lookup_drive_write_qualification(
+        &self,
+        library: &str,
+        drive: &str,
+        volume: Uuid,
+        require_known_profile: bool,
+    ) -> Result<Option<DriveWriteQualification>> {
         let tr = self.db.create_trx()?;
         let Some(value) = tr
             .get(&qualification_key(library, drive, volume), false)
@@ -157,7 +170,7 @@ impl ManagedCatalog {
         let record: DriveWriteQualification =
             serde_json::from_slice(&value).map_err(|_| CatalogError::Corrupt("物理写入资格"))?;
         // Unknown profiles fail closed after a physical contract change.
-        if record.scope.profile != WRITE_QUALIFICATION_PROFILE {
+        if !require_known_profile && record.scope.profile != WRITE_QUALIFICATION_PROFILE {
             return Ok(None);
         }
         record.validate()?;
@@ -168,6 +181,22 @@ impl ManagedCatalog {
             return Err(CatalogError::Corrupt("物理写入资格身份"));
         }
         Ok(Some(record))
+    }
+
+    #[cfg(all(test, feature = "hardware-fault-tests"))]
+    pub(crate) async fn fixture_replace_qualification(
+        &self,
+        scope: &PhysicalWriteScope,
+        value: &[u8],
+    ) {
+        let key = qualification_key(
+            &scope.library_serial,
+            &scope.drive_serial,
+            scope.volume_uuid,
+        );
+        let tr = self.db.create_trx().unwrap();
+        tr.set(&key, value);
+        tr.commit().await.unwrap();
     }
 
     /// Remove future admission at the next writer ownership boundary. Drain

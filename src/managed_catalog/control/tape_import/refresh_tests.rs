@@ -1,5 +1,6 @@
 use super::tests::{fixture, start_target, target_entries};
 use super::*;
+use crate::daemon::drive::AutomaticPaged;
 use crate::ltfs::index::{DirectoryNode, Extent, FileNode, LtfsIndex};
 use crate::managed_catalog::DriveAppendBoundary::{Confirmed, Mounted};
 
@@ -3270,37 +3271,73 @@ fn common_typed_many_group_worker_recovers_partial_retirement() {
 #[test]
 #[ignore = "isolated FDB and guarded worker; native/S3 compatible singleton starts paged session"]
 fn paged_automatic_native_singleton_then_range() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(1));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Ready(1)));
 }
 
 #[test]
 #[ignore = "isolated FDB; next public S3 PUT arrives during the first native WRITE"]
 fn paged_automatic_http_queues_behind_open_original() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(u8::MAX));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::QueuedHttp));
 }
 
 #[test]
 #[ignore = "isolated FDB and actual HTTP native/S3 through clean qualified actor"]
 fn paged_automatic_native_http_starts_clean_session() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(0));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Http));
 }
 
 #[test]
 #[ignore = "isolated FDB actual native slow short body, then aligned S3 continuation"]
 fn paged_automatic_native_short_http_starts_clean_session() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(254));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::NativeShort));
 }
 
 #[test]
 #[ignore = "isolated FDB actual S3 exact retry of a slow short body, then aligned native continuation"]
 fn paged_automatic_s3_short_retry_starts_clean_session() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(253));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::S3ShortRetry));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker; one v9 group at the ordinary group limit"]
+fn paged_automatic_sixteen_ready_members() {
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Scale(16)));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker; one full v9 group"]
+fn paged_automatic_seventeen_ready_members() {
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Scale(17)));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker; repeated full groups and interrupted retirement"]
+fn paged_automatic_sixty_four_recovers_partial_retirement() {
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Retirement(64)));
+}
+
+#[test]
+#[ignore = "isolated FDB; synthetic lengths, no body data"]
+fn paged_group_reserves_one_record_below_sixty_four_gib() {
+    run_body_fixture(BodyCase::PagedGroupCapacity((64 << 30) - 524_288));
+}
+
+#[test]
+#[ignore = "isolated FDB; synthetic lengths, no body data"]
+fn paged_group_reserves_exactly_sixty_four_gib() {
+    run_body_fixture(BodyCase::PagedGroupCapacity(64 << 30));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded worker; consecutive bounded v9 groups"]
+fn paged_automatic_thirty_two_ready_members() {
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Scale(32)));
 }
 
 #[test]
 #[ignore = "isolated FDB and guarded worker; adaptive native/S3 ready prefix"]
 fn paged_automatic_mixed_ready_prefix_then_range() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(3));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Ready(3)));
 }
 
 #[test]
@@ -3427,7 +3464,8 @@ enum BodyCase {
     PagedSharedRangeRecovery,
     PagedSharedPending,
     PagedQualifiedRoute,
-    PagedAutomaticFixed(u8),
+    PagedAutomatic(AutomaticPaged),
+    PagedGroupCapacity(u64),
     WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
@@ -3450,6 +3488,15 @@ enum BodyCase {
     CommonInterrupted,
     Segments,
 }
+
+impl BodyCase {
+    // Scheduled paged groups followed by a Range and an ordinary PUT
+    // in the same session, with an optional common checkpoint fault.
+    fn paged_range_cohort(interrupt_retirement: bool) -> Self {
+        Self::PagedWorkerCohort(true, true, interrupt_retirement, false, 1, true, true)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ColdRangeCase {
     Suffix,
@@ -3670,10 +3717,9 @@ async fn run_body_execution(case: BodyCase) {
     );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
     let ip_catchup_fault = matches!(case, BodyCase::PagedSharedIpCatchupFault);
-    let automatic_members = if let BodyCase::PagedAutomaticFixed(count) = case {
-        Some(count)
-    } else {
-        None
+    let automatic = match case {
+        BodyCase::PagedAutomatic(scenario) => Some(scenario),
+        _ => None,
     };
     let bad_layout = matches!(case, BodyCase::PagedIpLayoutConflict);
     let bad_ip = bad_layout || matches!(case, BodyCase::PagedIpConflict);
@@ -3693,17 +3739,16 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedIpCatchupFault
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
-        | BodyCase::PagedSharedAfterIpDebtSg => {
-            BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
+        | BodyCase::PagedSharedAfterIpDebtSg
+        | BodyCase::PagedQualifiedRoute => BodyCase::paged_range_cohort(false),
+        BodyCase::PagedAutomatic(scenario) => {
+            BodyCase::paged_range_cohort(matches!(scenario, AutomaticPaged::Retirement(_)))
         }
         BodyCase::PagedSharedTypedRecovery => {
             BodyCase::PagedWorkerCohort(true, true, false, true, 0, true, false)
         }
         BodyCase::PagedSharedRangeRecovery => {
             BodyCase::PagedWorkerCohort(true, true, true, true, 0, true, true)
-        }
-        BodyCase::PagedAutomaticFixed(_) | BodyCase::PagedQualifiedRoute => {
-            BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::MixedWrite(30 | 32) => BodyCase::MixedWrite(10),
         BodyCase::MixedWrite(33) => BodyCase::MixedWrite(24),
@@ -3744,6 +3789,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::WorkerDeleteRecreate
             | BodyCase::WorkerRange
             | BodyCase::ColdRangeResume(_)
+            | BodyCase::PagedGroupCapacity(_)
             | BodyCase::LargeInterrupted
             | BodyCase::DigestRetry
             | BodyCase::ExactShortProof(_, _)
@@ -3864,14 +3910,15 @@ async fn run_body_execution(case: BodyCase) {
         };
         let library = if routing_alternate {
             SimLibrary::with_serials(&serial, vec![drive.clone(), alternate_drive.clone()], 2, 1)
-        } else if matches!(automatic_members, Some(253 | 254))
-            || matches!(
-                case,
-                BodyCase::CapacitySwap(..)
-                    | BodyCase::PagedDirectoryColdRecall
-                    | BodyCase::WorkerSharedPacked(..)
-            )
-        {
+        } else if matches!(
+            automatic,
+            Some(AutomaticPaged::NativeShort | AutomaticPaged::S3ShortRetry)
+        ) || matches!(
+            case,
+            BodyCase::CapacitySwap(..)
+                | BodyCase::PagedDirectoryColdRecall
+                | BodyCase::WorkerSharedPacked(..)
+        ) {
             SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1)
         } else {
             SimLibrary::new(1, 2, 1)
@@ -4484,6 +4531,71 @@ async fn run_body_execution(case: BodyCase) {
                         [eod as usize..eod as usize + prior_records.len()],
                     prior_records.as_slice()
                 );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        if let BodyCase::PagedGroupCapacity(total) = case {
+            use crate::managed_catalog::{ActiveUploadProgress, BodyAppendAdmission};
+            // Synthetic declarations only. The v9 reservation must reject a
+            // single extra physical record before claiming any original.
+            c.record_drive_write_space(&serial, route, epoch, head, 128 << 30, Confirmed(eod))
+                .await
+                .unwrap();
+            let start = volume.body_append_start().unwrap();
+            let before = device.command_log();
+            for bytes in [(64_u64 << 30) + 524_288, total] {
+                let mut cursor = start.clone();
+                let batch = Uuid::new_v4();
+                let mut members = Vec::new();
+                for index in 0..17 {
+                    let spec = ActiveUploadSpec {
+                        pool_id: pool.id,
+                        path: format!("/capacity-{index}").into_bytes(),
+                        operation_id: Uuid::new_v4(),
+                        expected_version: None,
+                        size: if index == 16 {
+                            bytes - (48 << 30)
+                        } else {
+                            3 << 30
+                        },
+                        digest: ContentDigest::Sha256([index; 32]),
+                    };
+                    let intent = c
+                        .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                        .await
+                        .unwrap();
+                    let member = BodyAppendAdmission::new_deferred_paged_visibility_group(
+                        route, batch, &cursor, &intent,
+                    )
+                    .unwrap();
+                    cursor.block = member.end_block();
+                    members.push(member);
+                }
+                let reserved = c.reserve_active_deferred_group(&members).await;
+                let expected = if bytes > (64 << 30) {
+                    assert!(matches!(reserved, Err(CatalogError::Invalid(_))));
+                    ActiveUploadProgress::Ready
+                } else {
+                    reserved.unwrap();
+                    ActiveUploadProgress::Pending
+                };
+                for member in &members {
+                    let request = member.original().request();
+                    assert_eq!(
+                        c.active_upload_progress(&request, route).await.unwrap(),
+                        expected
+                    );
+                    assert_eq!(c.active_upload_result(&request, route).await.unwrap(), None);
+                }
+                let root_path = pool_catalog_path(pool.id, b"/").unwrap();
+                let listed = c
+                    .list_active_children_for_route(&serial, &root_path, None, 100, route)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(listed.items.is_empty());
+                assert_eq!(device.command_log(), before);
             }
             std::fs::remove_dir_all(root).unwrap();
             return;
@@ -5295,7 +5407,7 @@ async fn run_body_execution(case: BodyCase) {
                 sg_epoch,
                 read_hop,
                 ip_catchup_fault,
-                automatic_members,
+                automatic,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 alternate_writer,
