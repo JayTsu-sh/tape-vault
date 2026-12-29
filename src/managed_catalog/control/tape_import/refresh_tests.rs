@@ -2278,6 +2278,12 @@ fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
     run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true, false, false));
 }
 
+#[test]
+#[ignore = "隔离 FDB；封存时在原 SG 通道之外定位到相同 DP EOD"]
+fn paged_ip_catchup_stale_seal_recovers_without_early_write() {
+    run_body_fixture(BodyCase::PagedIpStaleSeal);
+}
+
 fn assert_fresh_ip_dp_readbacks(
     trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
     dp_start: u64,
@@ -3354,6 +3360,7 @@ enum BodyCase {
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
     PagedDirectoryNormalCheckpoint(bool, bool, bool),
+    PagedIpStaleSeal,
     PagedDirectoryNormalPublishRecovery(bool),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
@@ -3646,7 +3653,9 @@ async fn run_body_execution(case: BodyCase) {
     } else {
         None
     };
+    let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal);
     let case = match case {
+        BodyCase::PagedIpStaleSeal => BodyCase::PagedDirectoryNormalCheckpoint(false, true, false),
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 0, true, false)
         }
@@ -11374,6 +11383,56 @@ async fn run_body_execution(case: BodyCase) {
                         let dp = library.cartridge(barcode).unwrap().partitions[1]
                             .objects
                             .clone();
+                        if stale_ip_seal {
+                            let before = device.command_log().len();
+                            let mut admissions = 0;
+                            let failed =
+                                Box::pin(c.checkpoint_deferred_ip_maintenance_with_admission(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    &device,
+                                    || {
+                                        admissions += 1;
+                                        // At the last admission immediately before sealing, change
+                                        // only the SG session epoch. The actual EOD still matches.
+                                        if admissions == 4 {
+                                            crate::tape::commands::TapeDrive::new(&device)
+                                                .deferred_locate(1, None)
+                                                .unwrap();
+                                        }
+                                        true
+                                    },
+                                ))
+                                .await;
+                            assert_eq!(admissions, 4);
+                            assert!(failed.is_err());
+                            assert!(
+                                !device.command_log()[before..].iter().any(|opcode| matches!(
+                                    *opcode,
+                                    crate::scsi::cdb::opcode::WRITE_6
+                                        | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                        | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                                ))
+                            );
+                            // DP Full normally has no idle work. Only a sealed original plan
+                            // makes it due even with periodic IP disabled.
+                            assert!(
+                                c.deferred_ip_maintenance_due_policy(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    false,
+                                    false
+                                )
+                                .await
+                                .unwrap()
+                            );
+                        }
                         if !force {
                             device.start_timing(std::time::Instant::now());
                             assert_eq!(
@@ -11390,7 +11449,17 @@ async fn run_body_execution(case: BodyCase) {
                                 Some(settled)
                             );
                             let trace = device.finish_timing();
-                            if sg && !readback_fault {
+                            if stale_ip_seal {
+                                assert_eq!(
+                                    trace
+                                        .iter()
+                                        .filter(|entry| entry.cdb[0]
+                                            == crate::scsi::cdb::opcode::WRITE_6)
+                                        .count(),
+                                    1,
+                                    "recover the sealed original with just one IP write"
+                                );
+                            } else if sg && !readback_fault {
                                 // Each old VCI is inspected, updated, and independently read back.
                                 assert_fresh_checkpoint_mam_reads(&trace, &[0, 0, 1, 1]);
                                 let locates = trace
