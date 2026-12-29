@@ -49,6 +49,14 @@
 ctl(){ ltfsctl -e "${EP:?}" "$@"; }
 tv(){ ctl -l "${LIB:?}" "$@"; }
 req(){ local tag=$1; shift; curl -sS -D "$tag.headers" -o "$tag.body" -w '%{http_code} %{size_download}\n' "$@"; }
+s3_put(){
+  local tag=$1 file=$2 digest
+  shift 2
+  digest=$(sha256sum < "$file") || return 1
+  digest=${digest%% *}
+  [[ $digest =~ ^[[:xdigit:]]{64}$ ]] || return 1
+  req "$tag" -H "x-amz-content-sha256: $digest" -T "$file" "$@"
+}
 # 仅在使用 S3 时设置。切换用例使用新 K，重新计算 BASE 和 OBJ
 BASE="${S3:?}/${BUCKET:?}"
 OBJ="$BASE/${K:?}/big.bin"
@@ -285,21 +293,27 @@ cmp "$V2" saved-v2.bin
 
 ### S　对象请求
 
-各组独立前缀。条件组先将 OBJ 指向专门的 V1 键，记录其强标签为 OLDTAG；覆盖后重新 HEAD 取 ETAG。分页前预置 k01 到 k05 五个键，NEXT 每次从上一页 NextContinuationToken 取 XML 解码后的原值。
+各组独立前缀。使用当前终端的 `s3_put` 按本次原件计算十六进制 SHA-256，计算后保持原件不变。摘要专项直接使用 `req`，避免自动补头。条件组先将 OBJ 指向专门的 V1 键，记录其强标签为 OLDTAG；覆盖后重新 HEAD 取 ETAG。分页前预置 k01 到 k05 五个键，NEXT 每次从上一页 NextContinuationToken 取 XML 解码后的原值。
 
 ```bash
-req put -T "$BIG" "$OBJ"
+s3_put put "$BIG" "$OBJ"
 req read "$OBJ"
 cmp "$BIG" read.body
 # 条件组
-req exists -H 'If-None-Match: *' -T "$V2" "$OBJ"
-req replace -H "If-Match: $OLDTAG" -T "$V2" "$OBJ"
-req expired -H "If-Match: $OLDTAG" -T "$V1" "$OBJ"
-# 摘要组
-SUM=$(openssl dgst -sha256 -binary "$V1" | openssl base64 -A)
+s3_put exists "$V2" -H 'If-None-Match: *' "$OBJ"
+s3_put replace "$V2" -H "If-Match: $OLDTAG" "$OBJ"
+s3_put expired "$V1" -H "If-Match: $OLDTAG" "$OBJ"
+# 摘要组。缺声明与格式错误应返回 400 InvalidDigest，正文不匹配应返回 400 BadDigest
+req missing -T "$V1" "$BASE/$K/missing"
+req malformed -H 'x-amz-content-sha256: invalid' -T "$V1" "$BASE/$K/malformed"
+SUM=$(set -o pipefail; openssl dgst -sha256 -binary "$V1" | openssl base64 -A) || exit 1
 req right -H "x-amz-checksum-sha256: $SUM" -T "$V1" "$BASE/$K/right"
 req wrong -H "x-amz-checksum-sha256: $SUM" -T "$V2" "$BASE/$K/wrong"
+for key in missing malformed wrong; do
+  req "head-$key" -I "$BASE/$K/$key"  # 各新键应为 404
+done
 req verify -H 'x-amz-checksum-mode: ENABLED' "$BASE/$K/right"
+cmp "$V1" verify.body
 # 分页组
 req p1 -G "$BASE" -d list-type=2 -d max-keys=2 --data-urlencode "prefix=$K/"
 req p2 -G "$BASE" -d list-type=2 -d max-keys=2 --data-urlencode "prefix=$K/" --data-urlencode "continuation-token=$NEXT"
@@ -527,6 +541,14 @@ FDB_LIB=$(dirname "$(awk '/libfdb_c[.]so/ {print $NF; exit}' "/proc/$PID/maps")"
 ctl(){ LD_LIBRARY_PATH="$FDB_LIB" "$BIN/ltfsctl" -e "$EP" "$@"; }
 tv(){ ctl -l "$LIB" "$@"; }
 req(){ local tag=$1; shift; curl -sS -D "$tag.headers" -o "$tag.body" -w '%{http_code} %{size_download}\n' "$@"; }
+s3_put(){
+  local tag=$1 file=$2 digest
+  shift 2
+  digest=$(sha256sum < "$file") || return 1
+  digest=${digest%% *}
+  [[ $digest =~ ^[[:xdigit:]]{64}$ ]] || return 1
+  req "$tag" -H "x-amz-content-sha256: $digest" -T "$file" "$@"
+}
 # 新版先设置 LLA、LLB。仅已核实的旧版物理直辖池可显式设置 SCOPE=legacy
 SCOPE=logical
 # 新版请先填写实际 LLA 和 LLB，不能照抄历史 UUID
@@ -634,21 +656,27 @@ cmp "$V2" saved-v2.bin
 
 ### S　对象请求
 
-各组独立前缀。条件组先将 OBJ 指向专门的 V1 键，记录其强标签为 OLDTAG；覆盖后重新 HEAD 取 ETAG。分页前预置 k01 到 k05 五个键，NEXT 每次从上一页 NextContinuationToken 取 XML 解码后的原值。
+各组独立前缀。使用当前终端的 `s3_put` 按本次原件计算十六进制 SHA-256，计算后保持原件不变。摘要专项直接使用 `req`，避免自动补头。条件组先将 OBJ 指向专门的 V1 键，记录其强标签为 OLDTAG；覆盖后重新 HEAD 取 ETAG。分页前预置 k01 到 k05 五个键，NEXT 每次从上一页 NextContinuationToken 取 XML 解码后的原值。
 
 ```bash
-req put -T "$BIG" "$OBJ"
+s3_put put "$BIG" "$OBJ"
 req read "$OBJ"
 cmp "$BIG" read.body
 # 条件组
-req exists -H 'If-None-Match: *' -T "$V2" "$OBJ"
-req replace -H "If-Match: $OLDTAG" -T "$V2" "$OBJ"
-req expired -H "If-Match: $OLDTAG" -T "$V1" "$OBJ"
-# 摘要组
-SUM=$(openssl dgst -sha256 -binary "$V1" | openssl base64 -A)
+s3_put exists "$V2" -H 'If-None-Match: *' "$OBJ"
+s3_put replace "$V2" -H "If-Match: $OLDTAG" "$OBJ"
+s3_put expired "$V1" -H "If-Match: $OLDTAG" "$OBJ"
+# 摘要组。缺声明与格式错误应返回 400 InvalidDigest，正文不匹配应返回 400 BadDigest
+req missing -T "$V1" "$BASE/$K/missing"
+req malformed -H 'x-amz-content-sha256: invalid' -T "$V1" "$BASE/$K/malformed"
+SUM=$(set -o pipefail; openssl dgst -sha256 -binary "$V1" | openssl base64 -A) || exit 1
 req right -H "x-amz-checksum-sha256: $SUM" -T "$V1" "$BASE/$K/right"
 req wrong -H "x-amz-checksum-sha256: $SUM" -T "$V2" "$BASE/$K/wrong"
+for key in missing malformed wrong; do
+  req "head-$key" -I "$BASE/$K/$key"  # 各新键应为 404
+done
 req verify -H 'x-amz-checksum-mode: ENABLED' "$BASE/$K/right"
+cmp "$V1" verify.body
 # 分页组
 req p1 -G "$BASE" -d list-type=2 -d max-keys=2 --data-urlencode "prefix=$K/"
 req p2 -G "$BASE" -d list-type=2 -d max-keys=2 --data-urlencode "prefix=$K/" --data-urlencode "continuation-token=$NEXT"
@@ -679,26 +707,26 @@ FT-S3-14 至 16 每条用独立 K。所有正常新建 PUT 可加 `If-None-Match
 
 ```bash
 # 14 元数据。仅当初次 PUT 成功且标签与 HEAD 对应时覆盖
-req attrs1 -T "$V1" -H 'If-None-Match: *' -H 'Content-Type: text/plain' -H "x-amz-meta-run: $K" "$BASE/$K/attrs"
+s3_put attrs1 "$V1" -H 'If-None-Match: *' -H 'Content-Type: text/plain' -H "x-amz-meta-run: $K" "$BASE/$K/attrs"
 req attrs-head1 -I "$BASE/$K/attrs"
 ETAG=$(awk 'tolower($1)=="etag:" {gsub(/\r/,"",$2);print $2}' attrs-head1.headers)
-req attrs2 -T "$V2" -H "If-Match: ${ETAG:?}" -H 'Content-Type: application/octet-stream' "$BASE/$K/attrs"
+s3_put attrs2 "$V2" -H "If-Match: ${ETAG:?}" -H 'Content-Type: application/octet-stream' "$BASE/$K/attrs"
 req attrs-check "$BASE/$K/attrs"
 cmp "$V2" attrs-check.body
 # 15 百分号编码。保留编码后的实际请求路径及两个读回结果
 SPACE_KEY='%E6%8A%A5%E5%91%8A%20A'
 PLUS_KEY='%E6%8A%A5%E5%91%8A%2BA'
-req space-put -T "$V1" -H 'If-None-Match: *' "$BASE/$K/$SPACE_KEY"
-req plus-put -T "$V2" -H 'If-None-Match: *' "$BASE/$K/$PLUS_KEY"
+s3_put space-put "$V1" -H 'If-None-Match: *' "$BASE/$K/$SPACE_KEY"
+s3_put plus-put "$V2" -H 'If-None-Match: *' "$BASE/$K/$PLUS_KEY"
 req encoded -G "$BASE" -d list-type=2 -d encoding-type=url --data-urlencode "prefix=$K/"
 req space-read "$BASE/$K/$SPACE_KEY"
 req plus-read "$BASE/$K/$PLUS_KEY"
 cmp "$V1" space-read.body && cmp "$V2" plus-read.body
 # 16 curl 保留原始路径，所有请求限定于本次前缀
-req file-a -H 'If-None-Match: *' -T "$V1" "$BASE/$K/a"
-req file-child --path-as-is -T "$V2" "$BASE/$K/a/b"
-req double-slash --path-as-is -T "$V2" "$BASE/$K//b"
-req dot-dir --path-as-is -T "$V2" "$BASE/$K/./c"
+s3_put file-a "$V1" -H 'If-None-Match: *' "$BASE/$K/a"
+s3_put file-child "$V2" --path-as-is "$BASE/$K/a/b"
+s3_put double-slash "$V2" --path-as-is "$BASE/$K//b"
+s3_put dot-dir "$V2" --path-as-is "$BASE/$K/./c"
 req after-invalid "$BASE?list-type=2&prefix=$K/"
 req file-a-check "$BASE/$K/a"
 cmp "$V1" file-a-check.body

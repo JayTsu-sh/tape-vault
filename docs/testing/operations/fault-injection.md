@@ -132,13 +132,18 @@ sha256sum "$SRC" | tee source.sha256
 OBJ="${S3_ENDPOINT:?填写S3入口}/${BUCKET:?填写测试桶}/$RUN_ID/$CASE_ID/object-A"
 ```
 
+每次按实际上传文件重新计算 SHA-256，计算后保持原件不变。故障轮先通过原操作 ID 和服务端事件或设备命令轨迹确认命中指定阶段，再注入故障。摘要错误、条件拒绝或未命中目标窗口均不得计为故障覆盖。
+
 仅在获准写入的步骤执行首次 PUT。预期 HTTP 200，记录响应头、接收时间、实际卷、正文持久证明、FDB 发布与原回执。同步索引路径另核 S4。满足 ADR 0009 延迟条件时记录索引欠账、保护预约与后续结清，单独验证回执后至索引完成前的直接 GET。内部 202 仅代表待确认。
 
 中断后按[新 PUT 与旧封存恢复](../cases/07-archive-read.md#put-recovery)分轮判定。新 PUT 进程退出后不得要求接任端找回匿名缓冲。先核实原尝试与物理范围，未决时禁止重发。明确允许重试后，原生及显式多副本接口按原请求身份续跑。普通 S3 未传操作号时按原条件重新 PUT 将启动新请求，须分别记录原操作和新分配的内部 ID，见 [HA-S3-02](../cases/08-s3.md#ha-s3-02)。首次已指定操作号时按同一 UUID 与指纹核原结果，见 [HA-S3-03](../cases/08-s3.md#ha-s3-03)。旧封存兼容轮保留来源和摘要，不能用新请求制造旧夹具。
 
 ```bash
+SHA=$(sha256sum < "${SRC:?}") || exit 1
+SHA=${SHA%% *}
+[[ $SHA =~ ^[[:xdigit:]]{64}$ ]] || exit 1
 date -Ins
-curl -sS -D put.headers -o put.response -w '%{http_code}\n' -H 'If-None-Match: *' -T "$SRC" "$OBJ"
+curl -sS -D put.headers -H "x-amz-content-sha256: $SHA" -o put.response -w '%{http_code}\n' -H 'If-None-Match: *' -T "$SRC" "$OBJ"
 date -Ins
 cat put.headers
 ```
@@ -162,7 +167,10 @@ printf 'cmp exit=%s\n' "$?"
 仅覆盖用例对本次专用键执行。V2 为已生成且摘要不同的文件路径。旧条件拒绝试验须先确认 V2 已发布，再用保留的 V1 标签尝试条件写，保存独立输出。
 
 ```bash
-curl -sS -D replace.headers -o replace.response -w '%{http_code}\n' \
+SHA=$(sha256sum < "${V2:?}") || exit 1
+SHA=${SHA%% *}
+[[ $SHA =~ ^[[:xdigit:]]{64}$ ]] || exit 1
+curl -sS -D replace.headers -H "x-amz-content-sha256: $SHA" -o replace.response -w '%{http_code}\n' \
   -H "If-Match: ${ETAG_V1:?填写原始带引号的ETag}" -T "${V2:?填写V2文件}" "$OBJ"
 ```
 

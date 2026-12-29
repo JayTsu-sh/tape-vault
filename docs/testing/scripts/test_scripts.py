@@ -1,4 +1,5 @@
 """Offline regression checks for the catalog and planner."""
+import re
 import unittest
 from unittest.mock import patch
 import check_cli
@@ -42,6 +43,36 @@ class Tests(unittest.TestCase):
             protocol = c.path.name.startswith(('21-', '22-'))
             self.assertEqual(c.link in out['protocol-regression'], protocol)
             self.assertEqual(c.link in out['business-acceptance'], not protocol)
+
+    def test_s3_card_upload_digests(self):
+        card = (ROOT/'operations/hardware.md').read_text(encoding='utf8')
+        helpers = re.findall(r'^s3_put\(\)\{.*?^\}', card, re.M | re.S)
+        self.assertEqual(len(helpers), 2)
+        self.assertEqual(helpers[0], helpers[1])
+        self.assertIn('sha256sum < "$file"', helpers[0])
+        self.assertIn('-H "x-amz-content-sha256: $digest" -T "$file"', helpers[0])
+        for section in card.split('## 昆腾单驱适配'):
+            for tag, file in [('put','BIG'), ('exists','V2'), ('replace','V2'), ('expired','V1')]:
+                self.assertIn(f's3_put {tag} "${file}"', section)
+            self.assertIn('req missing -T "$V1"', section)
+            self.assertIn("req malformed -H 'x-amz-content-sha256: invalid'", section)
+            self.assertIn('req wrong -H "x-amz-checksum-sha256: $SUM" -T "$V2"', section)
+        # Only the deliberate missing-digest control may bypass both declarations.
+        for line in card.splitlines():
+            if re.search(r' (?:-T|--upload-file) ', line) and not line.startswith('req missing '):
+                self.assertRegex(line, r'x-amz-(?:content|checksum)-sha256:', line)
+
+    def test_fault_card_hashes_each_upload_source(self):
+        card = (ROOT/'operations/fault-injection.md').read_text(encoding='utf8')
+        sources = []
+        for block in re.findall(r'^```bash\n(.*?)^```', card, re.M | re.S):
+            for match in re.finditer(r' (?:-T|--upload-file) "\$\{?(\w+)', block):
+                source = match[1]
+                sources.append(source)
+                before = block[:match.start()]
+                self.assertIn('sha256sum < "${'+source+':?}"', before)
+                self.assertIn('-H "x-amz-content-sha256: $SHA"', before)
+        self.assertEqual(sources, ['SRC', 'V2'])
 
     def test_hardware_windows(self):
         for group in ('ASG','FMT','EXP','INB'):
