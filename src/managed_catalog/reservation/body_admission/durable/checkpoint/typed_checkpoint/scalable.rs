@@ -248,6 +248,17 @@ async fn writer_at(
     epoch: u64,
     reservation: ReservationKey,
 ) -> Result<()> {
+    writer_for_ip_at(tr, prefix, route, epoch, reservation, None).await
+}
+
+async fn writer_for_ip_at(
+    tr: &Transaction,
+    prefix: &PagedPrefixProof,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
+    maintenance: Option<&[u8]>,
+) -> Result<()> {
     let leader = &prefix.first_leader;
     let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
         tr,
@@ -259,7 +270,16 @@ async fn writer_at(
     )
     .await?;
     volume_write_binding::require_execution_at(tr, namespace, leader.volume_id, epoch).await?;
-    if namespace != leader.namespace || active_volume::recovery_active(tr, leader.volume_id).await?
+    if namespace != leader.namespace
+        || active_volume::ordinary_recovery_active(tr, leader.volume_id).await?
+        || tr
+            .get(
+                &active_volume::deferred_maintenance_key(leader.volume_id),
+                false,
+            )
+            .await?
+            .as_deref()
+            != maintenance
     {
         return Err(bad());
     }
@@ -511,7 +531,7 @@ fn verify_checkpoint_group(
 impl ManagedCatalog {
     /// Read the exact archived heterogeneous prefix under the retained
     /// strict lane before authorizing same-generation IP catch-up.
-    pub(in super::super) async fn verify_paged_shared_prefix_for_ip(
+    pub(in super::super) async fn verify_paged_shared_prefix_for_ip<'a>(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
@@ -519,8 +539,9 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         base: ActiveIndexIdentity,
         plan_sha: [u8; 32],
-        transport: &SharedCheckpointTransport<'_>,
-    ) -> TapeResult<u64> {
+        maintenance: Option<&[u8]>,
+        transport: &'a SharedCheckpointTransport<'_>,
+    ) -> TapeResult<(u64, LtfsVolume<'a>)> {
         let (prefix, issued, physical) = {
             let tr = self.scalable_tr()?;
             let history = active_volume::deferred_checkpoint_history_at(&tr, base)
@@ -576,7 +597,7 @@ impl ManagedCatalog {
             {
                 return Err(catalog(bad()));
             }
-            writer_at(&tr, &prefix, route, epoch, reservation)
+            writer_for_ip_at(&tr, &prefix, route, epoch, reservation, maintenance)
                 .await
                 .map_err(catalog)?;
             let issued = issued_at(&tr, &prefix)
@@ -597,7 +618,7 @@ impl ManagedCatalog {
             }
             (prefix, issued, retirement.physical)
         };
-        let mounted = LtfsVolume::mount_for_deferred_recovery(transport, reservation)?;
+        let mut mounted = LtfsVolume::mount_for_deferred_recovery(transport, reservation)?;
         if mounted.verified_deferred_recovery_index_construct()? != issued.plan.dp
             || mounted.recovery().dp.eod != physical.eod
         {
@@ -607,7 +628,7 @@ impl ManagedCatalog {
         for ordinal in 0..prefix.group_count {
             let group = {
                 let tr = self.scalable_tr()?;
-                writer_at(&tr, &prefix, route, epoch, reservation)
+                writer_for_ip_at(&tr, &prefix, route, epoch, reservation, maintenance)
                     .await
                     .map_err(catalog)?;
                 require_issued_at(&tr, &prefix, &issued)
@@ -639,7 +660,8 @@ impl ManagedCatalog {
             verify_checkpoint_group(&group, &mounted, transport, reservation)?.check(transport)?;
         }
         transport.check()?;
-        Ok(physical.eod)
+        mounted.retain_deferred_mount_after_shared_reads(transport)?;
+        Ok((physical.eod, mounted))
     }
 
     fn scalable_tr(&self) -> TapeResult<Transaction> {
@@ -1042,6 +1064,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn ScsiTransport,
         dp_only: bool,
+        retained: &mut Option<Box<DeferredVolumeSession>>,
         mut admit: impl FnMut() -> bool,
     ) -> TapeResult<Option<IssuedPlan>> {
         let (expected_files, recorded) = {
@@ -1071,15 +1094,38 @@ impl ManagedCatalog {
             return Ok(None);
         }
         self.verify_scalable_claims(prefix).await?;
-        let strict = prefix
-            .has_shared
+        // A fresh DP-only checkpoint can retain its verified old IP and
+        // body evidence only when the current lane proves every command
+        // transition. This applies to ordinary qualified SG lanes too;
+        // unsupported ordinary lanes keep the independent recovery path.
+        let fresh_dp = recorded.is_none()
+            && dp_only
+            && crate::scsi::transport::shared_medium_evidence(device).is_ok();
+        let strict = (prefix.has_shared || fresh_dp)
             .then(|| SharedCheckpointTransport::new(device))
             .transpose()?;
         let device: &dyn ScsiTransport = strict
             .as_ref()
             .map_or(device, |transport| transport as &dyn ScsiTransport);
         let (handle, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
-        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let session = take_retained_paged_session(retained, fresh_dp, prefix, device, reservation);
+        let hot = session.is_some();
+        log::debug!(
+            "分页 DP 检查点实际会话复用 volume={} continuous={hot}",
+            prefix.base.volume_uuid
+        );
+        let usage = session
+            .as_ref()
+            .and_then(|session| session.first_group_usage());
+        let mut volume = if let Some(session) = session {
+            strict
+                .as_ref()
+                .ok_or_else(|| catalog(bad()))?
+                .require_unmodified_mount(device)?;
+            session.resume_paged_checkpoint(device, reservation)?
+        } else {
+            LtfsVolume::mount_for_deferred_recovery(device, reservation)?
+        };
         let current = volume.verified_deferred_recovery_index_construct()?;
         let mut physical_files = 0u64;
         volume.index().walk_files(|_, _| physical_files += 1);
@@ -1169,28 +1215,38 @@ impl ManagedCatalog {
             )
             .map_err(catalog)?;
             let mut admission = Ok(());
-            let restored = volume.restore_deferred_body_with_admission(recovery, || {
-                if !admit() {
-                    return false;
-                }
-                admission = futures_executor::block_on(tokio::task::unconstrained(
-                    self.verify_scalable_unissued_at(
-                        prefix,
-                        route,
-                        epoch,
-                        reservation,
-                        expected_files,
-                    ),
-                ));
-                if admission.is_ok()
-                    && let Some(transport) = &strict
-                {
-                    admission = transport.permit_recovery_body_barrier();
-                }
-                admission.is_ok()
-            })?;
+            let restored = if hot {
+                volume.verify_retained_paged_checkpoint(recovery)?;
+                self.verify_scalable_unissued_at(prefix, route, epoch, reservation, expected_files)
+                    .await?;
+                true
+            } else {
+                volume.restore_deferred_body_with_admission(recovery, || {
+                    if !admit() {
+                        return false;
+                    }
+                    admission = futures_executor::block_on(tokio::task::unconstrained(
+                        self.verify_scalable_unissued_at(
+                            prefix,
+                            route,
+                            epoch,
+                            reservation,
+                            expected_files,
+                        ),
+                    ));
+                    if admission.is_ok()
+                        && let Some(transport) = &strict
+                    {
+                        admission = transport.permit_recovery_body_barrier();
+                    }
+                    admission.is_ok()
+                })?
+            };
             admission?;
             if !restored || !admit() {
+                if hot {
+                    *retained = save_retained_paged_session(volume, usage);
+                }
                 return Ok(None);
             }
             let prepared = if dp_only {
@@ -1224,6 +1280,9 @@ impl ManagedCatalog {
                 return Err(TapeError::ReadIntegrity("分页原封存发令通道改变"));
             }
             if !admit() {
+                if hot {
+                    *retained = save_retained_paged_session(volume, usage);
+                }
                 return Ok(None);
             }
             tr.set(&key_for(leader), &issued.raw);
@@ -1252,18 +1311,27 @@ impl ManagedCatalog {
             if let Some(transport) = &strict {
                 transport.permit_mutations()?;
             }
-            let receipt =
-                volume.commit_sealed_deferred_checkpoint(&SealedDeferredCheckpoint { prepared })?;
+            let sealed = SealedDeferredCheckpoint { prepared };
+            let receipt = if fresh_dp {
+                let transport = strict
+                    .as_ref()
+                    .expect("fresh DP checkpoint has strict lane");
+                volume.commit_fresh_dp_checkpoint(&sealed, || transport.check())?
+            } else {
+                volume.commit_sealed_deferred_checkpoint(&sealed)?
+            };
             (receipt, issued)
         };
         if let Some(transport) = &strict {
             transport.check()?;
-            let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
-            volume.verify_shared_checkpoint_vci(
-                receipt.description(),
-                receipt.dp_eod(),
-                &witness,
-            )?;
+            if prefix.has_shared {
+                let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
+                volume.verify_shared_checkpoint_vci(
+                    receipt.description(),
+                    receipt.dp_eod(),
+                    &witness,
+                )?;
+            }
             transport.check()?;
         }
         self.confirm_scalable_physical(
@@ -1287,6 +1355,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn ScsiTransport,
         dp_only: bool,
+        retained: &mut Option<Box<DeferredVolumeSession>>,
         admit: impl FnMut() -> bool,
         #[cfg(test)] stop_after_one: bool,
         #[cfg(test)] lose_reply: bool,
@@ -1306,7 +1375,16 @@ impl ManagedCatalog {
         let issued = match physically_confirmed {
             Some(issued) => issued,
             None => match self
-                .run_scalable_physical(prefix, route, epoch, reservation, device, dp_only, admit)
+                .run_scalable_physical(
+                    prefix,
+                    route,
+                    epoch,
+                    reservation,
+                    device,
+                    dp_only,
+                    retained,
+                    admit,
+                )
                 .await?
             {
                 Some(issued) => issued,

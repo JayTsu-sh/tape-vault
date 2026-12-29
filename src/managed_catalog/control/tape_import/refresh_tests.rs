@@ -2261,13 +2261,61 @@ fn paged_typed_checkpoint_settles_original_and_migrates_directory() {
 #[test]
 #[ignore = "隔离 FDB；普通守护下的分页 DP Full 和原代 IP 追平"]
 fn paged_normal_checkpoint_without_global_medium_token() {
-    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(false));
+    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(
+        false, false, false,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB；普通 SG-like 分页强制 IP 追平复用严格 mount"]
+fn paged_normal_sg_ip_catchup_retains_mount() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(false, true, false));
 }
 
 #[test]
 #[ignore = "隔离 FDB；强制 Full 恢复已封存 DP-only 后必须追平原代 IP"]
 fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
-    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true));
+    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true, false, false));
+}
+
+fn assert_fresh_checkpoint_mam_reads(
+    trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
+    vci_partitions: &[u8],
+) {
+    use crate::ltfs::mam::{ATTR_VCI, ATTR_VCR};
+    use crate::scsi::cdb;
+    let barrier = trace
+        .iter()
+        .rposition(|entry| entry.cdb == cdb::write_filemarks(0) && entry.status == Some(0))
+        .expect("fresh checkpoint requires a successful physical barrier");
+    let reads = trace[barrier + 1..]
+        .iter()
+        .filter(|entry| entry.cdb[0] == cdb::opcode::READ_ATTRIBUTE)
+        .map(|entry| {
+            assert_eq!(entry.status, Some(0));
+            (
+                entry.cdb[7],
+                u16::from_be_bytes([entry.cdb[8], entry.cdb[9]]),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut expected = vec![(0, ATTR_VCR)];
+    expected.extend(
+        vci_partitions
+            .iter()
+            .map(|&partition| (partition, ATTR_VCI)),
+    );
+    expected.push((0, ATTR_VCR));
+    assert_eq!(
+        reads, expected,
+        "post-barrier and final VCR must bracket both physical VCI reads"
+    );
+}
+
+#[test]
+#[ignore = "isolated FDB; fresh SG DP index readback loses original lane"]
+fn paged_fresh_dp_readback_loses_lane_recovers_original_checkpoint() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(false, true, true));
 }
 
 #[test]
@@ -2463,9 +2511,63 @@ fn paged_shared_range_ordinary_worker_retains_common_prefix() {
 }
 
 #[test]
+#[ignore = "isolated FDB and guarded worker; fresh IP success with unknown MAM response, then cold recovery"]
+fn paged_shared_ip_catchup_resumes_after_vci_failure() {
+    run_body_fixture(BodyCase::PagedSharedIpCatchupFault);
+}
+
+#[test]
 #[ignore = "isolated FDB and guarded worker; Range then short shared original after DP-only checkpoint"]
 fn paged_range_shared_worker_after_ip_debt() {
     run_body_fixture(BodyCase::PagedSharedAfterIpDebt);
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG-epoch worker; ordinary and shared paged DP checkpoint"]
+fn paged_dp_checkpoint_retains_ip_on_sg_epoch_lane() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtSg);
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker; retain original paged checkpoint after catalog GET"]
+fn paged_dp_checkpoint_after_verified_get() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHop);
+}
+
+#[test]
+#[ignore = "requires isolated FoundationDB; original GET command comparison"]
+fn paged_dp_checkpoint_get_without_observer_baseline() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopBaseline);
+}
+
+#[test]
+#[ignore = "requires isolated FoundationDB"]
+fn paged_dp_checkpoint_after_verified_get_stale_receipt() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopStale);
+}
+
+#[test]
+#[ignore = "requires isolated FoundationDB"]
+fn paged_dp_checkpoint_after_verified_get_failed_completion() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopFailed);
+}
+
+#[test]
+#[ignore = "requires isolated FoundationDB; failed original read-reanchor EOD LOCATE"]
+fn paged_dp_checkpoint_reanchor_unknown_command_isolated() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault);
+}
+
+#[test]
+#[ignore = "isolated FDB; failed final position after sealing the original DP plan"]
+fn paged_dp_checkpoint_final_position_fault_preserves_seal() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopPositionFault);
+}
+
+#[test]
+#[ignore = "isolated FDB; checkpoint-only GET evidence cannot authorize a PUT after yielding"]
+fn paged_dp_checkpoint_after_get_yield_keeps_write_route_closed() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopYield);
 }
 
 #[test]
@@ -3181,7 +3283,7 @@ enum BodyCase {
     PagedDirectoryVisibility,
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
-    PagedDirectoryNormalCheckpoint(bool),
+    PagedDirectoryNormalCheckpoint(bool, bool, bool),
     PagedDirectoryNormalPublishRecovery(bool),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
@@ -3192,7 +3294,16 @@ enum BodyCase {
     PagedWorkerCohort(bool, bool, bool, bool, usize, bool, bool),
     PagedSharedFault,
     PagedSharedRange,
+    PagedSharedIpCatchupFault,
     PagedSharedAfterIpDebt,
+    PagedSharedAfterIpDebtSg,
+    PagedSharedAfterIpDebtReadHop,
+    PagedSharedAfterIpDebtReadHopBaseline,
+    PagedSharedAfterIpDebtReadHopStale,
+    PagedSharedAfterIpDebtReadHopFailed,
+    PagedSharedAfterIpDebtReadHopReanchorFault,
+    PagedSharedAfterIpDebtReadHopYield,
+    PagedSharedAfterIpDebtReadHopPositionFault,
     PagedSharedRecoveryAfterIpDebt,
     PagedSharedTypedRecovery,
     PagedSharedRangeRecovery,
@@ -3394,14 +3505,43 @@ async fn run_body_execution(case: BodyCase) {
     // Reuse the exact physical/FDB scenario with only SG observations.
     let sg_epoch = matches!(
         case,
-        BodyCase::MixedWrite(30 | 31 | 32) | BodyCase::SharedDeferredFault(8)
+        BodyCase::MixedWrite(30 | 31 | 32)
+            | BodyCase::SharedDeferredFault(8)
+            | BodyCase::PagedSharedAfterIpDebtSg
+            | BodyCase::PagedSharedAfterIpDebtReadHop
+            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
+            | BodyCase::PagedSharedAfterIpDebtReadHopStale
+            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
+            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopYield
+            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
     );
+    use crate::daemon::drive::ReadHopFixture;
+    let read_hop = match case {
+        BodyCase::PagedSharedAfterIpDebtReadHop => Some(ReadHopFixture::Complete),
+        BodyCase::PagedSharedAfterIpDebtReadHopBaseline => Some(ReadHopFixture::Baseline),
+        BodyCase::PagedSharedAfterIpDebtReadHopStale => Some(ReadHopFixture::Stale),
+        BodyCase::PagedSharedAfterIpDebtReadHopFailed => Some(ReadHopFixture::Failed),
+        BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault => Some(ReadHopFixture::ReanchorFault),
+        BodyCase::PagedSharedAfterIpDebtReadHopYield => Some(ReadHopFixture::Yield),
+        BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => Some(ReadHopFixture::PositionFault),
+        _ => None,
+    };
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
     let shared_group = matches!(
         case,
         BodyCase::PagedSharedFault
             | BodyCase::PagedSharedRange
+            | BodyCase::PagedSharedIpCatchupFault
             | BodyCase::PagedSharedAfterIpDebt
+            | BodyCase::PagedSharedAfterIpDebtSg
+            | BodyCase::PagedSharedAfterIpDebtReadHop
+            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
+            | BodyCase::PagedSharedAfterIpDebtReadHopStale
+            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
+            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopYield
+            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
             | BodyCase::PagedSharedTypedRecovery
             | BodyCase::PagedSharedRangeRecovery
@@ -3409,13 +3549,23 @@ async fn run_body_execution(case: BodyCase) {
     );
     let prior_ip_debt = matches!(
         case,
-        BodyCase::PagedSharedAfterIpDebt | BodyCase::PagedSharedRecoveryAfterIpDebt
+        BodyCase::PagedSharedAfterIpDebt
+            | BodyCase::PagedSharedAfterIpDebtSg
+            | BodyCase::PagedSharedAfterIpDebtReadHop
+            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
+            | BodyCase::PagedSharedAfterIpDebtReadHopStale
+            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
+            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopYield
+            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
+            | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let shared_recovery = matches!(
         case,
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
+    let ip_catchup_fault = matches!(case, BodyCase::PagedSharedIpCatchupFault);
     let automatic_members = if let BodyCase::PagedAutomaticFixed(count) = case {
         Some(count)
     } else {
@@ -3428,7 +3578,17 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedFault => {
             BodyCase::PagedWorkerCohort(true, true, true, false, 0, true, false)
         }
-        BodyCase::PagedSharedRange | BodyCase::PagedSharedAfterIpDebt => {
+        BodyCase::PagedSharedIpCatchupFault
+        | BodyCase::PagedSharedRange
+        | BodyCase::PagedSharedAfterIpDebt
+        | BodyCase::PagedSharedAfterIpDebtSg
+        | BodyCase::PagedSharedAfterIpDebtReadHop
+        | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
+        | BodyCase::PagedSharedAfterIpDebtReadHopStale
+        | BodyCase::PagedSharedAfterIpDebtReadHopFailed
+        | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+        | BodyCase::PagedSharedAfterIpDebtReadHopYield
+        | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::PagedSharedTypedRecovery => {
@@ -5027,6 +5187,9 @@ async fn run_body_execution(case: BodyCase) {
                 range_group,
                 route_qualified,
                 prior_ip_debt,
+                sg_epoch,
+                read_hop,
+                ip_catchup_fault,
                 automatic_members,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
@@ -10834,9 +10997,15 @@ async fn run_body_execution(case: BodyCase) {
                         std::fs::remove_dir_all(root).unwrap();
                         return;
                     }
-                    if let BodyCase::PagedDirectoryNormalCheckpoint(force) = case {
+                    if let BodyCase::PagedDirectoryNormalCheckpoint(force, sg, readback_fault) =
+                        case
+                    {
                         drop(volume);
-                        let device = device.fixture_without_medium_token();
+                        let device = if sg {
+                            device.fixture_sg_epoch()
+                        } else {
+                            device.fixture_without_medium_token()
+                        };
                         let before = device.command_log().len();
                         assert!(
                             Box::pin(c.checkpoint_published_deferred_body_with_admission(
@@ -10899,30 +11068,77 @@ async fn run_body_execution(case: BodyCase) {
                         // The ordinary guarded lane may lack a global medium
                         // mutation token, as SG does. Keep exact original body
                         // SHA, DP construct, and the retained IP identity.
-                        device.inject(crate::scsi::onboarding_test_fixture::Fault {
-                            opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
-                            action:
-                                crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
-                                    sense_key: 6,
-                                    asc: 0x29,
-                                    ascq: 0,
-                                },
-                            after: 0,
-                            remaining: 1,
-                        });
-                        assert!(
-                            Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                        if readback_fault {
+                            let before = device.command_log().len();
+                            device.start_timing(std::time::Instant::now());
+                            let failed = Box::pin(c.fixture_checkpoint_ordinary_typed_with_hooks(
                                 leader,
                                 route,
                                 epoch,
                                 reservation,
                                 &device,
-                                true,
-                                || true,
+                                || {
+                                    // The original body is already read. The
+                                    // next READ is the freshly sealed index's
+                                    // opening mark after successful WRITE/WFM0.
+                                    device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                                        opcode: crate::scsi::cdb::opcode::READ_6,
+                                        action: crate::scsi::onboarding_test_fixture::FaultAction::InvalidateGuardedLane,
+                                        after: 0,
+                                        remaining: 1,
+                                    });
+                                    Ok(())
+                                },
                             ))
-                            .await
-                            .is_err()
-                        );
+                            .await;
+                            assert!(failed.is_err(), "changed lane must not settle a fresh DP");
+                            assert_fresh_checkpoint_mam_reads(&device.finish_timing(), &[0, 1]);
+                            let commands = device.command_log();
+                            let commands = &commands[before..];
+                            let index = commands
+                                .iter()
+                                .rposition(|opcode| *opcode == crate::scsi::cdb::opcode::WRITE_6)
+                                .expect("new DP was written");
+                            assert_eq!(
+                                commands
+                                    .iter()
+                                    .filter(|opcode| **opcode == crate::scsi::cdb::opcode::WRITE_6)
+                                    .count(),
+                                1
+                            );
+                            assert!(
+                                commands[index + 1..].contains(&crate::scsi::cdb::opcode::READ_6)
+                            );
+                            assert!(
+                                crate::scsi::transport::ScsiTransport::guarded_handle_id(&device)
+                                    .is_none()
+                            );
+                        } else {
+                            device.inject(crate::scsi::onboarding_test_fixture::Fault {
+                                opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
+                                action:
+                                    crate::scsi::onboarding_test_fixture::FaultAction::CheckCondition {
+                                        sense_key: 6,
+                                        asc: 0x29,
+                                        ascq: 0,
+                                    },
+                                after: 0,
+                                remaining: 1,
+                            });
+                            assert!(
+                                Box::pin(c.checkpoint_published_deferred_body_with_admission(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    &device,
+                                    true,
+                                    || true,
+                                ))
+                                .await
+                                .is_err()
+                            );
+                        }
                         device.clear_faults();
                         assert_eq!(
                             c.observed_active_volume_index(&serial, volume_id)
@@ -10930,7 +11146,33 @@ async fn run_body_execution(case: BodyCase) {
                                 .unwrap(),
                             head
                         );
+                        assert_eq!(
+                            c.pending_deferred_body(&serial, route, epoch, volume_id, reservation)
+                                .await
+                                .unwrap(),
+                            Some(leader.clone()),
+                            "failed fresh checkpoint must retain its original plan"
+                        );
                         child("published");
+                        let device = if readback_fault {
+                            // The original simulator handle cannot be
+                            // requalified after lane loss. Reopen the same
+                            // nexus while retaining and checking its current
+                            // writer authority and reservation.
+                            let reopened = library.drive(0).fixture_sg_epoch();
+                            reopened.fixture_set_execution_guard(Some((
+                                owner.claim.round,
+                                &paged_get_permission as *const _ as usize,
+                            )));
+                            crate::scsi::reservation::verify_holder_without_ua_retry(
+                                &reopened,
+                                reservation,
+                            )
+                            .unwrap();
+                            reopened
+                        } else {
+                            device
+                        };
                         // A successful external LOCATE after the original
                         // SHA readback changes only the SG-like session
                         // epoch. FDB and physical PR remain current; the
@@ -10976,6 +11218,9 @@ async fn run_body_execution(case: BodyCase) {
                         let original_dp = library.cartridge(barcode).unwrap().partitions[1]
                             .objects
                             .clone();
+                        if readback_fault {
+                            device.start_timing(std::time::Instant::now());
+                        }
                         let settled =
                             Box::pin(c.checkpoint_published_deferred_body_with_admission(
                                 leader,
@@ -10989,6 +11234,15 @@ async fn run_body_execution(case: BodyCase) {
                             .await
                             .unwrap()
                             .unwrap();
+                        if readback_fault {
+                            let trace = device.finish_timing();
+                            assert!(
+                                trace.iter().any(|command| {
+                                    command.cdb == crate::scsi::cdb::locate_eod_16(1)
+                                }),
+                                "original sealed recovery must explicitly locate actual EOD"
+                            );
+                        }
                         assert_eq!(settled.generation, head.generation + 1);
                         assert!(!settled.incremental);
                         let writes = device.command_log()[before..]
@@ -11045,6 +11299,7 @@ async fn run_body_execution(case: BodyCase) {
                             .objects
                             .clone();
                         if !force {
+                            device.start_timing(std::time::Instant::now());
                             assert_eq!(
                                 Box::pin(c.checkpoint_deferred_ip_maintenance(
                                     &serial,
@@ -11058,6 +11313,42 @@ async fn run_body_execution(case: BodyCase) {
                                 .unwrap(),
                                 Some(settled)
                             );
+                            let trace = device.finish_timing();
+                            if sg && !readback_fault {
+                                // Each old VCI is inspected, updated, and independently read back.
+                                assert_fresh_checkpoint_mam_reads(&trace, &[0, 0, 1, 1]);
+                                let locates = trace
+                                    .iter()
+                                    .filter(|command| {
+                                        command.cdb[0] == crate::scsi::cdb::opcode::LOCATE_16
+                                    })
+                                    .collect::<Vec<_>>();
+                                let labels = locates
+                                    .iter()
+                                    .filter(|command| {
+                                        command.cdb
+                                            == crate::scsi::cdb::locate_16(0, 2, true, false)
+                                    })
+                                    .count();
+                                let changes = locates
+                                    .windows(2)
+                                    .filter(|pair| pair[0].cdb[3] != pair[1].cdb[3])
+                                    .count();
+                                let diagnostic = format!(
+                                    "ordinary SG IP catch-up: {labels} label LOCATE, {} total LOCATE, {changes} partition changes",
+                                    locates.len()
+                                );
+                                eprintln!("{diagnostic}");
+                                assert!(labels <= 1 && changes <= 3, "{diagnostic}");
+                                assert_eq!(
+                                    trace
+                                        .iter()
+                                        .filter(|command| command.cdb[0]
+                                            == crate::scsi::cdb::opcode::WRITE_6)
+                                        .count(),
+                                    1
+                                );
+                            }
                         }
                         assert_eq!(
                             library.cartridge(barcode).unwrap().partitions[1].objects,
@@ -11073,6 +11364,16 @@ async fn run_body_execution(case: BodyCase) {
                         drop(tr);
                         child("settled");
                         let mounted = LtfsVolume::mount(&device).unwrap();
+                        if sg {
+                            let recovery = mounted.recovery();
+                            assert!(recovery.ip.hint_used && recovery.dp.hint_used);
+                            for partition in [&recovery.ip, &recovery.dp] {
+                                assert_eq!(
+                                    partition.last_index.as_ref().unwrap().index.generation,
+                                    settled.generation
+                                );
+                            }
+                        }
                         for intent in &intents {
                             assert!(
                                 mounted
@@ -16147,6 +16448,37 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap()
                         .is_none()
                 );
+                if case == BodyCase::CommonHot {
+                    use crate::scsi::cdb::opcode;
+                    device.start_timing(std::time::Instant::now());
+                    let full = Box::pin(c.checkpoint_deferred_ip_maintenance(
+                        &serial, route, epoch, volume_id, reservation, &device,
+                    )).await.unwrap().unwrap();
+                    assert_eq!(full.generation, settled.generation + 1);
+                    assert!(!full.incremental);
+                    let trace = device.finish_timing();
+                    let mut partition = None;
+                    let mut writes = [None; 2];
+                    let mut reads = [Vec::new(), Vec::new()];
+                    for command in &trace {
+                        match command.cdb[0] {
+                            opcode::LOCATE_16 => partition = Some(command.cdb[3] as usize),
+                            opcode::WRITE_6 => {
+                                writes[partition.unwrap()] = Some(command.requested_bytes);
+                                reads.iter_mut().for_each(Vec::clear);
+                            }
+                            opcode::READ_6 if writes.iter().all(Option::is_some) => {
+                                // Filemarks and short variable records both return CHECK
+                                // CONDITION. The strict reader validated their sense above.
+                                reads[partition.unwrap()].push(command.transferred_bytes.unwrap());
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (records, written) in reads.iter().zip(writes) {
+                        assert_eq!(records, &[0, written.unwrap(), 0]);
+                    }
+                }
                 if case == BodyCase::CommonDpFull {
                     let tr = c.db.create_trx().unwrap();
                     assert_eq!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap(), Some(settled));

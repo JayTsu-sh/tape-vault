@@ -147,9 +147,37 @@ pub(crate) struct ReadSession {
     vcr: Vec<u8>,
     label: LtfsLabel,
     head: ActiveLoadedVolumeHead,
+    checkpoint_read_start: Option<u64>,
 }
 
 impl ReadSession {
+    pub(in crate::daemon) fn clear_checkpoint_read_proof(&mut self) {
+        self.checkpoint_read_start = None;
+    }
+
+    pub(in crate::daemon) fn checkpoint_read_vcr(
+        &self,
+        device: &dyn ScsiTransport,
+        route: ActiveLibraryRoute,
+        key: ReservationKey,
+        start: u64,
+        base: crate::managed_catalog::ActiveIndexIdentity,
+        label: &LtfsLabel,
+    ) -> Option<&[u8]> {
+        (self.checkpoint_read_start == Some(start)
+            && self.device == device.identity()
+            && self.route == route
+            && self.key == key
+            && Some(self.guard) == device.execution_guard()
+            && Some(self.epoch) == device.session_epoch()
+            && self.medium_change == device.medium_change_token()
+            && self.head.index == base
+            && self.head.volume_id == label.volume_uuid
+            && self.label.to_xml().ok()? == label.to_xml().ok()?
+            && vcr_is_valid(&self.vcr))
+        .then_some(self.vcr.as_slice())
+    }
+
     pub(in crate::daemon) fn retain_append(
         &self,
         writer: &mut crate::ltfs::volume::VolumeSession,
@@ -687,6 +715,7 @@ impl ActiveMediaReader<'_> {
                     vcr: vcr.to_vec(),
                     label,
                     head,
+                    checkpoint_read_start: None,
                 }
             }
         };
@@ -1384,6 +1413,17 @@ impl ActiveMediaReader<'_> {
                 }
             }
         }
+        // Only this completed, version-bound read with fresh VCR checks
+        // may bridge an already observed checkpoint-only read turn.
+        session.checkpoint_read_start = if !omit_vcr
+            && matches!(target, ReadTarget::LoadedDrive(_, _, Some(_)))
+            && (range.is_none() || whole_digest.is_some())
+            && !empty
+        {
+            epoch
+        } else {
+            None
+        };
         *saved = Some(session);
         Ok(Some(body))
     }
@@ -1569,6 +1609,7 @@ mod vcr_tests {
             vcr: vcr.to_vec(),
             label: original.label().clone(),
             head,
+            checkpoint_read_start: None,
         };
         assert!(
             session

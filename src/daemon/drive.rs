@@ -44,9 +44,11 @@ mod renames;
 mod unassign;
 mod validate;
 
+#[cfg(feature = "fdb")]
+mod checkpoint_read;
 mod writing;
 #[cfg(all(test, feature = "fdb"))]
-pub(crate) use writing::fixture_paged_worker_cohort;
+pub(crate) use writing::{ReadHopFixture, fixture_paged_worker_cohort};
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {
@@ -242,6 +244,27 @@ impl ActiveDrive {
         }
         self.read_session = saved;
     }
+
+    #[cfg(feature = "fdb")]
+    fn finish_checkpoint_read(
+        &mut self,
+        route: crate::managed_catalog::ActiveLibraryRoute,
+        observed_epoch: Option<u64>,
+        success: bool,
+    ) {
+        if self
+            .checkpoint_read_session
+            .as_mut()
+            .is_some_and(|session| {
+                !success
+                    || !self.read_session.as_ref().is_some_and(|read| {
+                        session.finish_read(&self.device, read, route, observed_epoch)
+                    })
+            })
+        {
+            self.checkpoint_read_session = None;
+        }
+    }
 }
 
 struct ActiveDrive {
@@ -259,6 +282,8 @@ struct ActiveDrive {
     deferred_session: Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
     #[cfg(feature = "fdb")]
     pending_deferred_volume: Option<uuid::Uuid>,
+    #[cfg(feature = "fdb")]
+    checkpoint_read_session: Option<checkpoint_read::CheckpointReadSession>,
     // Shared physical records require qualification of terminal maintenance
     // and SG recovery in addition to the normal deferred execution guard.
     #[cfg(feature = "fdb")]
@@ -522,7 +547,13 @@ impl Worker {
             self.clear_paged_route(drive)
                 .await
                 .map_err(|error| ReadError::Lost(error.to_string()))?;
-            drive.deferred_session = None;
+            if let Some(session) = drive.deferred_session.take() {
+                drive.checkpoint_read_session = checkpoint_read::CheckpointReadSession::begin(
+                    session,
+                    &drive.device,
+                    drive.claim.reservation(),
+                );
+            }
         }
         Ok(drive)
     }
@@ -636,6 +667,8 @@ impl Worker {
             session: None,
             #[cfg(feature = "fdb")]
             deferred_session: None,
+            #[cfg(feature = "fdb")]
+            checkpoint_read_session: None,
             #[cfg(feature = "fdb")]
             pending_deferred_volume: None,
             #[cfg(feature = "fdb")]
@@ -2160,9 +2193,28 @@ impl Worker {
                         let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
+                        #[cfg(feature = "fdb")]
+                        let mut observed_epoch = None;
                         let result = runtime.block_on(async {
+                            #[cfg(feature = "fdb")]
+                            let observer = drive
+                                .checkpoint_read_session
+                                .as_ref()
+                                .and_then(|session| session.observe(&drive.device));
+                            #[cfg(feature = "fdb")]
+                            if observer.is_some()
+                                && let Some(saved) = saved.as_mut()
+                            {
+                                saved.clear_checkpoint_read_proof();
+                            }
+                            #[cfg(feature = "fdb")]
+                            let read_device: &dyn ScsiTransport = observer
+                                .as_ref()
+                                .map_or(&drive.device, |observer| observer as &dyn ScsiTransport);
+                            #[cfg(not(feature = "fdb"))]
+                            let read_device = &drive.device;
                             let tracked =
-                                super::executor::monitor::Tracked::new(&drive.device, "read");
+                                super::executor::monitor::Tracked::new(read_device, "read");
                             let result = self
                                 .reader_on(&tracked, drive.claim, permit)
                                 .stream_loaded_with_session(
@@ -2201,12 +2253,24 @@ impl Worker {
                                 )
                                 .await;
                             }
+                            #[cfg(feature = "fdb")]
+                            {
+                                observed_epoch = observer
+                                    .as_ref()
+                                    .and_then(|observer| observer.observed_epoch());
+                            }
                             result
                         });
                         drive.finish_catalog_read(
                             saved,
                             read_start,
                             self.control.route,
+                            matches!(&result, Ok(true)),
+                        );
+                        #[cfg(feature = "fdb")]
+                        drive.finish_checkpoint_read(
+                            self.control.route,
+                            observed_epoch,
                             matches!(&result, Ok(true)),
                         );
                         active_admission.set_commands_confirmed(drive.device.commands_confirmed());
@@ -2307,9 +2371,28 @@ impl Worker {
                         let read_start = drive.device.session_epoch();
                         let mut saved = drive.read_session.take();
                         let label = drive.recalled_label.take();
+                        #[cfg(feature = "fdb")]
+                        let mut observed_epoch = None;
                         let result = runtime.block_on(async {
+                            #[cfg(feature = "fdb")]
+                            let observer = drive
+                                .checkpoint_read_session
+                                .as_ref()
+                                .and_then(|session| session.observe(&drive.device));
+                            #[cfg(feature = "fdb")]
+                            if observer.is_some()
+                                && let Some(saved) = saved.as_mut()
+                            {
+                                saved.clear_checkpoint_read_proof();
+                            }
+                            #[cfg(feature = "fdb")]
+                            let read_device: &dyn ScsiTransport = observer
+                                .as_ref()
+                                .map_or(&drive.device, |observer| observer as &dyn ScsiTransport);
+                            #[cfg(not(feature = "fdb"))]
+                            let read_device = &drive.device;
                             let tracked =
-                                super::executor::monitor::Tracked::new(&drive.device, "read");
+                                super::executor::monitor::Tracked::new(read_device, "read");
                             let reader = self.reader_on(&tracked, drive.claim, permit);
                             let spool = self.files.spool_dir();
                             let result = match &target {
@@ -2337,12 +2420,24 @@ impl Worker {
                                 matches!(result, Ok(Some(_))),
                             )
                             .await;
+                            #[cfg(feature = "fdb")]
+                            {
+                                observed_epoch = observer
+                                    .as_ref()
+                                    .and_then(|observer| observer.observed_epoch());
+                            }
                             result
                         });
                         drive.finish_catalog_read(
                             saved,
                             read_start,
                             self.control.route,
+                            matches!(&result, Ok(Some(_))),
+                        );
+                        #[cfg(feature = "fdb")]
+                        drive.finish_checkpoint_read(
+                            self.control.route,
+                            observed_epoch,
                             matches!(&result, Ok(Some(_))),
                         );
                         active_admission.set_commands_confirmed(drive.device.commands_confirmed());

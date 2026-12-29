@@ -230,6 +230,20 @@ struct DeferredRecoveryState {
     guarded_handle: Option<uuid::Uuid>,
 }
 
+#[cfg(feature = "fdb")]
+impl DeferredRecoveryState {
+    fn checkpoint_end(&self, end_block: u64) -> SharedBodyEnd {
+        SharedBodyEnd {
+            reservation: self.reservation,
+            end_block,
+            session: self.device_epoch,
+            medium: self.medium_token,
+            execution: self.execution_guard,
+            guarded_handle: self.guarded_handle,
+        }
+    }
+}
+
 /// Original position and current hardware reservation for a clean append.
 #[cfg(feature = "fdb")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,6 +632,10 @@ pub struct LtfsVolume<'a> {
     commit_vcr: Option<Bytes>,
     #[cfg(feature = "fdb")]
     append_witness: Option<recovered_append::Witness>,
+    // Only valid during this fresh, retained DP checkpoint. Yielding to a
+    // foreground request drops it along with the mounted volume.
+    #[cfg(feature = "fdb")]
+    paged_checkpoint_eod: Option<SharedBodyEnd>,
     block_size: u32,
     /// 顺序文件流复用对齐缓冲；借用切片写入不分配它。
     write_buffer: Option<crate::scsi::buffer::TransferBuffer>,
@@ -722,6 +740,7 @@ pub(crate) struct DeferredVolumeSession {
     state: DeferredRecoveryState,
     first_group_usage: Option<(usize, u64)>,
     paged: bool,
+    read_eod: Option<SharedBodyEnd>,
 }
 
 #[cfg(feature = "fdb")]
@@ -757,6 +776,66 @@ impl DeferredVolumeSession {
                 end: self.session.p1_write_head,
                 groups: self.state.group_count,
             })
+    }
+
+    pub(crate) fn checkpoint_read_base(&self) -> crate::managed_catalog::ActiveIndexIdentity {
+        self.session.committed_construct.into()
+    }
+
+    pub(crate) fn checkpoint_read_label(&self) -> &LtfsLabel {
+        &self.session.label
+    }
+
+    /// Only the checkpoint-only read receipt can renew this original pending
+    /// state after known reads. Verify the actual current end before allowing
+    /// the existing exact-prefix checkpoint to consume the session.
+    pub(crate) fn checkpoint_read_reanchor(
+        &mut self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+        read_epoch: u64,
+        vcr: &[u8],
+    ) -> Result<bool> {
+        let same_lane = || {
+            self.state.reservation == key
+                && self.session.identity == device.identity()
+                && self.state.execution_guard == device.execution_guard()
+                && self.state.guarded_handle == device.guarded_handle_id()
+                && self.state.guarded_handle.is_some()
+                && self.state.medium_token == device.medium_change_token()
+        };
+        if !self.paged
+            || !self.first_group_pending()
+            || !same_lane()
+            || device.session_epoch() != Some(read_epoch)
+        {
+            return Ok(false);
+        }
+        let _lane = device.pin_guarded_lane(self.state.guarded_handle)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
+        if !Mam::with_partition(device, 0)
+            .read_vcr_deferred()?
+            .as_ref()
+            .is_some_and(|current| {
+                super::mam::vcr_is_valid(current) && super::mam::vcr_matches(vcr, current)
+            })
+            || !same_lane()
+            || device.session_epoch() != Some(read_epoch)
+        {
+            return Ok(false);
+        }
+        let drive = TapeDrive::new(device);
+        drive.deferred_locate(1, None)?;
+        drive.deferred_position(1, self.session.p1_write_head)?;
+        crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
+        let next = read_epoch.checked_add(1);
+        if next.is_none() || device.session_epoch() != next || !same_lane() {
+            return Err(TapeError::ReadIntegrity("读后延迟索引原设备通道已改变"));
+        }
+        self.session.epoch = next.expect("checked epoch");
+        self.state.device_epoch = next;
+        self.read_eod = Some(self.state.checkpoint_end(self.session.p1_write_head));
+        Ok(true)
     }
 
     pub(crate) fn mixed_tail_ready(&self) -> bool {
@@ -801,6 +880,26 @@ impl DeferredVolumeSession {
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         key: crate::scsi::reservation::ReservationKey,
     ) -> Result<LtfsVolume<'a>> {
+        self.resume_inner(device, key, false)
+    }
+
+    pub(crate) fn resume_paged_checkpoint<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Result<LtfsVolume<'a>> {
+        if !self.paged || !self.first_group_pending() {
+            return Err(TapeError::ReadIntegrity("分页检查点原会话不可用"));
+        }
+        self.resume_inner(device, key, true)
+    }
+
+    fn resume_inner<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+        paged_checkpoint: bool,
+    ) -> Result<LtfsVolume<'a>> {
         if !self.matches_device(device, key) {
             return Err(TapeError::Refused {
                 reason: "延迟正文连续设备状态已改变".into(),
@@ -812,15 +911,35 @@ impl DeferredVolumeSession {
             .map(|id| device.pin_guarded_lane(Some(id)))
             .transpose()?;
         let mut volume = self.session.resume_with_guard(device, key, true)?;
-        volume.deferred_mount = Some((
-            key,
-            self.state.device_epoch,
-            self.state.medium_token,
-            self.state.guarded_handle,
-        ));
         volume.deferred_recovery = Some(self.state);
         volume.require_deferred_pending()?;
-        volume.drive.deferred_position(1, volume.p1_write_head)?;
+        let state = volume.deferred_recovery.as_mut().expect("checked pending");
+        if paged_checkpoint {
+            // A verified GET was already reanchored under the original guard.
+            // Otherwise locate the actual EOD once on the strict, pinned lane.
+            let eod = if let Some(eod) = self.read_eod {
+                eod
+            } else {
+                let next = state
+                    .device_epoch
+                    .and_then(|epoch| epoch.checked_add(1))
+                    .ok_or(TapeError::ReadIntegrity("分页检查点设备代次无效"))?;
+                volume.drive.deferred_locate(1, None)?;
+                volume.drive.deferred_position(1, volume.p1_write_head)?;
+                state.device_epoch = Some(next);
+                state.checkpoint_end(volume.p1_write_head)
+            };
+            eod.check(device)?;
+            volume.paged_checkpoint_eod = Some(eod);
+        } else {
+            volume.drive.deferred_position(1, volume.p1_write_head)?;
+        }
+        volume.deferred_mount = Some((
+            key,
+            state.device_epoch,
+            state.medium_token,
+            state.guarded_handle,
+        ));
         crate::scsi::reservation::verify_holder_without_ua_retry(device, key)?;
         volume.require_deferred_pending()?;
         Ok(volume)
@@ -949,6 +1068,8 @@ impl VolumeSession {
             commit_vcr: None,
             #[cfg(feature = "fdb")]
             append_witness: None,
+            #[cfg(feature = "fdb")]
+            paged_checkpoint_eod: None,
             block_size: self.block_size,
             write_buffer: self.write_buffer,
             read_buffer: self.read_buffer,
@@ -1031,6 +1152,13 @@ impl DeferredMountProbe<'_> {
 #[cfg(feature = "fdb")]
 impl crate::scsi::transport::ScsiTransport for DeferredMountProbe<'_> {
     crate::scsi::transport::forward_fc_path!(inner);
+    fn guarded_holder_snapshot(
+        &self,
+        request: crate::scsi::reservation::HolderSnapshot<'_>,
+    ) -> Option<Result<()>> {
+        request.through(self.inner, &|_, _, read| self.issue(read))
+    }
+
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<crate::scsi::device::ScsiResult> {
         self.issue(|| self.inner.execute_no_data(cdb, timeout))
     }
@@ -1560,6 +1688,7 @@ impl<'a> LtfsVolume<'a> {
             state,
             first_group_usage: None,
             paged: false,
+            read_eod: None,
         })
     }
 
@@ -1822,6 +1951,8 @@ impl<'a> LtfsVolume<'a> {
             commit_vcr: None,
             #[cfg(feature = "fdb")]
             append_witness: None,
+            #[cfg(feature = "fdb")]
+            paged_checkpoint_eod: None,
             block_size,
             write_buffer: None,
             read_buffer: std::cell::RefCell::new(None),
@@ -3041,6 +3172,32 @@ impl<'a> LtfsVolume<'a> {
         Ok(self.committed_construct)
     }
 
+    /// Preserve the original cold mount after strict, read-only original-body
+    /// verification on the same pinned command lane.  The transport rejects
+    /// untracked epoch changes, mutations, UA and guard changes during reads.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn retain_deferred_mount_after_shared_reads(
+        &mut self,
+        transport: &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
+    ) -> Result<()> {
+        transport.require_unmodified_mount(self.device)?;
+        let (reservation, _, medium, handle) = self
+            .deferred_mount
+            .ok_or(TapeError::ReadIntegrity("缺少共享 IP 追平原物理挂载"))?;
+        if self.reservation_guard != Some(reservation)
+            || self.deferred_recovery.is_some()
+            || self.dirty
+            || self.device.medium_change_token() != medium
+            || handle.is_none()
+            || self.device.guarded_handle_id() != handle
+        {
+            return Err(TapeError::ReadIntegrity("共享 IP 追平原挂载通道改变"));
+        }
+        self.deferred_mount = Some((reservation, self.device.session_epoch(), medium, handle));
+        self.verified_deferred_recovery_index_construct()?;
+        transport.require_unmodified_mount(self.device)
+    }
+
     /// Re-read the exact latest DP construct under the device PR. Mount may
     /// materialize an incremental chain, so `recovery().view().index` is not
     /// necessarily the raw S4 delta needed to audit a sealed FDB batch.
@@ -3176,6 +3333,47 @@ impl<'a> LtfsVolume<'a> {
             self.writable = false;
             self.restricted_reason = Some(format!("执行资格已失去: {}", e));
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Match a freshly authenticated FDB prefix to the retained original
+    /// successful body session and its physically verified DP end.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn verify_retained_paged_checkpoint(
+        &self,
+        plan: crate::managed_catalog::DeferredBodyRecovery,
+    ) -> Result<()> {
+        self.require_deferred_pending()?;
+        let (base, working, bodies, end, source, after) = plan.into_parts();
+        let state = self.deferred_recovery.as_ref().expect("checked pending");
+        let mismatch = || TapeError::ReadIntegrity("分页连续正文与 FDB 原前缀不同");
+        if !state.continuous
+            || base != self.committed_construct.into()
+            || source != state.source_proof
+            || after != state.after_view
+            || end != self.p1_write_head
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&working)? != after
+        {
+            return Err(mismatch());
+        }
+        let last = self.recovery.dp.last_index.as_ref().ok_or_else(mismatch)?;
+        let mut next = last.end_block.checked_add(1).ok_or_else(mismatch)?;
+        for (extent, _) in bodies {
+            if extent.partition != self.label.data_partition
+                || extent.byte_offset != 0
+                || extent.file_offset != 0
+                || extent.byte_count == 0
+                || extent.start_block != next
+            {
+                return Err(mismatch());
+            }
+            next = next
+                .checked_add(extent.byte_count.div_ceil(u64::from(self.block_size)))
+                .ok_or_else(mismatch)?;
+        }
+        if next != end {
+            return Err(mismatch());
         }
         Ok(())
     }
@@ -3609,8 +3807,7 @@ impl<'a> LtfsVolume<'a> {
             .as_ref()
             .expect("checked pending state");
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, state.reservation)?;
-        self.drive.deferred_locate(1, None)?;
-        self.drive.deferred_position(1, self.p1_write_head)?;
+        self.verify_checkpoint_eod()?;
         if state.medium_token != self.device.medium_change_token() {
             return Err(TapeError::ReadIntegrity("延迟正文检查点介质身份改变"));
         }
@@ -3693,6 +3890,22 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    // Only a fresh retained paged checkpoint carries this exact local EOD
+    // across the FDB seal. Cold and recorded plans still locate independently.
+    fn verify_checkpoint_eod(&self) -> Result<()> {
+        #[cfg(feature = "fdb")]
+        if let Some(eod) = &self.paged_checkpoint_eod {
+            if eod.end_block != self.p1_write_head
+                || Some(eod.reservation) != self.reservation_guard
+            {
+                return Err(TapeError::ReadIntegrity("分页检查点原卷尾或预留不同"));
+            }
+            return eod.check(self.device);
+        }
+        self.drive.deferred_locate(1, None)?;
+        self.drive.deferred_position(1, self.p1_write_head)
+    }
+
     #[cfg(feature = "fdb")]
     fn require_deferred_pending(&self) -> Result<()> {
         let state = self
@@ -3727,7 +3940,7 @@ impl<'a> LtfsVolume<'a> {
     fn commit_prepared_deferred_checkpoint(
         &mut self,
         plan: &PreparedDeferredCheckpoint,
-    ) -> Result<()> {
+    ) -> Result<Option<Bytes>> {
         let checked = (|| {
             self.require_deferred_pending()?;
             let state = self
@@ -3760,13 +3973,13 @@ impl<'a> LtfsVolume<'a> {
             Some(plan),
             None,
         );
-        self.finish_commit(result)?;
+        let post_barrier_vcr = self.finish_commit(result)?;
         self.deferred_recovery
             .as_mut()
             .expect("checked pending state")
             .physical_done = true;
         self.writable = false; // physical result still awaits FDB settlement
-        Ok(())
+        Ok(post_barrier_vcr)
     }
 
     #[cfg(feature = "fdb")]
@@ -3781,6 +3994,144 @@ impl<'a> LtfsVolume<'a> {
         )
     }
 
+    /// The fresh DP Full was sealed after the original DP/IP mount and
+    /// complete body verification under one strict checkpoint transport.
+    /// Keep the retained IP observation in that lane; independently read the
+    /// new DP construct at its exact physical location and EOD. A failed or
+    /// unknown command still leaves the sealed plan for ordinary recovery.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn commit_fresh_dp_checkpoint(
+        &mut self,
+        sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
+        check_original: impl Fn() -> Result<()>,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        let prepared = sealed.prepared();
+        let description = prepared.description();
+        let reservation = prepared.reservation();
+        let proof = description
+            .incremental_proof
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("延迟 DP 检查点缺少原 IP 证明"))?;
+        self.require_deferred_pending()?;
+        let state = self.deferred_recovery.as_ref().expect("checked pending");
+        let guarded_handle = state.guarded_handle;
+        let execution = state.execution_guard;
+        let witness = SharedBodyEnd {
+            reservation,
+            end_block: description.body_end,
+            session: state.device_epoch,
+            medium: state.medium_token,
+            execution,
+            guarded_handle,
+        };
+        let _lane = self.device.pin_guarded_lane(guarded_handle)?;
+        witness.check(self.device)?;
+        check_original()?;
+        if description.updates_ip()
+            || description.dp.incremental
+            || self.committed_construct != description.base
+            || self.retained_deferred_ip() != Some(proof.retained_ip)
+            || self
+                .recovery
+                .ip
+                .last_index
+                .as_ref()
+                .map(|ip| &ip.index.update_time)
+                != Some(&proof.ip_update_time)
+            || !self.recovery.chain_ok
+            || self.recovery.ip_ahead()
+        {
+            return Err(TapeError::ReadIntegrity("延迟 DP 新检查点原物理证明不同"));
+        }
+        let post_barrier_vcr = self.commit_prepared_deferred_checkpoint(prepared)?;
+        check_original()?;
+        if self.dirty
+            || self.committed_construct != description.dp
+            || self.retained_deferred_ip() != Some(proof.retained_ip)
+            || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&self.index)?
+                != proof.materialized_sha256
+        {
+            return Err(TapeError::ReadIntegrity("延迟 DP 新检查点实际目录不同"));
+        }
+        // Use the actual VCR read after WFM0 for these exact VCI writes.
+        // Without it, retain independent on-media recovery.
+        let Some(vcr) = post_barrier_vcr else {
+            check_original()?;
+            return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
+        };
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
+        check_original()?;
+        let dp = recovery::IndexCandidate {
+            start_block: description.dp.location.start_block,
+            end_block: self
+                .p1_write_head
+                .checked_sub(1)
+                .ok_or(TapeError::ReadIntegrity("延迟 DP 新检查点末块无效"))?,
+            construct_sha256: description.dp.sha256,
+            index: self.index.clone(),
+        };
+        // The original checkpoint located and verified the actual old EOD,
+        // strictly appended every record/filemark,
+        // verified the closing position and completed WFM0. Check the actual
+        // new end again after that barrier and VCI readback, before moving
+        // backward to read the index. On this same strict transport there
+        // has been no subsequent data modification; the independent read
+        // through the closing filemark must return to that exact end.
+        self.drive.deferred_position(1, self.p1_write_head)?;
+        check_original()?;
+        let append_end = SharedBodyEnd {
+            reservation,
+            end_block: self.p1_write_head,
+            session: self.device.session_epoch(),
+            medium: self.device.medium_change_token(),
+            execution,
+            guarded_handle,
+        };
+        self.verify_deferred_index_records_with_append_end(1, &dp, reservation, Some(&append_end))?;
+        let epoch = self.device.session_epoch();
+        let medium = self.device.medium_change_token();
+        check_original()?;
+        let witness = SharedBodyEnd {
+            reservation,
+            end_block: self.p1_write_head,
+            session: epoch,
+            medium,
+            execution,
+            guarded_handle,
+        };
+        witness.check(self.device)?;
+        self.recovery.dp.eod = self.p1_write_head;
+        self.recovery.dp.last_index = Some(dp);
+        self.recovery.dp.tail = recovery::TailKind::Complete;
+        self.recovery.dp.hint_used = false;
+        self.recovery.dp.back_steps = 0;
+        self.recovery.dp.budget_exhausted = false;
+        self.recovery.dp.notes.clear();
+        self.recovery.history_checked = false;
+        self.recovery.chain_depth = 0;
+        self.recovery.incremental_depth = 0;
+        self.recovery.chain_truncated_by_budget = false;
+        self.recovery.ip_debt = true;
+        self.recovery.append_ok = true;
+        self.recovery.append_position = Some(self.p1_write_head);
+        self.recovery.notes.clear();
+        let mut file_count = 0;
+        self.index.walk_files(|_, _| file_count += 1);
+        let state = self
+            .deferred_recovery
+            .as_mut()
+            .expect("committed pending state");
+        state.device_epoch = epoch;
+        state.medium_token = medium;
+        self.deferred_mount = Some((reservation, epoch, medium, guarded_handle));
+        Ok(VerifiedDeferredCheckpoint {
+            description: description.clone(),
+            reservation,
+            file_count,
+            dp_eod: self.recovery.dp.eod,
+        })
+    }
+
     /// The exact original plan has just been written under one continuous
     /// protected device session. Each index write, closing mark and final
     /// barrier completed with strict status and positions. Unknown responses
@@ -3789,6 +4140,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn commit_continuous_deferred_checkpoint(
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
+        verify_new_pair: bool,
     ) -> Result<VerifiedDeferredCheckpoint> {
         if !self
             .deferred_recovery
@@ -3852,12 +4204,42 @@ impl<'a> LtfsVolume<'a> {
             }
             self.drive.deferred_position(1, self.p1_write_head)?;
         }
-        self.repair_deferred_checkpoint_vci(description, reservation)?;
+        self.repair_deferred_checkpoint_vci(description, reservation, None)?;
         let expected_medium = self.device.medium_change_token();
-        // After the known exact successful barriers, only move once back to
-        // the already verified DP end. No post-write index or body READ.
-        self.drive.deferred_locate(1, None)?;
-        self.drive.deferred_position(1, self.p1_write_head)?;
+        let dp = recovery::IndexCandidate {
+            start_block: description.dp.location.start_block,
+            end_block: self.p1_write_head - 1,
+            construct_sha256: description.dp.sha256,
+            index: self.index.clone(),
+        };
+        let ip = if description.updates_ip() {
+            let mut ip = self.index.clone();
+            ip.self_location = IndexLocation {
+                partition: self.label.index_partition,
+                start_block: P0_INDEX_BLOCK,
+            };
+            ip.previous_incremental_location = None;
+            ip.previous_location = Some(description.dp.location);
+            let bytes = ip.to_xml()?;
+            let end = P0_INDEX_BLOCK + bytes.len().div_ceil(self.block_size as usize) as u64;
+            Some(recovery::IndexCandidate {
+                start_block: P0_INDEX_BLOCK,
+                end_block: end,
+                construct_sha256: description.ip_sha256,
+                index: ip,
+            })
+        } else {
+            None
+        };
+        // Only forced promotion from an incremental DP writes two new
+        // indexes whose readback will also authorize the unload boundary.
+        if verify_new_pair && let Some(ip) = &ip {
+            self.verify_deferred_index_records(0, ip, reservation)?;
+            self.verify_deferred_index_records(1, &dp, reservation)?;
+        } else {
+            self.drive.deferred_locate(1, None)?;
+            self.drive.deferred_position(1, self.p1_write_head)?;
+        }
         let epoch = self.device.session_epoch();
         let medium = self.device.medium_change_token();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
@@ -3873,34 +4255,15 @@ impl<'a> LtfsVolume<'a> {
         // the same execution guard. Preserve the current evidence for the
         // next append instead of retaining the stale mount report.
         self.recovery.dp.eod = self.p1_write_head;
-        self.recovery.dp.last_index = Some(recovery::IndexCandidate {
-            start_block: description.dp.location.start_block,
-            end_block: self.p1_write_head - 1,
-            construct_sha256: description.dp.sha256,
-            index: self.index.clone(),
-        });
+        self.recovery.dp.last_index = Some(dp);
         self.recovery.dp.tail = recovery::TailKind::Complete;
         self.recovery.dp.hint_used = false;
         self.recovery.dp.back_steps = 0;
         self.recovery.dp.budget_exhausted = false;
         self.recovery.dp.notes.clear();
-        if description.updates_ip() {
-            let mut ip = self.index.clone();
-            ip.self_location = IndexLocation {
-                partition: self.label.index_partition,
-                start_block: P0_INDEX_BLOCK,
-            };
-            ip.previous_incremental_location = None;
-            ip.previous_location = Some(description.dp.location);
-            let bytes = ip.to_xml()?;
-            let end = P0_INDEX_BLOCK + bytes.len().div_ceil(self.block_size as usize) as u64;
-            self.recovery.ip.eod = end + 1;
-            self.recovery.ip.last_index = Some(recovery::IndexCandidate {
-                start_block: P0_INDEX_BLOCK,
-                end_block: end,
-                construct_sha256: description.ip_sha256,
-                index: ip,
-            });
+        if let Some(ip) = ip {
+            self.recovery.ip.eod = ip.end_block + 1;
+            self.recovery.ip.last_index = Some(ip);
             self.recovery.ip.tail = recovery::TailKind::Complete;
             self.recovery.ip.hint_used = false;
             self.recovery.ip.back_steps = 0;
@@ -3999,7 +4362,23 @@ impl<'a> LtfsVolume<'a> {
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
         original: &DeferredIncrementalProof,
     ) -> Result<VerifiedDeferredCheckpoint> {
-        self.recover_completed_deferred_checkpoint_inner(recorded, Some(original))
+        self.recover_completed_deferred_checkpoint_inner(recorded, Some(original), None)
+    }
+
+    /// A newly sealed catch-up can reuse the independently verified current
+    /// mount when the strict dispatcher has not issued any mutation. The
+    /// deferred mount epoch must still match after sealing the original plan.
+    /// Previously sealed operations and unknown responses use cold recovery.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn commit_deferred_ip_catchup_on_retained_mount(
+        &mut self,
+        recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
+        original: &DeferredIncrementalProof,
+        transport: &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        transport.require_unmodified_mount(self.device)?;
+        self.verified_deferred_recovery_index_construct()?;
+        self.recover_completed_deferred_checkpoint_inner(recorded, Some(original), Some(transport))
     }
 
     /// Lost physical-checkpoint response: verify the recorded original Full
@@ -4009,7 +4388,7 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
     ) -> Result<VerifiedDeferredCheckpoint> {
-        self.recover_completed_deferred_checkpoint_inner(recorded, None)
+        self.recover_completed_deferred_checkpoint_inner(recorded, None, None)
     }
 
     #[cfg(feature = "fdb")]
@@ -4017,6 +4396,9 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
         catchup: Option<&DeferredIncrementalProof>,
+        retained_transport: Option<
+            &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
+        >,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let description = recorded.description();
         let reservation = recorded.reservation();
@@ -4052,7 +4434,12 @@ impl<'a> LtfsVolume<'a> {
             check_lane()?;
             return Ok(result);
         }
-        let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
+        let mut remounted = if retained_transport.is_some() {
+            None
+        } else {
+            Some(Self::mount_for_deferred_recovery(device, reservation)?)
+        };
+        let observed = remounted.as_mut().unwrap_or(self);
         let expected_medium = observed.device.medium_change_token();
         observed.require_exact_deferred_dp(description)?;
         let ip = observed
@@ -4076,7 +4463,17 @@ impl<'a> LtfsVolume<'a> {
         if ip.end_block.checked_add(1) != Some(observed.recovery.ip.eod) {
             return Err(TapeError::ReadIntegrity("原延迟索引恢复 IP 尾部不同"));
         }
-        observed.verify_deferred_index_records(0, ip, reservation)?;
+        if let Some(transport) =
+            retained_transport.filter(|_| ip.index.generation < description.dp.generation)
+        {
+            // The fresh plan was sealed using this strict, independently
+            // mounted old IP. Only verified reads intervened. Stay on DP for
+            // its barrier; the complete physical old IP and EOD are still
+            // read below under the post-barrier token before any overwrite.
+            transport.require_unmodified_mount(device)?;
+        } else {
+            observed.verify_deferred_index_records(0, ip, reservation)?;
+        }
         if let Some(original) = catchup {
             if description.dp != description.base
                 || crate::managed_catalog::DeferredBodyRecovery::fingerprint_view(&observed.index)?
@@ -4101,11 +4498,16 @@ impl<'a> LtfsVolume<'a> {
                     "延迟索引恢复 IP Full 构造与原计划不同",
                 ));
             }
-            observed.drive.deferred_locate(1, None)?;
+            if retained_transport.is_none() {
+                observed.drive.deferred_locate(1, None)?;
+            }
+            // Retained fresh maintenance is still at the exact DP EOD
+            // verified by require_exact_deferred_dp. The position check
+            // below remains mandatory before the original DP barrier.
             observed
                 .drive
                 .deferred_position(1, observed.recovery.dp.eod)?;
-            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
             if expected_medium != observed.device.medium_change_token() {
                 return Err(TapeError::ReadIntegrity(
                     "延迟索引 IP 恢复屏障前介质状态改变",
@@ -4118,7 +4520,7 @@ impl<'a> LtfsVolume<'a> {
             observed
                 .drive
                 .deferred_position(1, observed.recovery.dp.eod)?;
-            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
             let dp = observed
                 .recovery
                 .dp
@@ -4127,7 +4529,7 @@ impl<'a> LtfsVolume<'a> {
                 .ok_or(TapeError::ReadIntegrity("延迟索引恢复缺少 DP Full"))?;
             observed.verify_deferred_index_records(1, dp, reservation)?;
             observed.verify_deferred_index_records(0, ip, reservation)?;
-            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
             if expected_medium != observed.device.medium_change_token() {
                 return Err(TapeError::ReadIntegrity(
                     "延迟索引 IP 恢复写入前介质状态改变",
@@ -4144,17 +4546,153 @@ impl<'a> LtfsVolume<'a> {
             check_lane()?;
             observed.drive.deferred_body_barrier()?;
             check_lane()?;
-            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            crate::scsi::reservation::verify_holder_without_ua_retry(device, reservation)?;
+            if let Some(transport) = retained_transport {
+                // Both barriers and the new IP construct succeeded on the
+                // independently verified original lane. Read the exact IP/DP
+                // records and EODs rather than re-auditing the DP history.
+                let verified = observed.verify_fresh_deferred_ip_catchup(
+                    description,
+                    reservation,
+                    &xml,
+                    transport,
+                )?;
+                check_lane()?;
+                return Ok(verified);
+            }
         } else if ip.construct_sha256 != description.ip_sha256 {
             return Err(TapeError::ReadIntegrity(
                 "同代 IP Full 与原延迟索引检查点不同",
             ));
         }
         check_lane()?;
-        *self = observed;
+        if let Some(observed) = remounted {
+            *self = observed;
+        }
         let verified = self.verify_deferred_full_checkpoint_on_media(description, reservation)?;
         check_lane()?;
         Ok(verified)
+    }
+
+    /// Finalize a newly written IP Full with positive physical readback. The
+    /// unchanged DP and its history were independently verified before this
+    /// operation; both original DP and fresh IP barriers have succeeded.
+    #[cfg(feature = "fdb")]
+    fn verify_fresh_deferred_ip_catchup(
+        &mut self,
+        description: &DeferredCheckpointDescription,
+        reservation: crate::scsi::reservation::ReservationKey,
+        xml: &[u8],
+        transport: &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        transport.check_retained_mount_lane(self.device)?;
+        let dp = self
+            .recovery
+            .dp
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("共享 IP 追平缺少原 DP Full"))?;
+        let dp_eod = self.recovery.dp.eod;
+        let guarded_handle = self.device.guarded_handle_id();
+        let execution = self.device.execution_guard();
+        let expected_ip = LtfsIndex::parse(xml)?;
+        let ip_end = P0_INDEX_BLOCK + xml.len().div_ceil(self.block_size as usize) as u64;
+        let ip_eod = ip_end + 1;
+        let ip = recovery::IndexCandidate {
+            start_block: P0_INDEX_BLOCK,
+            end_block: ip_end,
+            construct_sha256: description.ip_sha256,
+            index: expected_ip,
+        };
+        if self.dirty
+            || self.reservation_guard != Some(reservation)
+            || self.committed_construct != description.dp
+            || description.dp != description.base
+            || description.dp.incremental
+            || CommittedIndexConstruct::recovered(dp) != description.dp
+            || dp.end_block.checked_add(1) != Some(dp_eod)
+            || self.recovery.dp.tail != recovery::TailKind::Complete
+            || !self.recovery.chain_ok
+            || !self.recovery.append_ok
+            || self.recovery.ip_ahead()
+            || !self.recovery.ip_debt
+            || self
+                .last_ip
+                .is_none_or(|(generation, _)| generation >= description.dp.generation)
+            || ip.index.incremental
+            || ip.index.generation != description.dp.generation
+            || ip.index.volume_uuid != description.dp.volume_uuid
+            || ip.index.self_location.partition != self.label.index_partition
+            || ip.index.self_location.start_block != P0_INDEX_BLOCK
+            || ip.index.previous_location != Some(description.dp.location)
+            || <[u8; 32]>::from(Sha256::digest(xml)) != description.ip_sha256
+        {
+            return Err(TapeError::ReadIntegrity("共享 IP 新检查点与原 DP 证明不同"));
+        }
+        // The candidate is the expected construct, not a receipt. Verify the
+        // actual opening and closing marks, full XML and exclusive EOD.
+        self.drive.deferred_position(0, ip_eod)?;
+        self.verify_deferred_index_records(0, &ip, reservation)?;
+        transport.check_retained_mount_lane(self.device)?;
+        let Some(vcr) = self
+            .mam
+            .read_vcr_deferred()?
+            .filter(|vcr| super::mam::vcr_is_valid(vcr))
+        else {
+            transport.check_retained_mount_lane(self.device)?;
+            return self.verify_deferred_full_checkpoint_on_media(description, reservation);
+        };
+        self.last_ip = Some((description.dp.generation, P0_INDEX_BLOCK));
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
+        transport.check_retained_mount_lane(self.device)?;
+        // MAM writes may change the medium token, so read both independent
+        // constructs again in the resulting lane. Finish at the DP end.
+        let medium = self.device.medium_change_token();
+        self.verify_deferred_index_records(0, &ip, reservation)?;
+        self.verify_deferred_index_records(1, dp, reservation)?;
+        let epoch = self.device.session_epoch();
+        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+        transport.check_retained_mount_lane(self.device)?;
+        if self.device.medium_change_token() != medium
+            || self.device.session_epoch() != epoch
+            || epoch.is_none()
+            || self.device.guarded_handle_id() != guarded_handle
+            || self.device.execution_guard() != execution
+        {
+            return Err(TapeError::ReadIntegrity("共享 IP 新检查点执行状态改变"));
+        }
+        self.recovery.ip.eod = ip_eod;
+        self.recovery.ip.last_index = Some(ip);
+        self.recovery.ip.tail = recovery::TailKind::Complete;
+        self.recovery.ip.hint_used = false;
+        self.recovery.ip.back_steps = 0;
+        self.recovery.ip.budget_exhausted = false;
+        self.recovery.ip.notes.clear();
+        self.recovery.ip_debt = false;
+        self.recovery.notes.clear();
+        let mut file_count = 0;
+        self.index.walk_files(|_, _| file_count += 1);
+        self.deferred_mount = Some((reservation, epoch, medium, guarded_handle));
+        self.deferred_recovery = Some(DeferredRecoveryState {
+            source_proof: description.source_proof,
+            after_view: description.after_view,
+            reservation,
+            device_epoch: epoch,
+            medium_token: medium,
+            physical_done: true,
+            continuous: false,
+            group_count: 1,
+            next_group: None,
+            execution_guard: execution,
+            guarded_handle,
+        });
+        self.writable = false;
+        Ok(VerifiedDeferredCheckpoint {
+            description: description.clone(),
+            reservation,
+            file_count,
+            dp_eod,
+        })
     }
 
     #[cfg(feature = "fdb")]
@@ -4191,10 +4729,34 @@ impl<'a> LtfsVolume<'a> {
         candidate: &recovery::IndexCandidate,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<()> {
+        self.verify_deferred_index_records_with_append_end(partition, candidate, reservation, None)
+    }
+
+    /// An independently recovered index always verifies EOD using LOCATE.
+    /// Only a freshly completed DP append may supply the original successful
+    /// append/barrier end on the same strict command lane, before index
+    /// readback. All physical index records and positions are still checked.
+    #[cfg(feature = "fdb")]
+    fn verify_deferred_index_records_with_append_end(
+        &self,
+        partition: u8,
+        candidate: &recovery::IndexCandidate,
+        reservation: crate::scsi::reservation::ReservationKey,
+        append_end: Option<&SharedBodyEnd>,
+    ) -> Result<()> {
         let start = candidate
             .start_block
             .checked_sub(1)
             .ok_or(TapeError::ReadIntegrity("延迟索引起始文件标记无效"))?;
+        if let Some(witness) = append_end {
+            witness.check(self.device)?;
+            if partition != 1
+                || witness.reservation != reservation
+                || candidate.end_block.checked_add(1) != Some(witness.end_block)
+            {
+                return Err(TapeError::ReadIntegrity("延迟 DP 新检查点原追加末块不同"));
+            }
+        }
         let medium = self.device.medium_change_token();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         self.drive.deferred_locate(partition, Some(start))?;
@@ -4232,8 +4794,10 @@ impl<'a> LtfsVolume<'a> {
             .checked_add(1)
             .ok_or(TapeError::ReadIntegrity("延迟索引尾部溢出"))?;
         self.drive.deferred_position(partition, end)?;
-        self.drive.deferred_locate(partition, None)?;
-        self.drive.deferred_position(partition, end)?;
+        if append_end.is_none() {
+            self.drive.deferred_locate(partition, None)?;
+            self.drive.deferred_position(partition, end)?;
+        }
         let epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         if epoch.is_none()
@@ -4323,7 +4887,7 @@ impl<'a> LtfsVolume<'a> {
                 return Err(TapeError::ReadIntegrity("延迟索引屏障后介质状态改变"));
             }
         }
-        observed.repair_deferred_checkpoint_vci(description, reservation)?;
+        observed.repair_deferred_checkpoint_vci(description, reservation, None)?;
         // A deliberate barrier or MAM write can invalidate the medium token.
         // Re-read the exact original constructs under the resulting token.
         let expected_medium = observed.device.medium_change_token();
@@ -4453,7 +5017,7 @@ impl<'a> LtfsVolume<'a> {
         if medium != self.device.medium_change_token() {
             return Err(TapeError::ReadIntegrity("延迟 DP 屏障后介质状态改变"));
         }
-        observed.repair_deferred_checkpoint_vci(description, reservation)?;
+        observed.repair_deferred_checkpoint_vci(description, reservation, None)?;
         let medium = self.device.medium_change_token();
         observed.verify_deferred_index_records(0, ip, reservation)?;
         observed.verify_deferred_index_records(1, dp, reservation)?;
@@ -4499,15 +5063,25 @@ impl<'a> LtfsVolume<'a> {
         &self,
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
+        post_barrier_vcr: Option<Bytes>,
     ) -> Result<()> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         self.check_deferred_handle()?;
-        let Some(vcr) = self.mam.read_vcr_deferred()? else {
-            return Ok(());
+        // Only the fresh strict paths can carry the original VCR across
+        // these commands. Recovery acquires its own independent baseline.
+        let vcr = match post_barrier_vcr {
+            Some(vcr) => vcr,
+            None => {
+                let Some(vcr) = self
+                    .mam
+                    .read_vcr_deferred()?
+                    .filter(|v| super::mam::vcr_is_valid(v))
+                else {
+                    return Ok(());
+                };
+                vcr
+            }
         };
-        if !super::mam::vcr_is_valid(&vcr) {
-            return Ok(());
-        }
         let (ip_generation, ip_block) = self
             .last_ip
             .ok_or(TapeError::ReadIntegrity("延迟索引原 IP VCI 缺少实际索引"))?;
@@ -4553,7 +5127,7 @@ impl<'a> LtfsVolume<'a> {
             .mam
             .read_vcr_deferred()?
             .ok_or(TapeError::ReadIntegrity("延迟索引 VCR 丢失"))?;
-        if !super::mam::vcr_matches(&current, &vcr) {
+        if !super::mam::vcr_is_valid(&current) || !super::mam::vcr_matches(&current, &vcr) {
             return Err(TapeError::ReadIntegrity("延迟索引 VCR 在 VCI 更新期间改变"));
         }
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
@@ -4641,7 +5215,7 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         plan: &PreparedDeferredCheckpoint,
     ) -> Result<()> {
-        self.commit_prepared_deferred_checkpoint(plan)
+        self.commit_prepared_deferred_checkpoint(plan).map(|_| ())
     }
 
     #[cfg(all(feature = "fdb", test))]
@@ -7434,12 +8008,12 @@ impl<'a> LtfsVolume<'a> {
         self.finish_commit(result)
     }
 
-    fn finish_commit(
+    fn finish_commit<T>(
         &mut self,
-        result: std::result::Result<(), (&'static str, TapeError)>,
-    ) -> Result<()> {
+        result: std::result::Result<T, (&'static str, TapeError)>,
+    ) -> Result<T> {
         match result {
-            Ok(()) => Ok(()),
+            Ok(value) => Ok(value),
             Err((stage, err)) => {
                 self.freeze_after_commit_failure(stage, &err);
                 Err(TapeError::CommitFailed {
@@ -7461,6 +8035,7 @@ impl<'a> LtfsVolume<'a> {
         adaptive: bool,
     ) -> std::result::Result<(), (&'static str, TapeError)> {
         self.commit_inner_expected(incremental, checkpoint, adaptive, None, None)
+            .map(|_| ())
     }
 
     fn commit_inner_expected(
@@ -7470,7 +8045,7 @@ impl<'a> LtfsVolume<'a> {
         adaptive: bool,
         expected: Option<&PreparedDeferredCheckpoint>,
         mut shared: Option<SharedBodyEnd>,
-    ) -> std::result::Result<(), (&'static str, TapeError)> {
+    ) -> std::result::Result<Option<Bytes>, (&'static str, TapeError)> {
         let strict_shared = shared.is_some();
         let original_handle = shared.as_ref().and_then(|w| w.guarded_handle);
         #[cfg(feature = "fdb")]
@@ -7528,12 +8103,7 @@ impl<'a> LtfsVolume<'a> {
                     },
                 ));
             }
-            self.drive
-                .deferred_locate(1, None)
-                .map_err(|e| ("plan", e))?;
-            self.drive
-                .deferred_position(1, self.p1_write_head)
-                .map_err(|e| ("plan", e))?;
+            self.verify_checkpoint_eod().map_err(|e| ("plan", e))?;
         }
         let p1_index_block = self
             .p1_write_head
@@ -7639,6 +8209,10 @@ impl<'a> LtfsVolume<'a> {
                     "opening_fm",
                     TapeError::ReadIntegrity("延迟索引开始写入前原设备状态改变"),
                 ));
+            }
+            #[cfg(feature = "fdb")]
+            if let Some(eod) = self.paged_checkpoint_eod.take() {
+                eod.check(self.device).map_err(|e| ("opening_fm", e))?;
             }
             check_shared(&shared, "opening_fm")?;
             self.drive
@@ -7749,12 +8323,13 @@ impl<'a> LtfsVolume<'a> {
             crate::scsi::cdb::opcode::WRITE_FILEMARKS_6,
         )?;
         check_lane("vci")?;
-        let _vcr = self
+        let vcr = self
             .write_vci_all_mode(p1_index_block, checkpoint, strict, shared.as_mut())
             .map_err(|e| ("vci", e))?;
+        let (deferred_vcr, _append_vcr) = if strict { (vcr, None) } else { (None, vcr) };
         #[cfg(feature = "fdb")]
         {
-            self.commit_vcr = _vcr.filter(|_| !checkpoint && !strict);
+            self.commit_vcr = _append_vcr.filter(|_| !checkpoint);
             self.append_witness = None;
         }
         if strict {
@@ -7820,7 +8395,7 @@ impl<'a> LtfsVolume<'a> {
             xml.len(),
             checkpoint
         );
-        Ok(())
+        Ok(deferred_vcr)
     }
 
     fn begin_dp_index_construct(&self) -> std::result::Result<(), (&'static str, TapeError)> {

@@ -181,6 +181,17 @@ pub trait ScsiTransport {
         None
     }
 
+    /// A task guard may execute the whole no-retry holder snapshot itself.
+    /// It must use the original PR parser and guard each read, including on
+    /// FC paths. None retains the ordinary execute_read path for all probes.
+    #[cfg(feature = "fdb")]
+    fn guarded_holder_snapshot(
+        &self,
+        _snapshot: crate::scsi::reservation::HolderSnapshot<'_>,
+    ) -> Option<Result<()>> {
+        None
+    }
+
     /// 无数据传输的命令。
     fn execute_no_data(&self, cdb: &[u8], timeout_ms: u32) -> Result<ScsiResult>;
 

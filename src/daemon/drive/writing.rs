@@ -61,6 +61,53 @@ fn observe_original_reservations(seen: &mut [bool], observed: Vec<bool>) -> Resu
     Ok(())
 }
 
+/// A one-shot observation from the successful forced physical checkpoint in
+/// this drive turn. It is never retained across a later I/O or a restart.
+#[cfg(feature = "fdb")]
+struct CompletedCheckpointBoundary {
+    index: ActiveIndexIdentity,
+    claim: DeviceClaim,
+    writer: u64,
+    session: u64,
+    medium: Option<[u8; 32]>,
+    execution: (u64, usize),
+    lane: uuid::Uuid,
+}
+
+#[cfg(feature = "fdb")]
+impl CompletedCheckpointBoundary {
+    fn capture(active: &ActiveDrive, index: ActiveIndexIdentity, writer: u64) -> Option<Self> {
+        if index.incremental || !active.device.commands_confirmed() {
+            return None;
+        }
+        Some(Self {
+            index,
+            claim: active.claim,
+            writer,
+            session: active.device.session_epoch()?,
+            medium: crate::scsi::transport::shared_medium_evidence(&active.device).ok()?,
+            execution: active.device.execution_guard()?,
+            lane: active.device.guarded_handle_id()?,
+        })
+    }
+
+    fn matches(&self, active: &ActiveDrive, writer: u64, volume: uuid::Uuid, session: u64) -> bool {
+        self.writer == writer
+            && self.index.volume_uuid == volume
+            && active.writer == Some(writer)
+            && active.claim == self.claim
+            && active
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.claim == self.claim && owner.volume == volume)
+            && active.device.commands_confirmed()
+            && active.device.session_epoch() == Some(session)
+            && active.device.medium_change_token() == self.medium
+            && active.device.execution_guard() == Some(self.execution)
+            && active.device.guarded_handle_id() == Some(self.lane)
+    }
+}
+
 impl Worker {
     #[cfg(feature = "fdb")]
     pub(super) async fn clear_paged_route(&self, active: &mut ActiveDrive) -> Result<()> {
@@ -549,7 +596,10 @@ impl Worker {
         id: uuid::Uuid,
     ) -> Result<ActiveIndexIdentity> {
         #[cfg(feature = "fdb")]
-        Box::pin(self.checkpoint_ip_maintenance_if_due(active, permit, true, || true)).await?;
+        let boundary =
+            Box::pin(self.checkpoint_ip_maintenance_boundary(active, permit, true, || true))
+                .await?
+                .filter(|proof| proof.matches(active, epoch, id, proof.session));
         #[cfg(not(feature = "fdb"))]
         let _ = permit;
         active.session = None;
@@ -567,6 +617,54 @@ impl Worker {
             volume: id,
         };
         let result = async {
+            #[cfg(feature = "fdb")]
+            if let Some(proof) = boundary {
+                // Keep exclusion across the actual EOD check and the FDB
+                // preflight. A sibling dispatcher or a changed path cannot
+                // use the completed checkpoint's previous observation.
+                let _lane = active.device.pin_guarded_lane(Some(proof.lane))?;
+                let checked = Guard::new_bracketed_read(&tracked, || {
+                    if tracked.write_fault().is_some() {
+                        return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
+                    }
+                    futures_executor::block_on(control.catalog.require_volume_writer(
+                        &control.serial,
+                        control.route,
+                        epoch,
+                        id,
+                    ))
+                    .map_err(catalog)?;
+                    reservation::verify_holder_without_ua_retry(&active.device, key)
+                });
+                checked.verify_proof()?;
+                if !proof.matches(active, epoch, id, proof.session) {
+                    return Err(unavailable("归槽前原检查点执行通道已改变"));
+                }
+                let drive = TapeDrive::new(&checked);
+                drive.deferred_locate(1, None)?;
+                let session = proof
+                    .session
+                    .checked_add(1)
+                    .ok_or_else(|| unavailable("归槽前设备会话代次溢出"))?;
+                let eod = drive.read_known_position()?.block_number;
+                drive.deferred_position(1, eod)?;
+                control
+                    .catalog
+                    .verify_settled_writer_boundary(
+                        &control.serial,
+                        control.route,
+                        epoch,
+                        proof.index,
+                        eod,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                checked.verify_proof()?;
+                if !checked.commands_resolved() || !proof.matches(active, epoch, id, session) {
+                    return Err(unavailable("归槽前原检查点边界核验期间设备状态改变"));
+                }
+                return Ok(proof.index);
+            }
             let checked = Guard::new(&tracked, || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
@@ -853,10 +951,23 @@ impl Worker {
         active: &mut ActiveDrive,
         permit: &Permission,
         force: bool,
-        mut admit: impl FnMut() -> bool,
+        admit: impl FnMut() -> bool,
     ) -> Result<()> {
+        self.checkpoint_ip_maintenance_boundary(active, permit, force, admit)
+            .await
+            .map(|_| ())
+    }
+
+    #[cfg(feature = "fdb")]
+    async fn checkpoint_ip_maintenance_boundary(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        force: bool,
+        mut admit: impl FnMut() -> bool,
+    ) -> Result<Option<CompletedCheckpointBoundary>> {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
-            return Ok(());
+            return Ok(None);
         };
         if self
             .checkpoint_pending_deferred_body(active, permit, &mut admit)
@@ -865,7 +976,7 @@ impl Worker {
         {
             // A completed body checkpoint is a separate admitted maintenance
             // turn. Recheck foreground work before planning periodic Full.
-            return Ok(());
+            return Ok(None);
         }
         let control = &self.control;
         let key = active.claim.reservation();
@@ -884,7 +995,7 @@ impl Worker {
             .map_err(catalog)?
             || !admit()
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut admission = if force {
             None
@@ -902,14 +1013,14 @@ impl Worker {
                 return Err(unavailable("周期 IP 检查点原会话已改变"));
             }
             if !force && !admit() {
-                return Ok(());
+                return Ok(None);
             }
             let _activity = permit.begin_device_activity(active.claim.round)?;
             let tracked = crate::daemon::executor::monitor::Tracked::new(
                 &active.device,
                 "deferred-ip-maintenance",
             );
-            let checked = Guard::new_bracketed_read(&tracked, || {
+            let check_writer = || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
                 }
@@ -919,9 +1030,13 @@ impl Worker {
                     epoch,
                     owner.volume,
                 ))
-                .map_err(catalog)?;
+                .map_err(catalog)
+            };
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                check_writer()?;
                 reservation::verify_holder_without_ua_retry(&active.device, key)
-            });
+            })
+            .with_checkpoint_holder(key, &check_writer);
             let started = std::time::Instant::now();
             let mut checked_pre_mount = false;
             let mut deferred_before_mount = false;
@@ -983,8 +1098,12 @@ impl Worker {
                     }
                 }
             })?;
+            let mut boundary = None;
             if let Some(index) = outcome {
                 checked.verify_proof()?;
+                if force && checked.commands_resolved() {
+                    boundary = CompletedCheckpointBoundary::capture(active, index, epoch);
+                }
                 self.note_tape_io(&owner, permit, &active.device, &tracked, Some(index))
                     .await;
                 log::info!(
@@ -995,7 +1114,7 @@ impl Worker {
                     started.elapsed().as_micros()
                 );
             }
-            Ok(())
+            Ok(boundary)
         }
         .await;
         if let Some(admission) = &mut admission {
@@ -1031,6 +1150,7 @@ impl Worker {
         {
             crate::managed_catalog::PendingWriterBody::Ordinary => {
                 active.pending_deferred_volume = None;
+                active.checkpoint_read_session = None;
                 return Ok(false);
             }
             crate::managed_catalog::PendingWriterBody::Deferred(intent) => (Some(intent), None),
@@ -1058,7 +1178,7 @@ impl Worker {
             let _activity = permit.begin_device_activity(active.claim.round)?;
             let tracked =
                 crate::daemon::executor::monitor::Tracked::new(&active.device, "deferred-index");
-            let checked = Guard::new_bracketed_read(&tracked, || {
+            let check_writer = || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
                 }
@@ -1068,18 +1188,36 @@ impl Worker {
                     epoch,
                     owner.volume,
                 ))
-                .map_err(catalog)?;
+                .map_err(catalog)
+            };
+            let checked = Guard::new_bracketed_read(&tracked, || {
+                check_writer()?;
                 reservation::verify_holder_without_ua_retry(&active.device, key)
-            });
+            })
+            .with_checkpoint_holder(key, &check_writer);
             let started = std::time::Instant::now();
             let session = active
                 .deferred_session
                 .take()
-                .filter(|session| !session.is_paged() && session.matches_device(&checked, key));
-            let continuous = session.is_some();
+                .filter(|session| session.matches_device(&checked, key));
+            let read_checkpoint = active.checkpoint_read_session.take();
+            let can_resume_writes = session.is_some();
+            let mut continuous_candidate = false;
             active.session = None;
             active.read_session = None;
             let outcome = async {
+                let session = if session.is_some() || shared.is_some() {
+                    session
+                } else if let Some(read_checkpoint) = read_checkpoint {
+                    read_checkpoint.restore(&checked, key)?
+                } else {
+                    None
+                };
+                continuous_candidate = session.is_some();
+                let (mut paged_session, session) = match session {
+                    Some(session) if session.is_paged() => (Some(session), None),
+                    session => (None, session),
+                };
                 if let Some(pending) = shared {
                     if session.is_some() {
                         return Err(unavailable("独立共享原组不能继续普通延迟会话"));
@@ -1137,14 +1275,16 @@ impl Worker {
                     checked.verify_proof()?;
                     return Ok(settled);
                 }
-                let intent = intent.ok_or_else(|| unavailable("延迟正文原预约不存在"))?;
+                let intent = intent
+                    .as_ref()
+                    .ok_or_else(|| unavailable("延迟正文原预约不存在"))?;
                 let settled = if let Some(session) = session {
                     let usage = session.first_group_usage();
                     let mut volume = session.resume(&checked, key)?;
                     let Some((settled, witness)) = control
                         .catalog
                         .checkpoint_continuous_deferred_body_with_admission(
-                            &intent,
+                            intent,
                             control.route,
                             epoch,
                             key,
@@ -1168,18 +1308,25 @@ impl Worker {
                         witness.and_then(|witness| volume.into_clean_deferred_session(witness));
                     Some(settled)
                 } else {
-                    control
+                    let settled = control
                         .catalog
-                        .checkpoint_published_deferred_body_with_admission(
-                            &intent,
+                        .checkpoint_published_deferred_body_with_session(
+                            intent,
                             control.route,
                             epoch,
                             key,
                             &checked,
                             true,
+                            &mut paged_session,
                             &mut admit,
                         )
-                        .await?
+                        .await?;
+                    // A reanchored GET proves only this checkpoint. On yield
+                    // only the original write session may restore a PUT route.
+                    if settled.is_none() && can_resume_writes {
+                        active.deferred_session = paged_session;
+                    }
+                    settled
                 };
                 checked.verify_proof()?;
                 Ok::<_, TapeError>(settled)
@@ -1193,6 +1340,40 @@ impl Worker {
                 detail: format!("原延迟索引维护需要恢复：{error}"),
             })?
             else {
+                // Maintenance yielded before sealing. Restore the original
+                // routing hint only if its retained physical session still
+                // proves the current paged frontier and execution authority.
+                if permit.allows(active.claim.round, Phase::Serving)
+                    && active.writer == Some(epoch)
+                    && active.owner.as_ref() == Some(&owner)
+                    && active.paged_continuation_qualified
+                    && let Some(original) = intent.as_ref()
+                    && let Some(witness) = active
+                        .deferred_session
+                        .as_ref()
+                        .and_then(|session| session.paged_route_witness(&active.device, key))
+                {
+                    if let Some(scope) = &mut active.write_qualification {
+                        scope.advance_known_group(&active.device);
+                    }
+                    active.paged_route_advertised = true;
+                    if let Err(error) = control
+                        .catalog
+                        .qualify_paged_route(
+                            control.route,
+                            original,
+                            key,
+                            &witness,
+                            active.shared_records_qualified,
+                        )
+                        .await
+                    {
+                        log::debug!(
+                            "延期索引后的分页写驱路由未确认 {}: {error}",
+                            active.device.identity()
+                        );
+                    }
+                }
                 return Ok(true);
             };
             active.pending_deferred_volume = None;
@@ -1200,10 +1381,10 @@ impl Worker {
             self.note_tape_io(&owner, permit, &active.device, &tracked, Some(settled))
                 .await;
             log::info!(
-                "延迟索引后台结清 volume={} generation={} continuous={} elapsed_us={}",
+                "延迟索引后台结清 volume={} generation={} continuous_candidate={} elapsed_us={}",
                 owner.volume,
                 settled.generation,
-                continuous,
+                continuous_candidate,
                 started.elapsed().as_micros()
             );
             Ok(true)
@@ -1273,6 +1454,10 @@ impl Worker {
     ) -> std::result::Result<Vec<std::result::Result<u64, ReadError>>, ReadError> {
         #[cfg(feature = "fdb")]
         let mut rolling = rolling;
+        #[cfg(feature = "fdb")]
+        {
+            active.checkpoint_read_session = None;
+        }
         let lost = |error: TapeError| ReadError::Lost(error.to_string());
         let control = &self.control;
         #[cfg(feature = "fdb")]
@@ -2449,6 +2634,18 @@ impl Worker {
 /// Exercise the real guarded worker entry with a predeclared bound cohort.
 /// The test does not enlarge the ordinary rolling queue or select a live drive.
 #[cfg(all(test, feature = "fdb"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadHopFixture {
+    Complete,
+    Baseline,
+    Stale,
+    Failed,
+    ReanchorFault,
+    PositionFault,
+    Yield,
+}
+
+#[cfg(all(test, feature = "fdb"))]
 pub(crate) async fn fixture_paged_worker_cohort(
     control: DeviceCatalog,
     owner: DriveReadOwner,
@@ -2466,6 +2663,9 @@ pub(crate) async fn fixture_paged_worker_cohort(
     range_group: bool,
     route_qualified: bool,
     prior_ip_debt: bool,
+    sg_epoch: bool,
+    read_hop: Option<ReadHopFixture>,
+    ip_catchup_fault: bool,
     automatic_members: Option<u8>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
@@ -2478,9 +2678,14 @@ pub(crate) async fn fixture_paged_worker_cohort(
     let serial = control.serial.clone();
     let route = control.route;
     let raw = library.drive_as(0, u32::from(owner.claim.node));
+    let raw = if sg_epoch {
+        raw.fixture_sg_epoch()
+    } else {
+        raw
+    };
     let trace = raw.fixture_command_log_handle();
     let faults = raw.fixture_fault_handle();
-    if common_fault {
+    if common_fault || prior_ip_debt {
         raw.start_timing(Instant::now());
     }
     let timing = raw.fixture_timing_handle();
@@ -2518,6 +2723,9 @@ pub(crate) async fn fixture_paged_worker_cohort(
             pool,
             barcode,
             shared_recovery,
+            read_hop,
+            &faults,
+            &timing,
         ))
         .await;
         if !shared_recovery {
@@ -4062,9 +4270,9 @@ pub(crate) async fn fixture_paged_worker_cohort(
             // A completed command on a sibling dispatcher invalidates the
             // local lane without changing the original FDB or tape body.
             reservation::verify_holder(&active.device, owner.claim.reservation()).unwrap();
-            let sibling = active.device.for_same_device(Box::new(
-                library.drive_as(0, u32::from(owner.claim.node)),
-            ));
+            let sibling = active
+                .device
+                .for_same_device(Box::new(library.drive_as(0, u32::from(owner.claim.node))));
             sibling
                 .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
                 .unwrap()
@@ -4090,10 +4298,196 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
     }
 
-    worker
-        .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
-        .await
-        .unwrap();
+    let ip_recovery_start = if ip_catchup_fault {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        let key = owner.claim.reservation();
+        let original_dp = library.cartridge(barcode).unwrap().partitions[1]
+            .objects
+            .clone();
+        let before_fault = trace.lock().unwrap().len();
+        // Fail after the fresh IP construct and both successful barriers.
+        // The original sealed maintenance plan must stay outstanding until
+        // cold media verification and VCI repair establish its exact result.
+        faults.lock().unwrap().push(Fault {
+            opcode: opcode::WRITE_ATTRIBUTE,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let activity = permit.begin_device_activity(owner.claim.round).unwrap();
+        let checked =
+            Guard::new_bracketed_read(&active.device, || {
+                futures_executor::block_on(tokio::task::unconstrained(
+                    catalog.require_volume_writer(&serial, route, epoch, owner.volume),
+                ))
+                .map_err(|error| TapeError::Catalog(error.to_string()))?;
+                reservation::verify_holder_without_ua_retry(&active.device, key)
+            });
+        assert!(
+            catalog
+                .checkpoint_deferred_ip_maintenance(
+                    &serial,
+                    route,
+                    epoch,
+                    owner.volume,
+                    key,
+                    &checked
+                )
+                .await
+                .is_err()
+        );
+        drop(checked);
+        drop(activity);
+        assert_eq!(
+            trace.lock().unwrap()[before_fault..]
+                .iter()
+                .filter(|&&op| op == opcode::WRITE_6)
+                .count(),
+            1,
+            "only the exact new IP Full was written before VCI failure"
+        );
+        assert_eq!(
+            library.cartridge(barcode).unwrap().partitions[1].objects,
+            original_dp
+        );
+        assert!(
+            catalog
+                .deferred_ip_maintenance_due(&serial, route, epoch, owner.volume, key, true)
+                .await
+                .unwrap()
+        );
+        Some(trace.lock().unwrap().len())
+    } else {
+        None
+    };
+    let measure_ip_catchup = paged
+        && shared_group
+        && range_group
+        && !common_fault
+        && !later_registration_fault
+        && !shared_recovery
+        && !prior_ip_debt
+        && !ip_catchup_fault;
+    if let Some(before_recovery) = ip_recovery_start {
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        worker
+            .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
+            .await
+            .unwrap();
+        assert!(
+            !trace.lock().unwrap()[before_recovery..].contains(&opcode::WRITE_6),
+            "the same sealed IP after VCI failure must not be rewritten"
+        );
+        let commands = timing.lock().unwrap().take().unwrap().1;
+        let label_locates = commands
+            .iter()
+            .filter(|command| command.cdb == crate::scsi::cdb::locate_16(0, 2, true, false))
+            .count();
+        eprintln!(
+            "stored IP catch-up after VCI failure: {label_locates} cold label locates, no repeated WRITE"
+        );
+        assert!(
+            label_locates >= 2,
+            "stored IP plan must use cold physical recovery"
+        );
+    } else if paged && shared_group && range_group {
+        // Actual unload preflight on the freshly settled heterogeneous prefix.
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        let index = worker
+            .verify_unload_source(&mut active, &permit, owner.volume, Some(epoch), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(index.generation, base.generation + 1);
+        let (_, commands) = timing.lock().unwrap().take().unwrap();
+        let locates = commands
+            .iter()
+            .filter(|command| command.cdb[0] == opcode::LOCATE_16)
+            .collect::<Vec<_>>();
+        let label_locates = locates
+            .iter()
+            .filter(|command| command.cdb == crate::scsi::cdb::locate_16(0, 2, true, false))
+            .count();
+        let partition_changes = locates
+            .windows(2)
+            .filter(|pair| pair[0].cdb[3] != pair[1].cdb[3])
+            .count();
+        let diagnostic = format!(
+            "forced IP catch-up: {label_locates} label locates, {} total LOCATE, {partition_changes} partition changes",
+            locates.len()
+        );
+        if measure_ip_catchup {
+            eprintln!("{diagnostic}");
+            // The actual unload preflight includes one extra DP EOD LOCATE.
+            assert!(
+                label_locates <= 1 && partition_changes <= 3 && locates.len() <= 42,
+                "{diagnostic}"
+            );
+        }
+        let last_mam = commands
+            .iter()
+            .rposition(|entry| entry.cdb[0] == opcode::WRITE_ATTRIBUTE)
+            .expect("forced IP must seal MAM");
+        let repeated_mounts = commands[last_mam + 1..]
+            .iter()
+            .filter(|entry| entry.cdb == crate::scsi::cdb::locate_16(0, 2, true, false))
+            .count();
+        assert_eq!(
+            repeated_mounts, 0,
+            "successful forced checkpoint must not repeat its mount before unload"
+        );
+        let eod = TapeDrive::new(&active.device)
+            .read_known_position()
+            .unwrap()
+            .block_number;
+        assert!(
+            catalog
+                .verify_settled_writer_boundary(&serial, route, epoch, index, eod + 1)
+                .await
+                .is_err(),
+            "a different physical EOD must not admit unloading"
+        );
+        let proof = CompletedCheckpointBoundary::capture(&active, index, epoch).unwrap();
+        assert!(proof.matches(&active, epoch, owner.volume, proof.session));
+        let sibling = active
+            .device
+            .for_same_device(Box::new(library.drive_as(0, u32::from(owner.claim.node))));
+        sibling
+            .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
+        assert!(!proof.matches(&active, epoch, owner.volume, proof.session));
+        // A later preflight without a same-turn checkpoint proof must perform
+        // the original physical mount, independently of the prior result.
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        assert_eq!(
+            worker
+                .verify_unload_source(&mut active, &permit, owner.volume, Some(epoch), None)
+                .await
+                .unwrap(),
+            Some(index)
+        );
+        let (_, commands) = timing.lock().unwrap().take().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|entry| { entry.cdb == crate::scsi::cdb::locate_16(0, 2, true, false) })
+        );
+        assert!(!commands.iter().any(|entry| matches!(
+            entry.cdb[0],
+            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+        )));
+    } else {
+        worker
+            .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
+            .await
+            .unwrap();
+    }
     let mounted = LtfsVolume::mount(&active.device).unwrap();
     if shared_group && range_group {
         // One common physical generation covers all four body cohorts.
@@ -4147,6 +4541,9 @@ async fn fixture_paged_shared_after_ip_debt(
     pool: uuid::Uuid,
     barcode: &str,
     seed_only: bool,
+    read_hop: Option<ReadHopFixture>,
+    faults: &std::sync::Arc<std::sync::Mutex<Vec<crate::scsi::onboarding_test_fixture::Fault>>>,
+    timing: &crate::scsi::onboarding_test_fixture::SimTimingHandle,
 ) {
     use crate::daemon::executor::write_queue::{AdaptiveQueue, UploadWindow, WriteArrival};
     use crate::managed_catalog::ContentDigest;
@@ -4289,12 +4686,460 @@ async fn fixture_paged_shared_after_ip_debt(
             Some(PublishOutcome::AlreadyApplied(1))
         );
         if ordinal == 0 || ordinal == 2 {
+            let deferred_at = timing.lock().unwrap().as_ref().unwrap().1.len();
+            assert!(
+                worker
+                    .checkpoint_pending_deferred_body(active, permit, || {
+                        // Keep admitting until the new plan has verified the
+                        // physical EOD. Then a foreground request arrives
+                        // before the plan can be sealed or write an index.
+                        !timing.lock().unwrap().as_ref().unwrap().1[deferred_at..]
+                            .iter()
+                            .any(|entry| entry.cdb == crate::scsi::cdb::locate_eod_16(1))
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                active.deferred_session.as_ref().is_some_and(|session| {
+                    session
+                        .paged_route_witness(&active.device, active.claim.reservation())
+                        .is_some()
+                }),
+                "pre-seal foreground admission must retain the verified paged session"
+            );
+            let policy = catalog
+                .active_pool_for_route(serial, route, pool)
+                .await
+                .unwrap()
+                .unwrap();
+            let candidate = catalog
+                .loaded_write_candidate(serial, route, &owner.drive, &policy)
+                .await
+                .unwrap()
+                .expect("foreground PUT must still route to the retained paged session");
+            assert_eq!(candidate.owner, *owner);
+            assert_eq!(candidate.writer_epoch, Some(epoch));
+            assert_eq!(
+                candidate.paged_continuation,
+                Some(active.shared_records_qualified)
+            );
+            assert!(
+                timing.lock().unwrap().as_ref().unwrap().1[deferred_at..]
+                    .iter()
+                    .all(|entry| !matches!(
+                        entry.cdb[0],
+                        crate::scsi::cdb::opcode::READ_6
+                            | crate::scsi::cdb::opcode::WRITE_6
+                            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                    ))
+            );
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(serial, owner.volume)
+                    .await
+                    .unwrap(),
+                base
+            );
+            if let Some(read_hop) = read_hop.filter(|_| ordinal == 0) {
+                use std::io::Read;
+                let get_begin = timing.lock().unwrap().as_ref().unwrap().1.len();
+                worker
+                    .read_drive(Some(active), owner.claim.round, owner.volume, None)
+                    .await
+                    .unwrap();
+                let path = crate::managed_catalog::pool_catalog_path(
+                    pool,
+                    request.ltfs_path().unwrap().as_bytes(),
+                )
+                .unwrap();
+                let _activity = permit.begin_device_activity(active.claim.round).unwrap();
+                let read_start = active.device.session_epoch();
+                let mut saved = active.read_session.take();
+                let label = active.recalled_label.take();
+                if read_hop == ReadHopFixture::Failed {
+                    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                    faults.lock().unwrap().push(Fault {
+                        opcode: crate::scsi::cdb::opcode::READ_6,
+                        action: FaultAction::CheckCondition {
+                            sense_key: 3,
+                            asc: 0x11,
+                            ascq: 0,
+                        },
+                        after: 0,
+                        remaining: 1,
+                    });
+                }
+                let (file, observed_epoch) = {
+                    let observer = (read_hop != ReadHopFixture::Baseline)
+                        .then(|| active.checkpoint_read_session.as_ref())
+                        .flatten()
+                        .and_then(|session| session.observe(&active.device));
+                    if observer.is_some()
+                        && let Some(saved) = saved.as_mut()
+                    {
+                        saved.clear_checkpoint_read_proof();
+                    }
+                    let device: &dyn ScsiTransport = observer
+                        .as_ref()
+                        .map_or(&active.device, |observer| observer as &dyn ScsiTransport);
+                    let tracked = crate::daemon::executor::monitor::Tracked::new(device, "read");
+                    let file = worker
+                        .reader_on(&tracked, active.claim, permit)
+                        .read_loaded_with_session(
+                            owner,
+                            &path,
+                            pool,
+                            worker.files.spool_dir(),
+                            (&mut saved, label),
+                            Some((request.file_id, 1)),
+                        )
+                        .await;
+                    (
+                        file,
+                        observer
+                            .as_ref()
+                            .and_then(|observer| observer.observed_epoch()),
+                    )
+                };
+                let success = matches!(&file, Ok(Some(_)));
+                assert_eq!(success, read_hop != ReadHopFixture::Failed);
+                active.finish_catalog_read(saved, read_start, route, success);
+                active.finish_checkpoint_read(route, observed_epoch, success);
+                assert_eq!(
+                    active.checkpoint_read_session.is_some(),
+                    matches!(
+                        read_hop,
+                        ReadHopFixture::Complete
+                            | ReadHopFixture::Stale
+                            | ReadHopFixture::ReanchorFault
+                            | ReadHopFixture::PositionFault
+                            | ReadHopFixture::Yield
+                    )
+                );
+                if matches!(
+                    read_hop,
+                    ReadHopFixture::Complete | ReadHopFixture::Baseline
+                ) {
+                    let timing = timing.lock().unwrap();
+                    let get_commands = &timing.as_ref().unwrap().1[get_begin..];
+                    eprintln!(
+                        "GET CDB trace: {:?}",
+                        get_commands
+                            .iter()
+                            .map(|entry| (
+                                &entry.cdb,
+                                entry.requested_bytes,
+                                entry.status,
+                                entry.transferred_bytes,
+                            ))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                if read_hop == ReadHopFixture::Stale {
+                    // A sibling dispatch invalidates the receipt while the
+                    // physical body and FDB prefix stay unchanged.
+                    let sibling = active.device.for_same_device(Box::new(
+                        library.drive_as(0, u32::from(owner.claim.node)),
+                    ));
+                    sibling
+                        .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+                        .unwrap()
+                        .into_good()
+                        .unwrap();
+                    assert!(active.device.guarded_handle_id().is_none());
+                }
+                if let Ok(Some(mut file)) = file {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).unwrap();
+                    assert_eq!(bytes, vec![0x71; size]);
+                }
+                if read_hop == ReadHopFixture::Yield {
+                    drop(_activity);
+                    let start = timing.lock().unwrap().as_ref().unwrap().1.len();
+                    let reanchored = || {
+                        timing.lock().unwrap().as_ref().unwrap().1[start..]
+                            .iter()
+                            .any(|entry| entry.cdb == crate::scsi::cdb::locate_eod_16(1))
+                    };
+                    assert!(
+                        worker
+                            .checkpoint_pending_deferred_body(active, permit, || !reanchored())
+                            .await
+                            .unwrap()
+                    );
+                    assert!(reanchored());
+                    assert!(active.deferred_session.is_none());
+                    assert!(!active.paged_route_advertised);
+                } else if matches!(
+                    read_hop,
+                    ReadHopFixture::ReanchorFault | ReadHopFixture::PositionFault
+                ) {
+                    use crate::scsi::cdb::opcode;
+                    use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                    drop(_activity);
+                    let key = active.claim.reservation();
+                    let leader = catalog
+                        .pending_deferred_body(serial, route, epoch, owner.volume, key)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let published = catalog
+                        .published_paged_deferred_group(&leader, route, epoch, key)
+                        .await
+                        .unwrap();
+                    let prior_objects = library.cartridge(barcode).unwrap();
+                    let before = timing.lock().unwrap().as_ref().unwrap().1.len();
+                    let sealed = read_hop == ReadHopFixture::PositionFault;
+                    let command = if sealed {
+                        crate::scsi::cdb::read_position().to_vec()
+                    } else {
+                        crate::scsi::cdb::locate_eod_16(1).to_vec()
+                    };
+                    faults.lock().unwrap().push(Fault {
+                        opcode: command[0],
+                        action: FaultAction::HostError(0x03),
+                        after: u32::from(sealed),
+                        remaining: 1,
+                    });
+                    let error = worker
+                        .checkpoint_pending_deferred_body(active, permit, || true)
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, TapeError::OwnershipLost { .. }),
+                        "{error:?}"
+                    );
+                    assert!(
+                        faults.lock().unwrap().is_empty(),
+                        "the original checkpoint must reach fault injection"
+                    );
+                    let restriction = catalog
+                        .active_drive_write_restrictions(serial, route, &owner.drive)
+                        .await
+                        .unwrap();
+                    assert_eq!(restriction["device"]["fault"], "unknown");
+                    assert_eq!(
+                        restriction["device"]["evidence"]["cdb"],
+                        serde_json::json!(command)
+                    );
+                    assert!(
+                        !catalog
+                            .drive_path_write_eligible(
+                                serial,
+                                route,
+                                &owner.drive,
+                                owner.claim.node
+                            )
+                            .await
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        catalog.active_upload_result(&request, route).await.unwrap(),
+                        Some(PublishOutcome::AlreadyApplied(1))
+                    );
+                    assert_eq!(
+                        catalog
+                            .observed_active_volume_index(serial, owner.volume)
+                            .await
+                            .unwrap(),
+                        base
+                    );
+                    let after = catalog
+                        .published_paged_deferred_group(&leader, route, epoch, key)
+                        .await;
+                    if sealed {
+                        // An issued plan blocks further continuation of the original prefix.
+                        assert!(matches!(after, Err(CatalogError::Corrupt(_))));
+                        assert_eq!(
+                            catalog
+                                .pending_deferred_body(serial, route, epoch, owner.volume, key)
+                                .await
+                                .unwrap(),
+                            Some(leader)
+                        );
+                    } else {
+                        assert!(
+                            published == after.unwrap(),
+                            "failure cannot change the original published body proof"
+                        );
+                    }
+                    let current = library.cartridge(barcode).unwrap();
+                    for partition in 0..2 {
+                        assert_eq!(
+                            current.partitions[partition].objects,
+                            prior_objects.partitions[partition].objects
+                        );
+                    }
+                    assert!(
+                        timing.lock().unwrap().as_ref().unwrap().1[before..]
+                            .iter()
+                            .all(|entry| !matches!(
+                                entry.cdb[0],
+                                opcode::WRITE_6
+                                    | opcode::WRITE_FILEMARKS_6
+                                    | opcode::WRITE_ATTRIBUTE
+                            )),
+                        "failed original position verification must not issue any writes"
+                    );
+                    return;
+                }
+            }
+            let before = timing.lock().unwrap().as_ref().unwrap().1.len();
             assert!(
                 worker
                     .checkpoint_pending_deferred_body(active, permit, || true)
                     .await
                     .unwrap()
             );
+            {
+                use crate::scsi::cdb::opcode;
+                let timing = timing.lock().unwrap();
+                let commands = &timing.as_ref().unwrap().1[before..];
+                let after_write = commands
+                    .iter()
+                    .rposition(|entry| entry.cdb[0] == opcode::WRITE_6)
+                    .unwrap()
+                    + 1;
+                let later = &commands[after_write..];
+                let prior = &commands[..after_write];
+                {
+                    let mut histogram = std::collections::BTreeMap::new();
+                    for command in commands {
+                        let opcode = format!("0x{:02x}", command.cdb[0]);
+                        *histogram.entry(opcode).or_insert(0usize) += 1;
+                    }
+                    let mut partition = 1;
+                    let mut locates = 0;
+                    let mut crosses = 0;
+                    for command in commands
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                    {
+                        locates += 1;
+                        if command.cdb[1] & 2 != 0 && partition != command.cdb[3] {
+                            crosses += 1;
+                            partition = command.cdb[3];
+                        }
+                    }
+                    let reads = prior
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::READ_6)
+                        .count();
+                    eprintln!(
+                        "DP checkpoint commands={} LOCATE={} cross-partition={} pre-WRITE READ_6={} ordinal={ordinal} opcodes={histogram:?}",
+                        commands.len(),
+                        locates,
+                        crosses,
+                        reads
+                    );
+                }
+                if ordinal == 2
+                    || (ordinal == 0 && read_hop.is_none_or(|hop| hop == ReadHopFixture::Complete))
+                {
+                    assert_eq!(
+                        prior
+                            .iter()
+                            .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                            .count(),
+                        1,
+                        "retained checkpoint must locate the original DP EOD only once"
+                    );
+                    assert_eq!(
+                        prior
+                            .iter()
+                            .filter(|entry| entry.cdb[0] == opcode::READ_POSITION)
+                            .count(),
+                        2,
+                        "check actual EOD and final position immediately before opening filemark"
+                    );
+                    assert!(
+                        !prior.iter().any(|command| command.cdb[0] == opcode::READ_6),
+                        "continuous paged checkpoint must retain original body and index evidence"
+                    );
+                    assert!(
+                        !prior.iter().any(|command| {
+                            command.cdb[0] == opcode::LOCATE_16 && command.cdb[3] == 0
+                        }),
+                        "continuous paged DP checkpoint must not visit IP"
+                    );
+                } else if ordinal == 0 {
+                    assert!(
+                        prior.iter().any(|command| command.cdb[0] == opcode::READ_6),
+                        "stale or failed read proof must fall back to original physical verification"
+                    );
+                }
+                let original_eod = prior
+                    .iter()
+                    .rposition(|entry| entry.cdb == crate::scsi::cdb::locate_eod_16(1))
+                    .expect("fresh append must locate actual old EOD before index WRITE");
+                assert!(
+                    prior[original_eod + 1..]
+                        .iter()
+                        .any(|entry| entry.cdb[0] == opcode::READ_POSITION
+                            && entry.status == Some(0))
+                );
+                assert!(
+                    prior[original_eod + 1..]
+                        .iter()
+                        .filter(|entry| matches!(
+                            entry.cdb[0],
+                            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6
+                        ))
+                        .all(|entry| entry.status == Some(0)
+                            && entry.transferred_bytes == Some(entry.requested_bytes))
+                );
+                let reposition = later
+                    .iter()
+                    .position(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                    .unwrap();
+                let barrier = later[..reposition]
+                    .iter()
+                    .rposition(|entry| {
+                        entry.cdb == crate::scsi::cdb::write_filemarks(0) && entry.status == Some(0)
+                    })
+                    .expect("fresh append requires actual barrier before readback");
+                assert!(
+                    later[barrier + 1..reposition]
+                        .iter()
+                        .any(|entry| entry.cdb[0] == opcode::READ_POSITION
+                            && entry.status == Some(0)),
+                    "fresh append must verify its actual end after barrier before readback"
+                );
+                let mut partition = 1;
+                let mut locates = 0;
+                let mut crosses = 0;
+                for command in later
+                    .iter()
+                    .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                {
+                    locates += 1;
+                    if command.cdb[1] & 2 != 0 && partition != command.cdb[3] {
+                        crosses += 1;
+                        partition = command.cdb[3];
+                    }
+                }
+                eprintln!("fresh DP after WRITE: {locates} LOCATE, {crosses} cross-partition");
+                assert!(
+                    later.iter().any(|entry| entry.cdb[0] == opcode::READ_6),
+                    "fresh DP index must be read back"
+                );
+                assert_eq!(
+                    locates, 1,
+                    "fresh successful DP append should only locate its index for independent readback"
+                );
+                assert!(
+                    !later
+                        .iter()
+                        .any(|entry| entry.cdb[0] == opcode::LOCATE_16 && entry.cdb[3] == 0),
+                    "fresh DP checkpoint must not revisit retained IP after index WRITE: {:?}",
+                    later
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                        .map(|entry| &entry.cdb)
+                        .collect::<Vec<_>>()
+                );
+            }
             let previous = base;
             base = catalog
                 .observed_active_volume_index(serial, owner.volume)

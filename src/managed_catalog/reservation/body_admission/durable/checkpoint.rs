@@ -1036,7 +1036,7 @@ impl ManagedCatalog {
         else {
             return Ok(None);
         };
-        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed)?;
+        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed, false)?;
         let settled = self
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await
@@ -1081,6 +1081,30 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         dp_only: bool,
+        admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        Box::pin(self.checkpoint_published_deferred_body_with_session(
+            intent,
+            route,
+            writer_epoch,
+            reservation,
+            device,
+            dp_only,
+            &mut None,
+            admit,
+        ))
+        .await
+    }
+
+    pub(crate) async fn checkpoint_published_deferred_body_with_session(
+        &self,
+        intent: &ActiveFileIntent,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        dp_only: bool,
+        retained: &mut Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
         mut admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
@@ -1217,6 +1241,7 @@ impl ManagedCatalog {
                         reservation,
                         device,
                         dp_only,
+                        retained,
                         admit,
                         #[cfg(test)]
                         false,
@@ -1232,6 +1257,7 @@ impl ManagedCatalog {
                         reservation,
                         device,
                         dp_only,
+                        retained,
                         admit,
                         #[cfg(test)]
                         false,
