@@ -2655,6 +2655,7 @@ pub(crate) enum AfterDp {
     Sibling,
     VcrChanged,
     UnitAttention(u32),
+    LegacyPr,
     UnknownPr,
     Reset,
 }
@@ -4759,6 +4760,16 @@ async fn fixture_paged_shared_after_ip_debt(
                     after,
                     remaining: 1,
                 }),
+                AfterDp::LegacyPr => faults.lock().unwrap().push(Fault {
+                    opcode: opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 5,
+                        asc: 0x24,
+                        ascq: 0,
+                    },
+                    after: 6,
+                    remaining: 1,
+                }),
                 AfterDp::UnknownPr => faults.lock().unwrap().push(Fault {
                     opcode: opcode::PERSISTENT_RESERVE_IN,
                     action: FaultAction::HostError(3),
@@ -4816,6 +4827,16 @@ async fn fixture_paged_shared_after_ip_debt(
                 entry.cdb[0],
                 opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
             )));
+            if case == AfterDp::LegacyPr {
+                let pr = get
+                    .iter()
+                    .filter(|e| e.cdb[0] == opcode::PERSISTENT_RESERVE_IN)
+                    .map(|e| e.cdb[1])
+                    .collect::<Vec<_>>();
+                let first = pr.iter().position(|&action| action == 3).unwrap();
+                assert_eq!(&pr[first..first + 3], &[3, 0, 1]);
+                assert!(!pr[first + 1..].contains(&3));
+            }
             if matches!(case, AfterDp::UnknownPr | AfterDp::Reset) {
                 assert!(result.is_err(), "uncertain drive or lost PR must fail GET");
                 assert_eq!(get[0].cdb[0], opcode::PERSISTENT_RESERVE_IN);

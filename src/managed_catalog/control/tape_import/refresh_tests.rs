@@ -2566,6 +2566,14 @@ fn paged_get_after_dp_checkpoint_stays_on_dp() {
 
 #[test]
 #[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_for_legacy_pr() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::LegacyPr,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
 fn paged_get_after_dp_checkpoint_stops_on_reset() {
     run_body_fixture(BodyCase::PagedGetAfterDp(
         crate::daemon::drive::AfterDp::Reset,
@@ -2602,7 +2610,7 @@ fn paged_get_after_dp_checkpoint_stops_on_ua_after_label_selection() {
 fn paged_get_after_dp_checkpoint_stops_on_ua_before_body_locate() {
     // Final PR IN before positioning to the published extent.
     run_body_fixture(BodyCase::PagedGetAfterDp(
-        crate::daemon::drive::AfterDp::UnitAttention(10),
+        crate::daemon::drive::AfterDp::UnitAttention(9),
     ));
 }
 

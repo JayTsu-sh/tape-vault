@@ -704,6 +704,7 @@ impl ActiveMediaReader<'_> {
         let same_session_medium = reusable
             .as_ref()
             .is_none_or(|session| session.medium_change == medium_change);
+        let reservation = crate::scsi::reservation::ReadHolderCheck::default();
         let mut checkpoint_lane = None;
         let mut session = match reusable {
             Some(session) => session,
@@ -711,7 +712,7 @@ impl ActiveMediaReader<'_> {
                 if let Some((_, output)) = range {
                     output.check_live()?;
                 }
-                let label = match mounted_label {
+                let mut label = match mounted_label {
                     Some(MountedReadLabel::Checkpoint { proof, .. }) => {
                         match proof.into_read(self.device, self.key, head, &vcr) {
                             Some((label, lane)) => {
@@ -728,14 +729,24 @@ impl ActiveMediaReader<'_> {
                     }
                     _ => read_label_only(self.device)?,
                 };
+                if let Some(lane) = &checkpoint_lane {
+                    // Use the body's PR check at this existing ownership boundary.
+                    // A confirmed FULL STATUS rejection advances the SG epoch.
+                    // KEYS + RESERVATION must succeed before a fresh label read.
+                    self.check_read_catalog_for(authority).await?;
+                    reservation.verify(self.device, self.key, || self.check_device_permission())?;
+                    if reservation.uses_legacy() {
+                        checkpoint_lane = None;
+                        label = read_label_only(self.device)?;
+                    } else {
+                        lane.require_current(self.device)?;
+                    }
+                }
                 if label.volume_uuid != head.volume_id {
                     return Err(TapeError::Catalog("顺序读介质卷 UUID 不符".into()));
                 }
-                self.check_readable_for(authority).await?;
-                // A PR snapshot can succeed after consuming a media-change UA.
-                // Never use a stale label to interpret or quarantine FDB extents.
-                if let Some(lane) = &checkpoint_lane {
-                    lane.require_current(self.device)?;
+                if checkpoint_lane.is_none() {
+                    self.check_readable_for(authority).await?;
                 }
                 ReadSession {
                     device: self.device.identity().into(),
@@ -774,7 +785,6 @@ impl ActiveMediaReader<'_> {
             permission: self.permission,
             storage: self.storage,
         };
-        let reservation = crate::scsi::reservation::ReadHolderCheck::default();
         let measure =
             (range.is_none() || whole_digest.is_some()) && plan.length() >= MIN_FIXED_READ_BYTES;
         let pr_time = Cell::new(Duration::ZERO);
