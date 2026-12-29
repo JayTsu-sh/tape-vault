@@ -366,6 +366,26 @@ impl FdbClient {
         verify_attributes(&value, library, pool, path)?;
         Ok(Some(value))
     }
+    /// Persist the original intent and this client's logical library scope without an RPC.
+    /// Keep the returned journal for phased preparation and submission.
+    pub fn create_node_journal(
+        &self,
+        library: &str,
+        pool: Uuid,
+        path: &str,
+        condition: NodeCondition,
+        change: Value,
+        directory: &Path,
+    ) -> Result<NodeJournal> {
+        NodeJournal::create_scoped(
+            (library, pool, self.file_logical_scope()),
+            path,
+            condition,
+            change,
+            directory,
+        )
+    }
+
     /// Persist the original intent before read-only preparation. Retry with the saved directory.
     pub fn prepare_node_mutation(
         &self,
@@ -376,26 +396,28 @@ impl FdbClient {
         change: Value,
         directory: &Path,
     ) -> Result<PreparedNodeMutation> {
-        let mut saved = NodeJournal::create_scoped(
-            (library, pool, self.file_logical_scope()),
-            path,
-            condition,
-            change,
-            directory,
-        )?;
+        let mut saved =
+            self.create_node_journal(library, pool, path, condition, change, directory)?;
         self.prepare_node_journal(&mut saved)
     }
 
-    fn node_journal_client(&self, saved: &NodeJournal) -> Result<Cow<'_, Self>> {
-        let Some(logical) = saved.original.logical_library else {
-            // Older journals did not record this scope and still accept an explicit scope.
-            return Ok(Cow::Borrowed(self));
-        };
-        match self.file_logical_scope() {
-            None => Ok(Cow::Owned(self.clone().with_logical_library(logical)?)),
-            Some(current) if current == logical.to_string() => Ok(Cow::Borrowed(self)),
-            Some(_) => Err(invalid("原节点请求与所选逻辑带库不一致")),
+    pub(crate) fn verify_node_journal_scope(&self, saved: &NodeJournal) -> Result<()> {
+        if let (Some(current), Some(original)) =
+            (self.file_logical_scope(), saved.original.logical_library)
+            && current != original.to_string()
+        {
+            return Err(invalid("原节点请求与所选逻辑带库不一致"));
         }
+        // Older journals did not record this scope and still accept an explicit scope.
+        Ok(())
+    }
+
+    fn node_journal_client(&self, saved: &NodeJournal) -> Result<Cow<'_, Self>> {
+        self.verify_node_journal_scope(saved)?;
+        if let (None, Some(logical)) = (self.file_logical_scope(), saved.original.logical_library) {
+            return Ok(Cow::Owned(self.clone().with_logical_library(logical)?));
+        }
+        Ok(Cow::Borrowed(self))
     }
 
     pub fn prepare_node_journal(&self, saved: &mut NodeJournal) -> Result<PreparedNodeMutation> {
