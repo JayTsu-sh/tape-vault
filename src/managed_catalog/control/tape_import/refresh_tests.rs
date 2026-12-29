@@ -2278,6 +2278,34 @@ fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
     run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true, false, false));
 }
 
+#[test]
+#[ignore = "隔离 FDB；封存时在原 SG 通道之外定位到相同 DP EOD"]
+fn paged_ip_catchup_stale_seal_recovers_without_early_write() {
+    run_body_fixture(BodyCase::PagedIpStaleSeal);
+}
+
+fn assert_fresh_ip_dp_readbacks(
+    trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
+    dp_start: u64,
+) {
+    use crate::scsi::cdb;
+    let opening_mark = cdb::locate_16(1, dp_start - 1, true, false);
+    let mut readbacks = vec![0];
+    for command in trace {
+        if command.cdb == cdb::write_filemarks(0) && command.status == Some(0) {
+            readbacks.push(0);
+        }
+        if command.cdb == opening_mark {
+            *readbacks.last_mut().unwrap() += 1;
+        }
+    }
+    assert_eq!(
+        readbacks,
+        [1, 1, 1],
+        "read exact DP once across sealing, again after the DP barrier and after IP/VCI"
+    );
+}
+
 fn assert_fresh_checkpoint_mam_reads(
     trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
     vci_partitions: &[u8],
@@ -2526,6 +2554,80 @@ fn paged_range_shared_worker_after_ip_debt() {
 #[ignore = "isolated FDB and guarded SG-epoch worker; ordinary and shared paged DP checkpoint"]
 fn paged_dp_checkpoint_retains_ip_on_sg_epoch_lane() {
     run_body_fixture(BodyCase::PagedSharedAfterIpDebtSg);
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker; GET the published version after DP checkpoint"]
+fn paged_get_after_dp_checkpoint_stays_on_dp() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::Current,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_for_legacy_pr() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::LegacyPr,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_reset() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::Reset,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_unknown_pr() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnknownPr,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_after_media_change_attention() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnitAttention(0),
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_ua_after_label_selection() {
+    // First PR snapshot after staging the checkpoint label.
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnitAttention(6),
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_ua_before_body_locate() {
+    // Final PR IN before positioning to the published extent.
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnitAttention(9),
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_after_vcr_change() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::VcrChanged,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_after_sibling_dispatch() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::Sibling,
+    ));
 }
 
 #[test]
@@ -3284,6 +3386,7 @@ enum BodyCase {
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
     PagedDirectoryNormalCheckpoint(bool, bool, bool),
+    PagedIpStaleSeal,
     PagedDirectoryNormalPublishRecovery(bool),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
@@ -3297,6 +3400,7 @@ enum BodyCase {
     PagedSharedIpCatchupFault,
     PagedSharedAfterIpDebt,
     PagedSharedAfterIpDebtSg,
+    PagedGetAfterDp(crate::daemon::drive::AfterDp),
     PagedSharedAfterIpDebtReadHop,
     PagedSharedAfterIpDebtReadHopBaseline,
     PagedSharedAfterIpDebtReadHopStale,
@@ -3502,22 +3606,9 @@ async fn reject_damaged_group_receipt(
 }
 
 async fn run_body_execution(case: BodyCase) {
-    // Reuse the exact physical/FDB scenario with only SG observations.
-    let sg_epoch = matches!(
-        case,
-        BodyCase::MixedWrite(30 | 31 | 32)
-            | BodyCase::SharedDeferredFault(8)
-            | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedAfterIpDebtReadHop
-            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-            | BodyCase::PagedSharedAfterIpDebtReadHopStale
-            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-            | BodyCase::PagedSharedAfterIpDebtReadHopYield
-            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
-    );
     use crate::daemon::drive::ReadHopFixture;
     let read_hop = match case {
+        BodyCase::PagedGetAfterDp(case) => Some(ReadHopFixture::AfterDp(case)),
         BodyCase::PagedSharedAfterIpDebtReadHop => Some(ReadHopFixture::Complete),
         BodyCase::PagedSharedAfterIpDebtReadHopBaseline => Some(ReadHopFixture::Baseline),
         BodyCase::PagedSharedAfterIpDebtReadHopStale => Some(ReadHopFixture::Stale),
@@ -3527,6 +3618,19 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => Some(ReadHopFixture::PositionFault),
         _ => None,
     };
+    // All GET placements use the same SG-only worker cohort.
+    let case = if read_hop.is_some() {
+        BodyCase::PagedSharedAfterIpDebtSg
+    } else {
+        case
+    };
+    // Reuse the exact physical/FDB scenario with only SG observations.
+    let sg_epoch = matches!(
+        case,
+        BodyCase::MixedWrite(30 | 31 | 32)
+            | BodyCase::SharedDeferredFault(8)
+            | BodyCase::PagedSharedAfterIpDebtSg
+    );
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
     let shared_group = matches!(
         case,
@@ -3535,13 +3639,6 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedIpCatchupFault
             | BodyCase::PagedSharedAfterIpDebt
             | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedAfterIpDebtReadHop
-            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-            | BodyCase::PagedSharedAfterIpDebtReadHopStale
-            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-            | BodyCase::PagedSharedAfterIpDebtReadHopYield
-            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
             | BodyCase::PagedSharedTypedRecovery
             | BodyCase::PagedSharedRangeRecovery
@@ -3551,13 +3648,6 @@ async fn run_body_execution(case: BodyCase) {
         case,
         BodyCase::PagedSharedAfterIpDebt
             | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedAfterIpDebtReadHop
-            | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-            | BodyCase::PagedSharedAfterIpDebtReadHopStale
-            | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-            | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-            | BodyCase::PagedSharedAfterIpDebtReadHopYield
-            | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let shared_recovery = matches!(
@@ -3571,7 +3661,9 @@ async fn run_body_execution(case: BodyCase) {
     } else {
         None
     };
+    let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal);
     let case = match case {
+        BodyCase::PagedIpStaleSeal => BodyCase::PagedDirectoryNormalCheckpoint(false, true, false),
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 0, true, false)
         }
@@ -3581,14 +3673,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedIpCatchupFault
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
-        | BodyCase::PagedSharedAfterIpDebtSg
-        | BodyCase::PagedSharedAfterIpDebtReadHop
-        | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
-        | BodyCase::PagedSharedAfterIpDebtReadHopStale
-        | BodyCase::PagedSharedAfterIpDebtReadHopFailed
-        | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
-        | BodyCase::PagedSharedAfterIpDebtReadHopYield
-        | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => {
+        | BodyCase::PagedSharedAfterIpDebtSg => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
         BodyCase::PagedSharedTypedRecovery => {
@@ -11298,6 +11383,56 @@ async fn run_body_execution(case: BodyCase) {
                         let dp = library.cartridge(barcode).unwrap().partitions[1]
                             .objects
                             .clone();
+                        if stale_ip_seal {
+                            let before = device.command_log().len();
+                            let mut admissions = 0;
+                            let failed =
+                                Box::pin(c.checkpoint_deferred_ip_maintenance_with_admission(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    &device,
+                                    || {
+                                        admissions += 1;
+                                        // At the last admission immediately before sealing, change
+                                        // only the SG session epoch. The actual EOD still matches.
+                                        if admissions == 4 {
+                                            crate::tape::commands::TapeDrive::new(&device)
+                                                .deferred_locate(1, None)
+                                                .unwrap();
+                                        }
+                                        true
+                                    },
+                                ))
+                                .await;
+                            assert_eq!(admissions, 4);
+                            assert!(failed.is_err());
+                            assert!(
+                                !device.command_log()[before..].iter().any(|opcode| matches!(
+                                    *opcode,
+                                    crate::scsi::cdb::opcode::WRITE_6
+                                        | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                                        | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE
+                                ))
+                            );
+                            // DP Full normally has no idle work. Only a sealed original plan
+                            // makes it due even with periodic IP disabled.
+                            assert!(
+                                c.deferred_ip_maintenance_due_policy(
+                                    &serial,
+                                    route,
+                                    epoch,
+                                    volume_id,
+                                    reservation,
+                                    false,
+                                    false
+                                )
+                                .await
+                                .unwrap()
+                            );
+                        }
                         if !force {
                             device.start_timing(std::time::Instant::now());
                             assert_eq!(
@@ -11314,7 +11449,17 @@ async fn run_body_execution(case: BodyCase) {
                                 Some(settled)
                             );
                             let trace = device.finish_timing();
-                            if sg && !readback_fault {
+                            if stale_ip_seal {
+                                assert_eq!(
+                                    trace
+                                        .iter()
+                                        .filter(|entry| entry.cdb[0]
+                                            == crate::scsi::cdb::opcode::WRITE_6)
+                                        .count(),
+                                    1,
+                                    "recover the sealed original with just one IP write"
+                                );
+                            } else if sg && !readback_fault {
                                 // Each old VCI is inspected, updated, and independently read back.
                                 assert_fresh_checkpoint_mam_reads(&trace, &[0, 0, 1, 1]);
                                 let locates = trace
@@ -11340,6 +11485,7 @@ async fn run_body_execution(case: BodyCase) {
                                 );
                                 eprintln!("{diagnostic}");
                                 assert!(labels <= 1 && changes <= 3, "{diagnostic}");
+                                assert_fresh_ip_dp_readbacks(&trace, settled.location.start_block);
                                 assert_eq!(
                                     trace
                                         .iter()

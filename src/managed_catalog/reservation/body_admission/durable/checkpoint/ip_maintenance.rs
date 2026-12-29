@@ -1274,23 +1274,19 @@ impl ManagedCatalog {
         } else if context.stored.is_none() && !context.base.incremental {
             let retained_scope = strict_scope
                 .filter(|scope| matches!(scope.origin, None | Some(StrictOrigin::PagedShared)));
+            let prepared = volume.prepare_deferred_ip_catchup(
+                committed(context.base),
+                &context.original,
+                context.source_proof,
+                retained_scope.map(|scope| scope.transport),
+            )?;
             let plan = MaintenancePlan {
                 operation: Uuid::new_v4(),
                 namespace: context.namespace,
                 scan: context.scan,
                 file_count: context.file_count,
-                description: volume.describe_deferred_ip_catchup(
-                    committed(context.base),
-                    &context.original,
-                    context.source_proof,
-                )?,
+                description: prepared.description().clone(),
             };
-            if let Some(scope) = retained_scope {
-                // The exact DP read above changed tape position on the same
-                // strictly tracked, unmodified dispatcher. Preserve that
-                // observation across the seal, without inventing a new one.
-                volume.retain_deferred_mount_after_shared_reads(scope.transport)?;
-            }
             let raw = plan.encode().map_err(catalog)?;
             {
                 let tr = self
@@ -1352,15 +1348,7 @@ impl ManagedCatalog {
                 require_quiet(&tr, &fresh).await.map_err(catalog)?;
                 scope.transport.check()?;
             }
-            let receipt = if let Some(scope) = retained_scope {
-                volume.commit_deferred_ip_catchup_on_retained_mount(
-                    &recorded,
-                    &context.original,
-                    scope.transport,
-                )?
-            } else {
-                volume.recover_deferred_ip_catchup(&recorded, &context.original)?
-            };
+            let receipt = prepared.commit(&recorded)?;
             (plan, receipt)
         } else {
             let time = context

@@ -231,9 +231,20 @@ impl ReadSession {
     }
 }
 
-/// A label witnessed during a guarded cold mount or a successfully
-/// published, clean write session on this exact device execution.
-pub(crate) struct MountedReadLabel {
+/// Only the original guarded recall may also supply a qualification label.
+/// A fresh DP checkpoint receipt is consumed exclusively by a loaded GET.
+pub(crate) enum MountedReadLabel {
+    Recalled(RecallReadLabel),
+    Checkpoint {
+        proof: Box<crate::ltfs::volume::CheckpointReadLabel>,
+        mount: Option<crate::managed_catalog::RecallMount>,
+        owner: DriveReadOwner,
+        writer: u64,
+        route: ActiveLibraryRoute,
+    },
+}
+
+pub(crate) struct RecallReadLabel {
     label: LtfsLabel,
     device: String,
     epoch: u64,
@@ -243,13 +254,13 @@ pub(crate) struct MountedReadLabel {
 
 impl MountedReadLabel {
     pub(crate) fn witnessed(label: LtfsLabel, device: &dyn ScsiTransport) -> Option<Self> {
-        Some(Self {
+        Some(Self::Recalled(RecallReadLabel {
             label,
             device: device.identity().into(),
             epoch: device.session_epoch()?,
             guard: device.execution_guard()?,
             guarded_handle: device.guarded_handle_id(),
-        })
+        }))
     }
 
     pub(crate) fn witnessed_label(
@@ -257,12 +268,17 @@ impl MountedReadLabel {
         device: &dyn ScsiTransport,
         volume: Uuid,
     ) -> Option<&LtfsLabel> {
-        (self.guarded_handle.is_some()
-            && self.guarded_handle == device.guarded_handle_id()
-            && self.matches(device, volume))
-        .then_some(&self.label)
+        let Self::Recalled(recalled) = self else {
+            return None;
+        };
+        (recalled.guarded_handle.is_some()
+            && recalled.guarded_handle == device.guarded_handle_id()
+            && recalled.matches(device, volume))
+        .then_some(&recalled.label)
     }
+}
 
+impl RecallReadLabel {
     fn matches(&self, device: &dyn ScsiTransport, volume: Uuid) -> bool {
         self.label.volume_uuid == volume
             && self.device == device.identity()
@@ -688,20 +704,50 @@ impl ActiveMediaReader<'_> {
         let same_session_medium = reusable
             .as_ref()
             .is_none_or(|session| session.medium_change == medium_change);
+        let reservation = crate::scsi::reservation::ReadHolderCheck::default();
+        let mut checkpoint_lane = None;
         let mut session = match reusable {
             Some(session) => session,
             None => {
                 if let Some((_, output)) = range {
                     output.check_live()?;
                 }
-                let label = match mounted_label {
-                    Some(mounted) if mounted.matches(self.device, head.volume_id) => mounted.label,
+                let mut label = match mounted_label {
+                    Some(MountedReadLabel::Checkpoint { proof, .. }) => {
+                        match proof.into_read(self.device, self.key, head, &vcr) {
+                            Some((label, lane)) => {
+                                checkpoint_lane = Some(lane);
+                                label
+                            }
+                            None => read_label_only(self.device)?,
+                        }
+                    }
+                    Some(MountedReadLabel::Recalled(recalled))
+                        if recalled.matches(self.device, head.volume_id) =>
+                    {
+                        recalled.label
+                    }
                     _ => read_label_only(self.device)?,
                 };
+                if let Some(lane) = &checkpoint_lane {
+                    // Use the body's PR check at this existing ownership boundary.
+                    // A confirmed FULL STATUS rejection advances the SG epoch.
+                    // KEYS + RESERVATION must succeed before a fresh label read.
+                    self.check_read_catalog_for(authority).await?;
+                    reservation.verify(self.device, self.key, || self.check_device_permission())?;
+                    if reservation.uses_legacy() {
+                        checkpoint_lane = None;
+                        label = read_label_only(self.device)?;
+                    } else {
+                        lane.require_current(self.device)?;
+                    }
+                }
                 if label.volume_uuid != head.volume_id {
                     return Err(TapeError::Catalog("顺序读介质卷 UUID 不符".into()));
                 }
-                self.check_readable_for(authority).await?;
+                if checkpoint_lane.is_none() {
+                    self.check_readable_for(authority).await?;
+                }
                 ReadSession {
                     device: self.device.identity().into(),
                     route: self.route,
@@ -739,7 +785,6 @@ impl ActiveMediaReader<'_> {
             permission: self.permission,
             storage: self.storage,
         };
-        let reservation = crate::scsi::reservation::ReadHolderCheck::default();
         let measure =
             (range.is_none() || whole_digest.is_some()) && plan.length() >= MIN_FIXED_READ_BYTES;
         let pr_time = Cell::new(Duration::ZERO);
@@ -802,9 +847,29 @@ impl ActiveMediaReader<'_> {
             }
             reject_error()
         };
-        let checked = Guard::new(&tracked, || {
-            verify_command(&check_local, bracketed_read.get())
-        });
+        let authorize = || verify_command(&check_local, bracketed_read.get());
+        // Revalidate after the command's own PR check. Once the read starts
+        // moving tape or switching modes, the bracketed guard rejects any
+        // subsequent UA instead of retrying under a stale label.
+        let preparing = Cell::new(true);
+        let preflight = |cdb: &[u8]| {
+            if preparing.get()
+                && let Some(lane) = &checkpoint_lane
+            {
+                lane.require_current(self.device)?;
+                if crate::scsi::transport::changes_session(cdb)
+                    || cdb.first() == Some(&crate::scsi::cdb::opcode::READ_6)
+                {
+                    preparing.set(false);
+                }
+            }
+            Ok(())
+        };
+        let checked = if checkpoint_lane.is_some() {
+            Guard::new_bracketed_read(&tracked, authorize).with_preflight(&preflight)
+        } else {
+            Guard::new(&tracked, authorize)
+        };
         let mut queued_plans = if let Some(following) = following.as_mut()
             && let Some((control, head)) = following.head
             && let ReadAuthority::LoadedDrive(owner) = authority

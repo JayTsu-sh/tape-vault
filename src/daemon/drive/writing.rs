@@ -1167,7 +1167,7 @@ impl Worker {
             .map_err(catalog)?;
         admission.set_commands_confirmed(false);
         let result = async {
-            self.require_current_mount(active).await?;
+            let mount = self.require_current_mount(active).await?;
             if active.writer != Some(epoch) || active.owner.as_ref() != Some(&owner) {
                 return Err(unavailable("延迟索引原会话已改变"));
             }
@@ -1205,6 +1205,8 @@ impl Worker {
             let mut continuous_candidate = false;
             active.session = None;
             active.read_session = None;
+            active.recalled_label = None;
+            let mut paged = crate::ltfs::volume::PagedCheckpointSession::default();
             let outcome = async {
                 let session = if session.is_some() || shared.is_some() {
                     session
@@ -1214,9 +1216,12 @@ impl Worker {
                     None
                 };
                 continuous_candidate = session.is_some();
-                let (mut paged_session, session) = match session {
-                    Some(session) if session.is_paged() => (Some(session), None),
-                    session => (None, session),
+                let session = match session {
+                    Some(session) if session.is_paged() => {
+                        paged.pending = Some(session);
+                        None
+                    }
+                    session => session,
                 };
                 if let Some(pending) = shared {
                     if session.is_some() {
@@ -1317,14 +1322,14 @@ impl Worker {
                             key,
                             &checked,
                             true,
-                            &mut paged_session,
+                            &mut paged,
                             &mut admit,
                         )
                         .await?;
                     // A reanchored GET proves only this checkpoint. On yield
                     // only the original write session may restore a PUT route.
                     if settled.is_none() && can_resume_writes {
-                        active.deferred_session = paged_session;
+                        active.deferred_session = paged.pending.take();
                     }
                     settled
                 };
@@ -1377,7 +1382,19 @@ impl Worker {
                 return Ok(true);
             };
             active.pending_deferred_volume = None;
-            active.recalled_label = None;
+            if let Some(proof) = paged.read_label
+                && checked.commands_resolved()
+                && active.device.commands_confirmed()
+            {
+                active.recalled_label =
+                    Some(super::super::media_read::MountedReadLabel::Checkpoint {
+                        proof,
+                        mount,
+                        owner: owner.clone(),
+                        writer: epoch,
+                        route: control.route,
+                    });
+            }
             self.note_tape_io(&owner, permit, &active.device, &tracked, Some(settled))
                 .await;
             log::info!(
@@ -2631,11 +2648,24 @@ impl Worker {
     }
 }
 
+#[cfg(all(test, feature = "fdb"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterDp {
+    Current,
+    Sibling,
+    VcrChanged,
+    UnitAttention(u32),
+    LegacyPr,
+    UnknownPr,
+    Reset,
+}
+
 /// Exercise the real guarded worker entry with a predeclared bound cohort.
 /// The test does not enlarge the ordinary rolling queue or select a live drive.
 #[cfg(all(test, feature = "fdb"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadHopFixture {
+    AfterDp(AfterDp),
     Complete,
     Baseline,
     Stale,
@@ -4666,6 +4696,7 @@ async fn fixture_paged_shared_after_ip_debt(
             Default::default(),
             (owner.claim.round, epoch),
         );
+        let put_start = timing.lock().unwrap().as_ref().unwrap().1.len();
         let result =
             Box::pin(worker.write_group(active, permit, &mut writes, Some(&mut queue))).await;
         assert!(
@@ -4685,6 +4716,166 @@ async fn fixture_paged_shared_after_ip_debt(
             catalog.active_upload_result(&request, route).await.unwrap(),
             Some(PublishOutcome::AlreadyApplied(1))
         );
+        if let Some(ReadHopFixture::AfterDp(case)) = read_hop {
+            use crate::scsi::cdb::opcode;
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+            use std::io::Read;
+            let dp_start = timing.lock().unwrap().as_ref().unwrap().1.len();
+            assert!(
+                worker
+                    .checkpoint_pending_deferred_body(active, permit, || true)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                catalog
+                    .observed_active_volume_index(serial, owner.volume)
+                    .await
+                    .unwrap()
+                    .generation,
+                initial.generation + 1
+            );
+            match case {
+                AfterDp::Current => {}
+                AfterDp::Sibling => {
+                    let sibling = active.device.for_same_device(Box::new(
+                        library.drive_as(0, u32::from(owner.claim.node)),
+                    ));
+                    sibling
+                        .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+                        .unwrap()
+                        .into_good()
+                        .unwrap();
+                }
+                AfterDp::VcrChanged => {
+                    assert!(library.with_cartridge_mut(barcode, |cart| cart.vcr += 1));
+                }
+                AfterDp::UnitAttention(after) => faults.lock().unwrap().push(Fault {
+                    opcode: opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 6,
+                        asc: 0x28,
+                        ascq: 0,
+                    },
+                    after,
+                    remaining: 1,
+                }),
+                AfterDp::LegacyPr => faults.lock().unwrap().push(Fault {
+                    opcode: opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 5,
+                        asc: 0x24,
+                        ascq: 0,
+                    },
+                    after: 6,
+                    remaining: 1,
+                }),
+                AfterDp::UnknownPr => faults.lock().unwrap().push(Fault {
+                    opcode: opcode::PERSISTENT_RESERVE_IN,
+                    action: FaultAction::HostError(3),
+                    after: 0,
+                    remaining: 1,
+                }),
+                AfterDp::Reset => library.reset_drive(0),
+            }
+            let get_start = timing.lock().unwrap().as_ref().unwrap().1.len();
+            worker
+                .read_drive(Some(active), owner.claim.round, owner.volume, None)
+                .await
+                .unwrap();
+            let path = crate::managed_catalog::pool_catalog_path(
+                pool,
+                request.ltfs_path().unwrap().as_bytes(),
+            )
+            .unwrap();
+            let _activity = permit.begin_device_activity(active.claim.round).unwrap();
+            let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+            let result = worker
+                .reader_on(&tracked, active.claim, permit)
+                .read_loaded_with_session(
+                    owner,
+                    &path,
+                    pool,
+                    worker.files.spool_dir(),
+                    (&mut active.read_session, active.recalled_label.take()),
+                    Some((request.file_id, 1)),
+                )
+                .await;
+            worker
+                .note_catalog_read(
+                    owner,
+                    permit,
+                    &active.device,
+                    &tracked,
+                    matches!(result, Ok(Some(_))),
+                )
+                .await;
+            let timing = timing.lock().unwrap();
+            let commands = &timing.as_ref().unwrap().1;
+            let get = &commands[get_start..];
+            for (step, trace) in [
+                ("PUT", &commands[put_start..dp_start]),
+                ("DP", &commands[dp_start..get_start]),
+                ("GET", get),
+            ] {
+                eprintln!(
+                    "{step} CDB trace: {}",
+                    serde_json::to_string(trace).unwrap()
+                );
+            }
+            assert!(!get.iter().any(|entry| matches!(
+                entry.cdb[0],
+                opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+            )));
+            if case == AfterDp::LegacyPr {
+                let pr = get
+                    .iter()
+                    .filter(|e| e.cdb[0] == opcode::PERSISTENT_RESERVE_IN)
+                    .map(|e| e.cdb[1])
+                    .collect::<Vec<_>>();
+                let first = pr.iter().position(|&action| action == 3).unwrap();
+                assert_eq!(&pr[first..first + 3], &[3, 0, 1]);
+                assert!(!pr[first + 1..].contains(&3));
+            }
+            if matches!(case, AfterDp::UnknownPr | AfterDp::Reset) {
+                assert!(result.is_err(), "uncertain drive or lost PR must fail GET");
+                assert_eq!(get[0].cdb[0], opcode::PERSISTENT_RESERVE_IN);
+                assert_eq!(get.len(), 1, "no diagnostic PR after a failed command");
+                return;
+            }
+            if matches!(case, AfterDp::UnitAttention(1..)) {
+                assert!(
+                    result.is_err(),
+                    "the checkpoint label became stale during GET admission"
+                );
+                assert!(
+                    !get.iter()
+                        .any(|entry| matches!(entry.cdb[0], opcode::LOCATE_16 | opcode::READ_6))
+                );
+                return;
+            }
+            let mut bytes = Vec::new();
+            result
+                .unwrap()
+                .expect("published version")
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(Sha256::digest(&bytes)[..], digest);
+            let expected: &[u8] = if case == AfterDp::Current {
+                &[1]
+            } else {
+                &[0, 1]
+            };
+            assert_eq!(
+                get.iter()
+                    .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                    .map(|entry| entry.cdb[3])
+                    .collect::<Vec<_>>(),
+                expected,
+                "only a current label may skip the IP label LOCATE"
+            );
+            return;
+        }
         if ordinal == 0 || ordinal == 2 {
             let deferred_at = timing.lock().unwrap().as_ref().unwrap().1.len();
             assert!(

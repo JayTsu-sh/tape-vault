@@ -141,6 +141,42 @@ impl DeferredCheckpointDescription {
     }
 }
 
+/// A fresh catch-up borrows the exact mounted volume across the FDB seal.
+/// A recorded plan alone can never confer this readback proof.
+#[cfg(feature = "fdb")]
+pub(crate) struct PreparedIpCatchup<'mount, 'device> {
+    volume: &'mount mut LtfsVolume<'device>,
+    original: &'mount DeferredIncrementalProof,
+    description: DeferredCheckpointDescription,
+    transport:
+        Option<&'mount crate::managed_catalog::shared_records::SharedCheckpointTransport<'mount>>,
+}
+
+#[cfg(feature = "fdb")]
+impl PreparedIpCatchup<'_, '_> {
+    pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
+        &self.description
+    }
+
+    pub(crate) fn commit(
+        self,
+        recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
+    ) -> Result<VerifiedDeferredCheckpoint> {
+        if recorded.description() != &self.description {
+            return Err(TapeError::ReadIntegrity("IP 追平封存计划与原 DP 核验不同"));
+        }
+        if let Some(transport) = self.transport {
+            transport.require_unmodified_mount(self.volume.device)?;
+            self.volume.verified_deferred_recovery_index_construct()?;
+        }
+        self.volume.recover_completed_deferred_checkpoint_inner(
+            recorded,
+            Some(self.original),
+            self.transport,
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedDeferredCheckpoint {
     description: DeferredCheckpointDescription,
@@ -174,6 +210,75 @@ impl PreparedDeferredCheckpoint {
     #[cfg(test)]
     pub(crate) fn fixture_corrupt_dp(&mut self) {
         self.description.dp.sha256[0] ^= 1;
+    }
+}
+
+/// Local, non-persistent handoff. Yield may return the original paged
+/// session. A completed checkpoint can instead attest only its read label.
+#[cfg(feature = "fdb")]
+#[derive(Default)]
+pub(crate) struct PagedCheckpointSession {
+    pub(crate) pending: Option<Box<DeferredVolumeSession>>,
+    pub(crate) read_label: Option<Box<CheckpointReadLabel>>,
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) struct CheckpointReadLabel {
+    label: LtfsLabel,
+    device: String,
+    index: CommittedIndexConstruct,
+    vcr: Bytes,
+    witness: SharedBodyEnd,
+}
+
+/// The lane stays pinned across the GET. Its original epoch is valid only
+/// until the read itself starts positioning or changing block mode.
+#[cfg(feature = "fdb")]
+pub(crate) struct CheckpointReadLane<'a> {
+    _pin: crate::scsi::transport::GuardedLaneScope<'a>,
+    witness: SharedBodyEnd,
+}
+
+#[cfg(feature = "fdb")]
+impl CheckpointReadLane<'_> {
+    pub(crate) fn require_current(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> Result<()> {
+        self.witness
+            .check(device)
+            .map_err(|_| TapeError::NotReady("顺序读准入期间检查点卷标见证失效".into()))
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl CheckpointReadLabel {
+    /// Consume only after the ordinary GET's current PR, FDB head and VCR
+    /// checks. Keep sibling dispatch excluded until this read finishes.
+    pub(crate) fn into_read<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+        head: crate::managed_catalog::ActiveLoadedVolumeHead,
+        vcr: &[u8],
+    ) -> Option<(LtfsLabel, CheckpointReadLane<'a>)> {
+        if self.device != device.identity()
+            || self.witness.reservation != key
+            || self.label.volume_uuid != head.volume_id
+            || head.index != self.index.into()
+            || !super::mam::vcr_matches(&self.vcr, vcr)
+        {
+            return None;
+        }
+        let lane = device.pin_guarded_lane(self.witness.guarded_handle).ok()?;
+        self.witness.check(device).ok()?;
+        Some((
+            self.label,
+            CheckpointReadLane {
+                _pin: lane,
+                witness: self.witness,
+            },
+        ))
     }
 }
 
@@ -4003,6 +4108,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn commit_fresh_dp_checkpoint(
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
+        read_label: &mut Option<Box<CheckpointReadLabel>>,
         check_original: impl Fn() -> Result<()>,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let prepared = sealed.prepared();
@@ -4059,7 +4165,7 @@ impl<'a> LtfsVolume<'a> {
             check_original()?;
             return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
         };
-        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr.clone()))?;
         check_original()?;
         let dp = recovery::IndexCandidate {
             start_block: description.dp.location.start_block,
@@ -4124,6 +4230,13 @@ impl<'a> LtfsVolume<'a> {
         state.device_epoch = epoch;
         state.medium_token = medium;
         self.deferred_mount = Some((reservation, epoch, medium, guarded_handle));
+        *read_label = Some(Box::new(CheckpointReadLabel {
+            label: self.label.clone(),
+            device: self.device.identity().to_owned(),
+            index: description.dp,
+            vcr,
+            witness,
+        }));
         Ok(VerifiedDeferredCheckpoint {
             description: description.clone(),
             reservation,
@@ -4319,7 +4432,7 @@ impl<'a> LtfsVolume<'a> {
     /// Construct the IP copy from the already verified DP Full. The original
     /// physical DP identity is the target as well as the source.
     #[cfg(feature = "fdb")]
-    pub(crate) fn describe_deferred_ip_catchup(
+    fn describe_deferred_ip_catchup(
         &self,
         base: CommittedIndexConstruct,
         original: &DeferredIncrementalProof,
@@ -4357,28 +4470,35 @@ impl<'a> LtfsVolume<'a> {
     }
 
     #[cfg(feature = "fdb")]
+    pub(crate) fn prepare_deferred_ip_catchup<'mount>(
+        &'mount mut self,
+        base: CommittedIndexConstruct,
+        original: &'mount DeferredIncrementalProof,
+        source_proof: [u8; 32],
+        transport: Option<
+            &'mount crate::managed_catalog::shared_records::SharedCheckpointTransport<'mount>,
+        >,
+    ) -> Result<PreparedIpCatchup<'mount, 'a>> {
+        let description = self.describe_deferred_ip_catchup(base, original, source_proof)?;
+        if let Some(transport) = transport {
+            // The exact DP read ended at physical EOD on this strict lane.
+            self.retain_deferred_mount_after_shared_reads(transport)?;
+        }
+        Ok(PreparedIpCatchup {
+            volume: self,
+            original,
+            description,
+            transport,
+        })
+    }
+
+    #[cfg(feature = "fdb")]
     pub(crate) fn recover_deferred_ip_catchup(
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
         original: &DeferredIncrementalProof,
     ) -> Result<VerifiedDeferredCheckpoint> {
         self.recover_completed_deferred_checkpoint_inner(recorded, Some(original), None)
-    }
-
-    /// A newly sealed catch-up can reuse the independently verified current
-    /// mount when the strict dispatcher has not issued any mutation. The
-    /// deferred mount epoch must still match after sealing the original plan.
-    /// Previously sealed operations and unknown responses use cold recovery.
-    #[cfg(feature = "fdb")]
-    pub(crate) fn commit_deferred_ip_catchup_on_retained_mount(
-        &mut self,
-        recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
-        original: &DeferredIncrementalProof,
-        transport: &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
-    ) -> Result<VerifiedDeferredCheckpoint> {
-        transport.require_unmodified_mount(self.device)?;
-        self.verified_deferred_recovery_index_construct()?;
-        self.recover_completed_deferred_checkpoint_inner(recorded, Some(original), Some(transport))
     }
 
     /// Lost physical-checkpoint response: verify the recorded original Full
@@ -4441,7 +4561,11 @@ impl<'a> LtfsVolume<'a> {
         };
         let observed = remounted.as_mut().unwrap_or(self);
         let expected_medium = observed.device.medium_change_token();
-        observed.require_exact_deferred_dp(description)?;
+        // Only PreparedIpCatchup retains the pre-seal DP readback. A cold
+        // mount, including every previously sealed plan, needs its own.
+        if retained_transport.is_none() {
+            observed.require_exact_deferred_dp(description)?;
+        }
         let ip = observed
             .recovery
             .ip

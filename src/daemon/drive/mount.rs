@@ -98,7 +98,10 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn require_current_mount(&self, active: &mut ActiveDrive) -> Result<()> {
+    pub(super) async fn require_current_mount(
+        &self,
+        active: &mut ActiveDrive,
+    ) -> Result<Option<RecallMount>> {
         let owner = active
             .owner
             .as_ref()
@@ -113,7 +116,7 @@ impl Worker {
             self.suspend_mount(active, mount).await;
             return Err(error);
         }
-        Ok(())
+        Ok(mount)
     }
 
     pub(super) async fn resume_mount(

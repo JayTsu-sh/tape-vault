@@ -211,6 +211,10 @@ impl Worker {
         completed: bool,
     ) {
         if !completed {
+            // An unknown completion forbids even a diagnostic PR snapshot.
+            if !device.commands_confirmed() {
+                return;
+            }
             if let Some(error) = tracked.error()
                 && error.cdb == crate::scsi::cdb::mode_select_10(true, false, 16)
             {
