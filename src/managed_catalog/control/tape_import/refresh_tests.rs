@@ -1,3 +1,5 @@
+mod paged_publication;
+
 use super::tests::{fixture, start_target, target_entries};
 use super::*;
 use crate::daemon::drive::AutomaticPaged;
@@ -2362,13 +2364,25 @@ fn paged_fresh_dp_readback_loses_lane_recovers_original_checkpoint() {
 #[test]
 #[ignore = "隔离 FDB；已登记正文未发布时接管只核验原正文并发布"]
 fn paged_normal_recovery_publishes_unstaged_original() {
-    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(false));
+    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(
+        PublicationStop::Registered,
+    ));
 }
 
 #[test]
 #[ignore = "隔离 FDB；已暂存分页目录未发布时接管核验及发布"]
 fn paged_normal_recovery_publishes_staged_original() {
-    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(true));
+    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(
+        PublicationStop::Staged,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 与模拟带库，分页发布应答丢失后换节点接管"]
+fn paged_publication_lost_reply_survives_writer_takeover() {
+    run_body_fixture(BodyCase::PagedDirectoryNormalPublishRecovery(
+        PublicationStop::ReplyLost,
+    ));
 }
 
 #[test]
@@ -3381,6 +3395,13 @@ fn paged_worker_recovers_completed_range_original_after_unknown_wfm() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum PublicationStop {
+    Registered,
+    Staged,
+    ReplyLost,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum BodyCase {
     #[cfg(feature = "hardware-fault-tests")]
     Performance,
@@ -3438,7 +3459,7 @@ enum BodyCase {
     PagedIpStaleSeal,
     PagedIpConflict,
     PagedIpLayoutConflict,
-    PagedDirectoryNormalPublishRecovery(bool),
+    PagedDirectoryNormalPublishRecovery(PublicationStop),
     PagedDirectoryColdRecall,
     PagedDirectoryMaterialization,
     LegacyCompanion,
@@ -10624,8 +10645,16 @@ async fn run_body_execution(case: BodyCase) {
                     })
                     .collect::<Vec<_>>();
                 let root_path = pool_catalog_path(pool.id, b"/").unwrap();
-                if let BodyCase::PagedDirectoryNormalPublishRecovery(staged) = case {
-                    if staged {
+                if let BodyCase::PagedDirectoryNormalPublishRecovery(stop) = case {
+                    let group = paged_publication::Group {
+                        route,
+                        intents: &intents,
+                        paths: &paths,
+                        root: &root_path,
+                        spool: &root,
+                    };
+                    let mut prior_lane = None;
+                    if stop != PublicationStop::Registered {
                         let lane = c
                             .fixture_capture_typed_publication_lane(leader, &device)
                             .await
@@ -10685,16 +10714,88 @@ async fn run_body_execution(case: BodyCase) {
                         c.stage_typed_directory(leader, route, epoch, reservation, &lane)
                             .await
                             .unwrap();
+                        if stop == PublicationStop::ReplyLost {
+                            assert!(matches!(
+                                c.activate_typed_directory(
+                                    leader,
+                                    route,
+                                    epoch + 1,
+                                    reservation,
+                                    &lane
+                                )
+                                .await,
+                                Err(CatalogError::OwnerFenced)
+                            ));
+                            // A late competing child on the last page must block
+                            // activation even for the current, fenced writer.
+                            let last = intents.last().unwrap();
+                            let target = child_key(namespace, last.parent, &last.name);
+                            let competing_child = Uuid::new_v4();
+                            let tr = c.db.create_trx().unwrap();
+                            assert!(tr.get(&target, false).await.unwrap().is_none());
+                            tr.set(&target, competing_child.as_bytes());
+                            tr.commit().await.unwrap();
+                            c.activate_typed_directory(leader, route, epoch, reservation, &lane)
+                                .await
+                                .expect_err("occupied last member must prevent publication");
+                            let tr = c.db.create_trx().unwrap();
+                            assert_eq!(
+                                tr.get(&target, false).await.unwrap().unwrap().as_ref(),
+                                competing_child.as_bytes()
+                            );
+                            tr.clear(&target);
+                            tr.commit().await.unwrap();
+                            Box::pin(group.assert_visibility(&c, false)).await;
+                            // Another transaction conditions its write on the final
+                            // member still being absent at publication.
+                            let competing = c.db.create_trx().unwrap();
+                            assert!(
+                                lookup::resolve_read_path_at(
+                                    &competing,
+                                    namespace,
+                                    lookup::path_components(paths.last().unwrap()).unwrap(),
+                                    false,
+                                )
+                                .await
+                                .unwrap()
+                                .is_none()
+                            );
+                            competing.set(b"test/282/conditional", b"absent");
+                            // Discard the successful commit result. The next owner
+                            // has only the original requests and durable catalog.
+                            drop(
+                                c.activate_typed_directory(
+                                    leader,
+                                    route,
+                                    epoch,
+                                    reservation,
+                                    &lane,
+                                )
+                                .await
+                                .unwrap(),
+                            );
+                            assert_eq!(competing.commit().await.unwrap_err().code(), 1020);
+                            device.fixture_set_execution_guard(None);
+                            prior_lane = Some(lane);
+                        }
                     }
-                    assert!(
-                        c.active_upload_result(&leader.request(), route)
-                            .await
-                            .unwrap()
-                            .is_none()
-                    );
+                    if prior_lane.is_none() {
+                        assert!(
+                            c.active_upload_result(&leader.request(), route)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
                     drop(volume);
                     library.reset_drive(0);
+                    let previous = owner.clone();
                     owner.claim.round += 1;
+                    let peer = prior_lane.as_ref().map(|_| {
+                        owner.claim.node = 2;
+                        library.drive_as(0, 1)
+                    });
+                    let active = peer.as_ref().unwrap_or(&device);
                     let tr = c.db.create_trx().unwrap();
                     store(
                         &tr,
@@ -10712,13 +10813,68 @@ async fn run_body_execution(case: BodyCase) {
                     .unwrap();
                     tr.commit().await.unwrap();
                     let takeover_key = owner.claim.reservation();
-                    device.fixture_set_execution_guard(Some((owner.claim.round, 43)));
-                    fence(&device, takeover_key).unwrap();
+                    active.fixture_set_execution_guard(Some((owner.claim.round, 43)));
+                    fence(active, takeover_key).unwrap();
                     let takeover = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
-                    let device = device.fixture_without_medium_token();
                     let restarted =
                         ManagedCatalog::open(Some(&std::env::var("FDB_TEST_CLUSTER").unwrap()))
                             .unwrap();
+                    if let Some(lane) = prior_lane.take() {
+                        assert_ne!(epoch, takeover);
+                        let commands = (device.command_log(), active.command_log());
+                        assert!(matches!(
+                            restarted
+                                .require_drive_read_owner(&serial, route, &previous)
+                                .await,
+                            Err(CatalogError::OwnerFenced)
+                        ));
+                        restarted
+                            .require_drive_read_owner(&serial, route, &owner)
+                            .await
+                            .unwrap();
+                        Box::pin(group.assert_visibility(&restarted, true)).await;
+                        // The old writer may learn the outcome, even though its
+                        // execution guard and reservation are no longer valid.
+                        assert_eq!(
+                            restarted
+                                .activate_typed_directory(leader, route, epoch, reservation, &lane)
+                                .await
+                                .unwrap(),
+                            vec![PublishOutcome::AlreadyApplied(1); member_count]
+                        );
+                        assert_eq!((device.command_log(), active.command_log()), commands);
+                        drop(lane);
+                        assert_eq!(sources.len(), intents.len());
+                        let files =
+                            crate::daemon::file_service::FileService::new(root.join("spool"))
+                                .unwrap();
+                        let control = crate::daemon::executor::DeviceCatalog {
+                            catalog: std::sync::Arc::new(restarted),
+                            serial: serial.clone(),
+                            route,
+                            storage: Default::default(),
+                        };
+                        for (intent, source) in intents.iter().zip(&sources) {
+                            Box::pin(crate::daemon::drive::fixture_http_paged_read(
+                                control.clone(),
+                                owner.clone(),
+                                takeover,
+                                pool.id,
+                                files.clone(),
+                                library.clone(),
+                                1,
+                                &intent.ltfs_path().unwrap(),
+                                source,
+                                None,
+                                None,
+                            ))
+                            .await;
+                        }
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
+                    drop(prior_lane);
+                    let device = device.fixture_without_medium_token();
                     // Registered barrier proof does not establish current
                     // body identity after takeover. A bad byte must block
                     // publication without any tape mutation.
