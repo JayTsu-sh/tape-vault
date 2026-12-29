@@ -520,6 +520,7 @@ impl Worker {
             TapeDrive::new(&active.device).set_threaded_once(false)
         };
         drop(home_lane);
+        drop(home);
         if work.drive_return.is_some()
             && let Err(error) = &submitted
             && let Some(sense) =

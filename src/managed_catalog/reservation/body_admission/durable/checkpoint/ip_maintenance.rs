@@ -1068,7 +1068,7 @@ impl ManagedCatalog {
         now: chrono::DateTime<chrono::Utc>,
         strict_scope: Option<RetainedIpCatchupScope<'_, '_>>,
         verified_mount: Option<LtfsVolume<'a>>,
-        home: Option<&mut HomeUnload>,
+        mut home: Option<&mut HomeUnload>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
@@ -1195,6 +1195,13 @@ impl ManagedCatalog {
             if let Some(dp_eod) = dp_eod {
                 if !admit() {
                     return Ok(None);
+                }
+                // Acquire before sampling the first token, including the
+                // interval spent revalidating this plan in FDB.
+                if context.fixed_paged
+                    && let Some(target) = home.as_deref_mut()
+                {
+                    target.begin(device)?;
                 }
                 // Capability probes are read-only. Unsupported MAM or
                 // append-only overwrite authorization remain on the

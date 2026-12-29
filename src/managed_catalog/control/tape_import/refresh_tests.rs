@@ -3252,6 +3252,30 @@ fn paged_home_return_keeps_verified_ip_position() {
 }
 
 #[test]
+#[ignore = "isolated FDB and independent same-initiator IP overwrite during SG readback"]
+fn paged_home_return_sg_cold_rejects_late_ip_overwrite() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeSgColdLateOverwrite,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and independent same-initiator IP overwrite during SG readback"]
+fn paged_home_return_sg_rejects_late_ip_overwrite() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeSgLateOverwrite,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and missing closing VCR after SG readback"]
+fn paged_home_return_sg_requires_closing_vcr() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeSgMissingVcr,
+    ));
+}
+
+#[test]
 #[ignore = "isolated FDB and simulated SG-only home return"]
 fn paged_home_return_sg_rereads_data_end() {
     run_body_fixture(BodyCase::PagedHomeReturn(
@@ -3704,13 +3728,13 @@ async fn run_body_execution(case: BodyCase) {
         case
     };
     // Reuse the exact physical/FDB scenario with only SG observations.
-    let sg_epoch = matches!(
-        case,
-        BodyCase::PagedHomeReturn(IpCatchupFixture::HomeSg)
-            | BodyCase::MixedWrite(30 | 31 | 32)
-            | BodyCase::SharedDeferredFault(8)
-            | BodyCase::PagedSharedAfterIpDebtSg
-    );
+    let sg_epoch = matches!(case, BodyCase::PagedHomeReturn(fixture) if fixture.sg_epoch())
+        || matches!(
+            case,
+            BodyCase::MixedWrite(30 | 31 | 32)
+                | BodyCase::SharedDeferredFault(8)
+                | BodyCase::PagedSharedAfterIpDebtSg
+        );
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
     let shared_group = matches!(
         case,
@@ -5343,9 +5367,10 @@ async fn run_body_execution(case: BodyCase) {
                 None
             };
             drop(volume);
+            let shared_catalog = std::sync::Arc::new(c);
             Box::pin(crate::daemon::drive::fixture_paged_worker_cohort(
                 crate::daemon::executor::DeviceCatalog {
-                    catalog: std::sync::Arc::new(c),
+                    catalog: shared_catalog.clone(),
                     serial: serial.clone(),
                     route,
                     storage: Default::default(),
@@ -5374,6 +5399,22 @@ async fn run_body_execution(case: BodyCase) {
                 alternate_writer,
             ))
             .await;
+            if ip_catchup.sg_return_fault() {
+                // The worker suspended the writer. Inspect durable evidence at
+                // a single read version without authorizing more device work.
+                let tr = shared_catalog.db.create_trx().unwrap();
+                let debt = active_volume::deferred_ip_debt_at(&tr, volume_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(debt.generation, head.generation + 1);
+                assert!(
+                    tr.get(&active_volume::deferred_maintenance_key(volume_id), false)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
             std::fs::remove_dir_all(root).unwrap();
             return;
         }

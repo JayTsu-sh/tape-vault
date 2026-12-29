@@ -2674,12 +2674,33 @@ pub(crate) enum IpCatchupFixture {
     SharedVciFault,
     Home,
     HomeSg,
+    HomeSgLateOverwrite,
+    HomeSgColdLateOverwrite,
+    HomeSgMissingVcr,
     HomeConflict,
     HomeDispatchConflict,
     HomeDispatchUnknown,
     HomeDispatchLost,
     HomeMoved,
     HomeLostReply,
+}
+
+#[cfg(all(test, feature = "fdb"))]
+impl IpCatchupFixture {
+    pub(crate) fn sg_return_fault(self) -> bool {
+        matches!(
+            self,
+            Self::HomeSgLateOverwrite | Self::HomeSgColdLateOverwrite | Self::HomeSgMissingVcr
+        )
+    }
+
+    pub(crate) fn sg_epoch(self) -> bool {
+        self == Self::HomeSg || self.sg_return_fault()
+    }
+
+    fn home(self) -> bool {
+        !matches!(self, Self::Ordinary | Self::SharedVciFault)
+    }
 }
 
 #[cfg(all(test, feature = "fdb"))]
@@ -2742,7 +2763,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     let serial = control.serial.clone();
     let route = control.route;
     let raw = library.drive_as(0, u32::from(owner.claim.node));
-    let raw = if sg_epoch {
+    let mut raw = if sg_epoch {
         raw.fixture_sg_epoch()
     } else {
         raw
@@ -2753,6 +2774,98 @@ pub(crate) async fn fixture_paged_worker_cohort(
         raw.start_timing(Instant::now());
     }
     let timing = raw.fixture_timing_handle();
+    let sg_return_fault = ip_catchup.sg_return_fault();
+    let force_cold = Arc::new(AtomicBool::new(false));
+    let injected = Arc::new(AtomicBool::new(false));
+    let probe = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    if ip_catchup == IpCatchupFixture::Home {
+        let other = library.drive_as(0, u32::from(owner.claim.node));
+        let state = Arc::clone(&probe);
+        raw.before_command = Some(Box::new(move |cdb| {
+            if state.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let bit = match cdb[0] {
+                opcode::WRITE_FILEMARKS_6 if cdb[4] == 1 => 2,
+                opcode::LOAD_UNLOAD if cdb[4] == 0 => 4,
+                _ => return,
+            };
+            assert!(matches!(
+                TapeDrive::new(&other).deferred_locate(1, None),
+                Err(TapeError::Busy { .. })
+            ));
+            state.fetch_or(bit, Ordering::AcqRel);
+        }));
+    }
+    if sg_return_fault {
+        let cold = Arc::clone(&force_cold);
+        let changed = Arc::clone(&injected);
+        let inject = Arc::clone(&faults);
+        let observed = Arc::clone(&timing);
+        let other = library.drive_as(0, u32::from(owner.claim.node));
+        raw.before_command = Some(Box::new(move |cdb| {
+            use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+            if cdb[0] == opcode::READ_ATTRIBUTE
+                && cdb[8..10] == crate::ltfs::mam::ATTR_VCR.to_be_bytes()
+                && cold.swap(false, Ordering::AcqRel)
+            {
+                // No baseline at lane selection. The later VCI repair
+                // obtains a valid VCR during full remount verification.
+                inject.lock().unwrap().push(Fault {
+                    opcode: opcode::READ_ATTRIBUTE,
+                    action: FaultAction::GoodShort(4),
+                    after: 0,
+                    remaining: 1,
+                });
+                return;
+            }
+            // Intervene on return to DP after VCI repair and IP readback.
+            // Match the semantic boundary rather than a fixed CDB count.
+            if cdb[0] != opcode::LOCATE_16 || cdb[3] != 1 || changed.load(Ordering::Acquire) {
+                return;
+            }
+            let after_ip = observed.lock().unwrap().as_ref().is_some_and(|(_, trace)| {
+                trace
+                    .iter()
+                    .rposition(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE && cmd.cdb[7] == 1)
+                    .is_some_and(|last| {
+                        let tail = &trace[last + 1..];
+                        // The full remount reads DP first. Do not corrupt IP
+                        // until its own reread and EOD check have completed.
+                        let mut seeks = tail.iter().filter(|cmd| cmd.cdb[0] == opcode::LOCATE_16);
+                        let first = seeks.next();
+                        if !seeks.next_back().is_some_and(|cmd| cmd.cdb[3] == 0) {
+                            return false;
+                        }
+                        assert_eq!(
+                            first.unwrap().cdb[3],
+                            u8::from(ip_catchup == IpCatchupFixture::HomeSgColdLateOverwrite)
+                        );
+                        tail.iter().any(|cmd| cmd.cdb[0] == opcode::READ_6)
+                    })
+            });
+            if !after_ip {
+                return;
+            }
+            if ip_catchup == IpCatchupFixture::HomeSgMissingVcr {
+                // A complete empty attribute list does not supply a VCR.
+                inject.lock().unwrap().push(Fault {
+                    opcode: opcode::READ_ATTRIBUTE,
+                    action: FaultAction::GoodShort(4),
+                    after: 0,
+                    remaining: 1,
+                });
+            } else {
+                // A separate open by this initiator shares its PR.
+                let tape = TapeDrive::new(&other);
+                tape.deferred_locate(0, Some(crate::ltfs::volume::P0_INDEX_BLOCK))
+                    .unwrap();
+                tape.deferred_write_record(b"other index").unwrap();
+                tape.deferred_filemark(1, false).unwrap();
+            }
+            changed.store(true, Ordering::Release);
+        }));
+    }
     let permit = Arc::new(Permission::default());
     let deadline = Instant::now() + Duration::from_secs(300);
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
@@ -4547,17 +4660,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             entry.cdb[0],
             opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
         )));
-    } else if matches!(
-        ip_catchup,
-        IpCatchupFixture::Home
-            | IpCatchupFixture::HomeSg
-            | IpCatchupFixture::HomeConflict
-            | IpCatchupFixture::HomeDispatchConflict
-            | IpCatchupFixture::HomeDispatchUnknown
-            | IpCatchupFixture::HomeDispatchLost
-            | IpCatchupFixture::HomeMoved
-            | IpCatchupFixture::HomeLostReply
-    ) {
+    } else if ip_catchup.home() {
         let key = owner.claim.reservation();
         let original_dp = library.cartridge(barcode).unwrap().partitions[1]
             .objects
@@ -4650,6 +4753,24 @@ pub(crate) async fn fixture_paged_worker_cohort(
         }
         *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
         let moves = library.move_commands();
+        if sg_return_fault {
+            force_cold.store(
+                ip_catchup == IpCatchupFixture::HomeSgColdLateOverwrite,
+                Ordering::Release,
+            );
+            let result = worker.unload_for_move(&mut active, &permit).await;
+            assert!(injected.load(Ordering::Acquire));
+            assert!(
+                matches!(&result, Err(TapeError::OwnershipLost {detail,..}) if detail.contains("VCR")),
+                "SG must reject missing or stale VCR after returning to DP: {result:?}"
+            );
+            assert!(faults.lock().unwrap().is_empty());
+            assert!(active.suspended.is_some());
+            assert!(active.move_command.is_none());
+            assert!(!trace.lock().unwrap()[before..].contains(&opcode::LOAD_UNLOAD));
+            assert_eq!(moves, library.move_commands());
+            return;
+        }
         if !matches!(
             ip_catchup,
             IpCatchupFixture::Home | IpCatchupFixture::HomeSg | IpCatchupFixture::HomeConflict
@@ -4668,7 +4789,10 @@ pub(crate) async fn fixture_paged_worker_cohort(
                         IpCatchupFixture::HomeMoved => {
                             let other = library.drive_as(0, u32::from(owner.claim.node));
                             let original = other.medium_change_token();
-                            TapeDrive::new(&other).deferred_locate(1, None).unwrap();
+                            assert!(TapeDrive::new(&other).deferred_locate(1, None).is_err());
+                            // Unexpected physical drift still needs a final
+                            // position check even with exclusive dispatch.
+                            library.simulate_position_drift(0);
                             assert_eq!(other.medium_change_token(), original);
                             return Ok(());
                         }
@@ -4720,7 +4844,13 @@ pub(crate) async fn fixture_paged_worker_cohort(
             assert_eq!(moves, library.move_commands());
             return;
         }
+        probe.store(1, Ordering::Release);
         assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+        if ip_catchup == IpCatchupFixture::Home {
+            assert_eq!(probe.swap(0, Ordering::AcqRel), 7);
+            // The drive is no longer excluded after submission.
+            assert!(active.device.exclude_home_interference().unwrap().is_some());
+        }
         let step = catalog
             .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
             .await
@@ -4776,6 +4906,41 @@ pub(crate) async fn fixture_paged_worker_cohort(
         assert_eq!(commands.last().unwrap().cdb[0], opcode::LOAD_UNLOAD);
         if ip_catchup == IpCatchupFixture::Home {
             assert_eq!(commands[commands.len() - 2].cdb[0], opcode::READ_POSITION);
+        }
+        if ip_catchup == IpCatchupFixture::HomeSg {
+            let tail = &commands[after_mam..];
+            let closing: Vec<_> = tail
+                .iter()
+                .enumerate()
+                .filter(|(_, cmd)| {
+                    cmd.cdb[0] == opcode::READ_ATTRIBUTE
+                        && cmd.cdb[8..10] == crate::ltfs::mam::ATTR_VCR.to_be_bytes()
+                })
+                .collect();
+            assert_eq!(closing.len(), 1);
+            let dp_seeks: Vec<_> = tail
+                .iter()
+                .enumerate()
+                .filter_map(|(i, cmd)| {
+                    (cmd.cdb[0] == opcode::LOCATE_16 && cmd.cdb[3] == 1).then_some(i)
+                })
+                .collect();
+            let [_, eod, preflight] = dp_seeks[..] else {
+                panic!("unexpected DP seeks: {dp_seeks:?}")
+            };
+            assert!((eod + 1..preflight).contains(&closing[0].0));
+            assert!(
+                tail[eod + 1..closing[0].0]
+                    .iter()
+                    .any(|cmd| cmd.cdb[0] == opcode::READ_POSITION)
+            );
+            assert!(
+                closing[0].0
+                    > tail
+                        .iter()
+                        .rposition(|cmd| cmd.cdb[0] == opcode::READ_6)
+                        .unwrap()
+            );
         }
         TapeDrive::new(&active.device).load().unwrap();
         match ip_catchup {
