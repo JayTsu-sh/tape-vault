@@ -16457,19 +16457,27 @@ async fn run_body_execution(case: BodyCase) {
                     assert_eq!(full.generation, settled.generation + 1);
                     assert!(!full.incremental);
                     let trace = device.finish_timing();
-                    let last_write = trace.iter().rposition(|e| e.cdb[0] == opcode::WRITE_6).unwrap();
                     let mut partition = None;
-                    let mut verified = [false; 2];
-                    for command in &trace[last_write + 1..] {
+                    let mut writes = [None; 2];
+                    let mut reads = [Vec::new(), Vec::new()];
+                    for command in &trace {
                         match command.cdb[0] {
                             opcode::LOCATE_16 => partition = Some(command.cdb[3] as usize),
-                            opcode::READ_6 if command.status == Some(0) => {
-                                verified[partition.expect("locate new index before readback")] = true;
+                            opcode::WRITE_6 => {
+                                writes[partition.unwrap()] = Some(command.requested_bytes);
+                                reads.iter_mut().for_each(Vec::clear);
+                            }
+                            opcode::READ_6 if writes.iter().all(Option::is_some) => {
+                                // Filemarks and short variable records both return CHECK
+                                // CONDITION. The strict reader validated their sense above.
+                                reads[partition.unwrap()].push(command.transferred_bytes.unwrap());
                             }
                             _ => {}
                         }
                     }
-                    assert_eq!(verified, [true, true], "read both new Full indexes before release");
+                    for (records, written) in reads.iter().zip(writes) {
+                        assert_eq!(records, &[0, written.unwrap(), 0]);
+                    }
                 }
                 if case == BodyCase::CommonDpFull {
                     let tr = c.db.create_trx().unwrap();
