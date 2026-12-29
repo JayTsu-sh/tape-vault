@@ -33,6 +33,21 @@ impl Worker {
         active: &mut ActiveDrive,
         permit: &Permission,
     ) -> Result<bool> {
+        self.unload_for_move_inner(
+            active,
+            permit,
+            #[cfg(test)]
+            || Ok(()),
+        )
+        .await
+    }
+
+    pub(super) async fn unload_for_move_inner(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        #[cfg(test)] after_admission: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         let control = &self.control;
         let serial = &control.serial;
         let route = control.route;
@@ -269,12 +284,21 @@ impl Worker {
             no_medium(&active.device)?
         };
         let mut index = None;
+        let mut home = crate::ltfs::volume::HomeUnload::default();
         if work.phase == MovePhase::Prepared
             && !nominating
             && let Some(volume) = work.volume
         {
+            let target = (!already_unthreaded && work.ordinary_managed_home()).then_some(&mut home);
             index = match self
-                .verify_unload_source(active, permit, volume, work.writer_epoch, work.recall_mount)
+                .verify_unload_for(
+                    active,
+                    permit,
+                    volume,
+                    work.writer_epoch,
+                    work.recall_mount,
+                    target,
+                )
                 .await
             {
                 Ok(index) => index,
@@ -284,7 +308,11 @@ impl Worker {
                 }
             };
         }
-        active.move_command = Some((operation, command));
+        // A lost FDB reply or cancellation must not leave a locally replayable
+        // command. Only this invocation holds the proof. A later turn observes
+        // the persisted original intent without resubmitting UNLOAD.
+        let home_lane = home.pin(&active.device)?;
+        active.move_command = home_lane.is_none().then_some((operation, command));
         let unload_started = std::time::Instant::now();
         let outcome = if work.phase == MovePhase::Unloading
             && owns_prepared_intent
@@ -318,6 +346,8 @@ impl Worker {
             return Ok(true);
         }
 
+        #[cfg(test)]
+        after_admission()?;
         if let Some(binding) = &work.drive_return {
             let dispatch = work.phase == MovePhase::Unloading && work.nominated == Some(command);
             let refused = work.refused
@@ -423,6 +453,7 @@ impl Worker {
             }
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
+                drop(home_lane);
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
@@ -435,10 +466,18 @@ impl Worker {
         } else {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
+                drop(home_lane);
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
         }
+        if home_lane.is_some()
+            && (!matches!(outcome, UnloadAdmissionOutcome::Accepted)
+                || !active.device.commands_confirmed())
+        {
+            return Err(unavailable("原归槽准入或设备命令结果未确认"));
+        }
+        home.verify_dispatch(&active.device)?;
         // Do not block on logging or release sessions between the final
         // dispatch check and submission to the transport.
         active.move_command = None;
@@ -480,6 +519,7 @@ impl Worker {
         } else {
             TapeDrive::new(&active.device).set_threaded_once(false)
         };
+        drop(home_lane);
         if work.drive_return.is_some()
             && let Err(error) = &submitted
             && let Some(sense) =

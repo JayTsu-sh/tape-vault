@@ -1597,6 +1597,81 @@ where
 #[cfg(feature = "fdb")]
 mod dp_first;
 
+/// One ordinary return to the home slot. Only a fresh fixed-layout IP copy
+/// can fill this slot. Neither an index identity nor a saved plan suffices.
+#[cfg(feature = "fdb")]
+#[derive(Default)]
+pub(crate) struct HomeUnload {
+    retained: Option<RetainedDataEnd>,
+}
+
+#[cfg(feature = "fdb")]
+struct RetainedDataEnd {
+    index: CommittedIndexConstruct,
+    data: SharedBodyEnd,
+    ip_eod: u64,
+}
+
+#[cfg(feature = "fdb")]
+impl RetainedDataEnd {
+    fn verify_ip_end(&self, device: &dyn crate::scsi::transport::ScsiTransport) -> Result<()> {
+        self.data.check(device)?;
+        TapeDrive::new(device).deferred_position(0, self.ip_eod)?;
+        self.data.check(device)
+    }
+}
+
+#[cfg(feature = "fdb")]
+impl HomeUnload {
+    pub(crate) fn retained(&self) -> bool {
+        self.retained.is_some()
+    }
+
+    // Reacquire exactly the original dispatcher. Any sibling dispatch since
+    // checkpoint verification invalidates that identity, even if now idle.
+    pub(crate) fn pin<'d>(
+        &self,
+        device: &'d dyn crate::scsi::transport::ScsiTransport,
+    ) -> Result<Option<crate::scsi::transport::GuardedLaneScope<'d>>> {
+        self.retained
+            .as_ref()
+            .map(|end| {
+                let scope = device.pin_guarded_lane(end.data.guarded_handle)?;
+                end.data.check(device)?;
+                Ok(scope)
+            })
+            .transpose()
+    }
+
+    // Another open by the same initiator can position the tape without
+    // mutating it or advancing our local session during FDB admission.
+    pub(crate) fn verify_dispatch(
+        self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> Result<()> {
+        if let Some(end) = self.retained {
+            end.verify_ip_end(device)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        index: crate::managed_catalog::ActiveIndexIdentity,
+        key: crate::scsi::reservation::ReservationKey,
+    ) -> Result<Option<u64>> {
+        let Some(end) = &self.retained else {
+            return Ok(None);
+        };
+        if index != end.index.into() || end.data.reservation != key || end.data.medium.is_none() {
+            return Err(TapeError::ReadIntegrity("归槽检查点与原 DP 证明不符"));
+        }
+        end.verify_ip_end(device)?;
+        Ok(Some(end.data.end_block))
+    }
+}
+
 enum MountEvidence {
     Fresh,
     #[cfg(feature = "fdb")]
@@ -4724,6 +4799,7 @@ impl<'a> LtfsVolume<'a> {
                 reservation,
                 &xml,
                 retained_transport,
+                None,
                 check_lane,
             )? {
                 return Ok(verified);
@@ -4751,6 +4827,7 @@ impl<'a> LtfsVolume<'a> {
         retained_transport: Option<
             &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
         >,
+        home: Option<&mut HomeUnload>,
         check_lane: impl Fn() -> Result<()>,
     ) -> Result<Option<VerifiedDeferredCheckpoint>> {
         check_lane()?;
@@ -4769,8 +4846,13 @@ impl<'a> LtfsVolume<'a> {
             // Both barriers and the new IP construct succeeded on the
             // independently verified original lane. Read the exact IP/DP
             // records and EODs rather than re-auditing the DP history.
-            let verified =
-                self.verify_fresh_deferred_ip_catchup(description, reservation, xml, transport)?;
+            let verified = self.verify_fresh_deferred_ip_catchup(
+                description,
+                reservation,
+                xml,
+                transport,
+                home,
+            )?;
             check_lane()?;
             return Ok(Some(verified));
         }
@@ -4787,6 +4869,7 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         xml: &[u8],
         transport: &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
+        home: Option<&mut HomeUnload>,
     ) -> Result<VerifiedDeferredCheckpoint> {
         transport.check_retained_mount_lane(self.device)?;
         let dp = self
@@ -4848,11 +4931,16 @@ impl<'a> LtfsVolume<'a> {
         self.last_ip = Some((description.dp.generation, P0_INDEX_BLOCK));
         self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
         transport.check_retained_mount_lane(self.device)?;
-        // MAM writes may change the medium token, so read both independent
-        // constructs again in the resulting lane. Finish at the DP end.
+        // The strict lane has tracked every single mutation since the
+        // post-barrier DP read. A local SG epoch cannot rule out changes by
+        // another initiator, so it still needs the independent DP readback.
         let medium = self.device.medium_change_token();
         self.verify_deferred_index_records(0, &ip, reservation)?;
-        self.verify_deferred_index_records(1, dp, reservation)?;
+        let home =
+            home.filter(|_| medium.is_some() && self.device.supports_single_medium_mutation());
+        if home.is_none() {
+            self.verify_deferred_index_records(1, dp, reservation)?;
+        }
         let epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         transport.check_retained_mount_lane(self.device)?;
@@ -4890,12 +4978,20 @@ impl<'a> LtfsVolume<'a> {
             guarded_handle,
         });
         self.writable = false;
-        Ok(VerifiedDeferredCheckpoint {
+        let verified = VerifiedDeferredCheckpoint {
             description: description.clone(),
             reservation,
             file_count,
             dp_eod,
-        })
+        };
+        if let Some(home) = home {
+            home.retained = Some(RetainedDataEnd {
+                index: description.dp,
+                data: self.shared_verified_checkpoint_witness(&verified)?,
+                ip_eod,
+            });
+        }
+        Ok(verified)
     }
 
     #[cfg(feature = "fdb")]

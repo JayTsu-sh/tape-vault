@@ -3204,6 +3204,70 @@ fn paged_worker_cohort_publishes_seventeen_then_yields_to_idle() {
 }
 
 #[test]
+#[ignore = "isolated FDB and simulated final PR check before ordinary home unload"]
+fn paged_home_return_stops_on_permission_loss_at_dispatch() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeDispatchLost,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated final PR check before ordinary home unload"]
+fn paged_home_return_stops_on_unknown_command_at_dispatch() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeDispatchUnknown,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated final PR check before ordinary home unload"]
+fn paged_home_return_stops_on_medium_change_at_dispatch() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeDispatchConflict,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated admission-to-UNLOAD interruption"]
+fn paged_home_return_stops_on_lost_admission_reply() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeLostReply,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated admission-to-UNLOAD interruption"]
+fn paged_home_return_stops_on_independent_locate() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeMoved,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated guarded home return"]
+fn paged_home_return_keeps_verified_ip_position() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::Home,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated SG-only home return"]
+fn paged_home_return_sg_rereads_data_end() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeSg,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and simulated loss of medium continuity"]
+fn paged_home_return_recovers_original_after_mam_conflict() {
+    run_body_fixture(BodyCase::PagedHomeReturn(
+        crate::daemon::drive::IpCatchupFixture::HomeConflict,
+    ));
+}
+
+#[test]
 #[ignore = "isolated FDB and simulated guarded worker, existing ordinary bound"]
 fn ordinary_worker_predeclared_sixteen_fixed_members() {
     run_body_fixture(BodyCase::PagedWorkerCohort(
@@ -3426,6 +3490,7 @@ enum BodyCase {
     PagedSharedTypedRecovery,
     PagedSharedRangeRecovery,
     PagedSharedPending,
+    PagedHomeReturn(crate::daemon::drive::IpCatchupFixture),
     PagedQualifiedRoute,
     PagedAutomaticFixed(u8),
     WorkerCopy(usize, usize),
@@ -3620,7 +3685,7 @@ async fn reject_damaged_group_receipt(
 }
 
 async fn run_body_execution(case: BodyCase) {
-    use crate::daemon::drive::ReadHopFixture;
+    use crate::daemon::drive::{IpCatchupFixture, ReadHopFixture};
     let read_hop = match case {
         BodyCase::PagedGetAfterDp(case) => Some(ReadHopFixture::AfterDp(case)),
         BodyCase::PagedSharedAfterIpDebtReadHop => Some(ReadHopFixture::Complete),
@@ -3641,7 +3706,8 @@ async fn run_body_execution(case: BodyCase) {
     // Reuse the exact physical/FDB scenario with only SG observations.
     let sg_epoch = matches!(
         case,
-        BodyCase::MixedWrite(30 | 31 | 32)
+        BodyCase::PagedHomeReturn(IpCatchupFixture::HomeSg)
+            | BodyCase::MixedWrite(30 | 31 | 32)
             | BodyCase::SharedDeferredFault(8)
             | BodyCase::PagedSharedAfterIpDebtSg
     );
@@ -3669,7 +3735,11 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
-    let ip_catchup_fault = matches!(case, BodyCase::PagedSharedIpCatchupFault);
+    let ip_catchup = match case {
+        BodyCase::PagedSharedIpCatchupFault => IpCatchupFixture::SharedVciFault,
+        BodyCase::PagedHomeReturn(mode) => mode,
+        _ => IpCatchupFixture::Ordinary,
+    };
     let automatic_members = if let BodyCase::PagedAutomaticFixed(count) = case {
         Some(count)
     } else {
@@ -3679,6 +3749,9 @@ async fn run_body_execution(case: BodyCase) {
     let bad_ip = bad_layout || matches!(case, BodyCase::PagedIpConflict);
     let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal);
     let case = match case {
+        BodyCase::PagedHomeReturn(_) => {
+            BodyCase::PagedWorkerCohort(true, false, false, false, 0, false, false)
+        }
         BodyCase::PagedIpStaleSeal
         | BodyCase::PagedIpConflict
         | BodyCase::PagedIpLayoutConflict => {
@@ -5294,7 +5367,7 @@ async fn run_body_execution(case: BodyCase) {
                 prior_ip_debt,
                 sg_epoch,
                 read_hop,
-                ip_catchup_fault,
+                ip_catchup,
                 automatic_members,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,

@@ -1,6 +1,7 @@
 //! A volume's settled incremental debt is cleared by a separately sealed
 //! Full DP and IP checkpoint. There is no new body or file-count change.
 use super::*;
+use crate::ltfs::volume::HomeUnload;
 
 // Old readers must refuse a sealed plan that can precede the first
 // physical label read. V3 remains readable and is never upgraded on retry.
@@ -838,8 +839,32 @@ impl ManagedCatalog {
         device: &dyn crate::scsi::transport::ScsiTransport,
         admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_ip_at_boundary(
+            serial,
+            route,
+            epoch,
+            volume_id,
+            reservation,
+            device,
+            admit,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn checkpoint_ip_at_boundary(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        mut admit: impl FnMut() -> bool,
+        home: Option<&mut HomeUnload>,
+    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         let result = self
-            .checkpoint_deferred_maintenance_with_policy(
+            .checkpoint_deferred_maintenance_inner(
                 serial,
                 route,
                 epoch,
@@ -847,7 +872,11 @@ impl ManagedCatalog {
                 reservation,
                 device,
                 true,
-                admit,
+                &mut admit,
+                chrono::Utc::now(),
+                None,
+                None,
+                home,
             )
             .await?;
         if result.is_some()
@@ -921,6 +950,7 @@ impl ManagedCatalog {
             now,
             None,
             None,
+            None,
         )
         .await
     }
@@ -955,6 +985,7 @@ impl ManagedCatalog {
                 plan_sha,
                 dp_eod,
             }),
+            None,
             None,
         )
         .await
@@ -1019,6 +1050,7 @@ impl ManagedCatalog {
                 dp_eod,
             }),
             None,
+            None,
         )
         .await
     }
@@ -1036,6 +1068,7 @@ impl ManagedCatalog {
         now: chrono::DateTime<chrono::Utc>,
         strict_scope: Option<RetainedIpCatchupScope<'_, '_>>,
         verified_mount: Option<LtfsVolume<'a>>,
+        home: Option<&mut HomeUnload>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
@@ -1137,6 +1170,7 @@ impl ManagedCatalog {
                     dp_eod,
                 }),
                 Some(mounted),
+                None,
             ))
             .await;
         }
@@ -1208,6 +1242,7 @@ impl ManagedCatalog {
                             dp_eod,
                         }),
                         None,
+                        home,
                     ))
                     .await;
                 }
@@ -1264,6 +1299,7 @@ impl ManagedCatalog {
                 };
                 let (volume, receipt) = prepared.commit(
                     &recorded,
+                    home.filter(|_| context.fixed_paged),
                     || lane.permit_recovery_body_barrier(),
                     || lane.permit_mutations(),
                 )?;
