@@ -133,7 +133,6 @@ impl Snapshot {
         if source.is_cleaning() {
             return Err(refused("清洗带不支持运维搬带"));
         }
-        Self::require_data_medium(source)?;
         Self::enabled(source, source.element_type != ElementType::DataTransfer)?;
         let source_location = Self::location(source)?;
         if home.is_some_and(|h| h.map != self.map) {
@@ -205,8 +204,10 @@ impl Snapshot {
             home_address,
         };
         plan.validate().map_err(|e| refused(e.to_string()))?;
-        if plan.source != plan.destination {
-            self.require_move_capabilities(&plan)?;
+        if plan.source == plan.destination {
+            Self::require_data_medium(source)?;
+        } else {
+            self.require_move_capabilities_for(&plan, home.map(|_| request))?;
         }
         Ok(plan)
     }
@@ -218,9 +219,75 @@ impl Snapshot {
         Ok(())
     }
 
+    fn is_quantum_scalar(&self) -> bool {
+        self.observation["scsi_vendor_id"] == "QUANTUM"
+            && self.observation["scsi_product_id"] == "Scalar i3-i6"
+    }
+
+    fn quantum_managed_ie_medium(
+        &self,
+        plan: &MovePlan,
+        source: &ElementStatus,
+        request: Option<&ManagementRequest>,
+    ) -> bool {
+        let Some(request) = request else { return false };
+        let change = &request.value()["change"];
+        let Some(home) = plan.home_address else {
+            return false;
+        };
+        // Scalar reports an unspecified type on normal data cartridges. Require
+        // the pinned managed assignment, physical barcode and original home at
+        // the planning and command checks; the catalog revalidates the assignment
+        // and scope before the MOVE. Never infer a type for general inventory.
+        if !self.is_quantum_scalar()
+            || !source.full
+            || source.medium_type != Some(0)
+            || source.is_cleaning()
+            || source.volume_tag.as_deref() != Some(plan.barcode.as_str())
+            || source.source_address != Some(home)
+            || change["kind"] != "media-move"
+            || change["barcode"] != plan.barcode
+            || !change["logical_library"].is_string()
+            || !change["pool"].is_string()
+            || !change["volume"].is_string()
+            || !change["revision"].is_u64()
+        {
+            return false;
+        }
+        match (plan.source.kind, plan.destination.kind) {
+            (MoveLocationKind::Storage, MoveLocationKind::ImportExport) => {
+                plan.source.address == home && change["destination"] == "ieslot"
+            }
+            (MoveLocationKind::ImportExport, MoveLocationKind::Storage) => {
+                plan.destination.address == home
+                    && change["destination"] == "homeslot"
+                    && source.operator_inserted == Some(false)
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::daemon) fn require_move_capabilities(&self, plan: &MovePlan) -> Result<()> {
+        self.require_move_capabilities_for(plan, None)
+    }
+
+    pub(in crate::daemon) fn require_move_capabilities_for(
+        &self,
+        plan: &MovePlan,
+        request: Option<&ManagementRequest>,
+    ) -> Result<()> {
         let source = self.at(plan.source.address)?;
-        Self::require_data_medium(source)?;
+        // Scalar's B8h descriptor defines type 1 as cleaning for I/E moves.
+        if self.is_quantum_scalar()
+            && source.medium_type == Some(1)
+            && (plan.source.kind == MoveLocationKind::ImportExport
+                || plan.destination.kind == MoveLocationKind::ImportExport)
+        {
+            return Err(refused("昆腾盘点将原介质标为清洗带"));
+        }
+        if !self.quantum_managed_ie_medium(plan, source, request) {
+            Self::require_data_medium(source)?;
+        }
         if source.operator_inserted == Some(true) {
             return Err(refused("I/E 介质由人工放入，须走显式入库流程"));
         }
@@ -417,5 +484,107 @@ mod tests {
                 .contains("人工放入")
         );
         assert!(snapshot.reconcile(&plan).is_err());
+    }
+
+    #[test]
+    fn quantum_unspecified_managed_media_can_move_only_between_its_home_and_exclusive_ie() {
+        let (map, rows) = test_inventory();
+        let mut snapshot = Snapshot {
+            element_placements: None,
+            map,
+            rows,
+            observation: json!({
+                "observed_at": crate::ltfs::label::ltfs_time_now(),
+                "scsi_vendor_id": "QUANTUM",
+                "scsi_product_id": "Scalar i3-i6"
+            }),
+        };
+        let request = ManagementRequest::parse(json!({
+            "version":1,"library":"SIMLIB","namespace":Uuid::new_v4(),"epoch":1,
+            "operation":Uuid::new_v4(),"change":{
+                "kind":"media-move","logical_library":Uuid::new_v4(),"barcode":"TEST01L8",
+                "destination":"ieslot","pool":Uuid::new_v4(),"volume":Uuid::new_v4(),"revision":1
+            }
+        }))
+        .unwrap();
+        let slot = snapshot.map.storage_start;
+        snapshot
+            .rows
+            .iter_mut()
+            .find(|r| r.address == slot)
+            .unwrap()
+            .medium_type = Some(4);
+        let prior = snapshot.plan(&request, None, None, None, &[]).unwrap();
+        let home = prior.source.address;
+        let storage = snapshot
+            .rows
+            .iter()
+            .position(|r| r.address == home)
+            .unwrap();
+        let ie = snapshot
+            .rows
+            .iter()
+            .position(|r| r.address == prior.destination.address)
+            .unwrap();
+        snapshot.rows[storage].medium_type = Some(0);
+        snapshot.rows[storage].source_address = Some(home);
+        assert!(snapshot.plan(&request, None, None, None, &[]).is_err());
+        assert!(
+            snapshot
+                .plan(&request, Some(&prior), None, None, &[])
+                .is_ok()
+        );
+        assert_eq!(snapshot.rows[storage].medium_type, Some(0));
+        snapshot.observation["scsi_vendor_id"] = json!("IBM");
+        assert!(
+            snapshot
+                .plan(&request, Some(&prior), None, None, &[])
+                .is_err()
+        );
+        snapshot.observation["scsi_vendor_id"] = json!("QUANTUM");
+        for medium_type in [None, Some(1), Some(3), Some(5)] {
+            snapshot.rows[storage].medium_type = medium_type;
+            assert!(
+                snapshot
+                    .plan(&request, Some(&prior), None, None, &[])
+                    .is_err()
+            );
+        }
+        snapshot.rows[storage].medium_type = Some(0);
+        snapshot.rows[storage].source_address = None;
+        assert!(
+            snapshot
+                .plan(&request, Some(&prior), None, None, &[])
+                .is_err()
+        );
+
+        snapshot.rows[storage].full = false;
+        snapshot.rows[storage].volume_tag = None;
+        snapshot.rows[ie].full = true;
+        snapshot.rows[ie].volume_tag = Some(prior.barcode.clone());
+        snapshot.rows[ie].medium_type = Some(0);
+        snapshot.rows[ie].source_address = Some(home);
+        let mut request = request.value().clone();
+        request["change"]["destination"] = json!("homeslot");
+        let request = ManagementRequest::parse(request).unwrap();
+        for inserted in [Some(true), None] {
+            snapshot.rows[ie].operator_inserted = inserted;
+            assert!(
+                snapshot
+                    .plan(&request, Some(&prior), None, None, &[])
+                    .is_err()
+            );
+        }
+        snapshot.rows[ie].operator_inserted = Some(false);
+        let return_plan = snapshot
+            .plan(&request, Some(&prior), None, None, &[])
+            .unwrap();
+        assert_eq!(return_plan.destination.address, home);
+        snapshot.rows[ie].import_enabled = Some(false);
+        assert!(
+            snapshot
+                .plan(&request, Some(&prior), None, None, &[])
+                .is_err()
+        );
     }
 }

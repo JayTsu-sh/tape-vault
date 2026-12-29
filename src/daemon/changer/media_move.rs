@@ -637,7 +637,7 @@ impl Worker {
         {
             return Ok(true);
         }
-        if let Err(error) = snapshot.require_move_capabilities(&plan) {
+        if let Err(error) = snapshot.require_move_capabilities_for(&plan, Some(request)) {
             self.note_move_failure(active, request, true, error).await?;
             return Ok(true);
         }
@@ -683,7 +683,7 @@ impl Worker {
                 return Ok(true);
             }
         }
-        if let Err(error) = fresh.require_move_capabilities(&plan) {
+        if let Err(error) = fresh.require_move_capabilities_for(&plan, Some(request)) {
             self.note_move_failure(active, request, true, error).await?;
             return Ok(true);
         }
