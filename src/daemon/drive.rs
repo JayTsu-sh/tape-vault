@@ -48,7 +48,7 @@ mod validate;
 mod checkpoint_read;
 mod writing;
 #[cfg(all(test, feature = "fdb"))]
-pub(crate) use writing::{ReadHopFixture, fixture_paged_worker_cohort};
+pub(crate) use writing::{AfterDp, ReadHopFixture, fixture_paged_worker_cohort};
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {
@@ -529,9 +529,25 @@ impl Worker {
         {
             return Err(ReadError::Busy("目标驱动器 owner 已变化".into()));
         }
-        self.require_current_mount(drive)
+        let mount = self
+            .require_current_mount(drive)
             .await
             .map_err(|error| busy(&error))?;
+        #[cfg(feature = "fdb")]
+        if let Some(super::media_read::MountedReadLabel::Checkpoint {
+            mount: expected,
+            owner,
+            writer,
+            route,
+            ..
+        }) = &drive.recalled_label
+            && (*expected != mount
+                || drive.owner.as_ref() != Some(owner)
+                || drive.writer != Some(*writer)
+                || self.control.route != *route)
+        {
+            drive.recalled_label = None;
+        }
         #[cfg(feature = "fdb")]
         if drive
             .session

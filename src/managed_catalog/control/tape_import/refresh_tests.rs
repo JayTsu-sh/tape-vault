@@ -2551,6 +2551,54 @@ fn paged_dp_checkpoint_retains_ip_on_sg_epoch_lane() {
 }
 
 #[test]
+#[ignore = "isolated FDB and guarded SG worker; GET the published version after DP checkpoint"]
+fn paged_get_after_dp_checkpoint_stays_on_dp() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::Current,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_reset() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::Reset,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_stops_on_unknown_pr() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnknownPr,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_after_media_change_attention() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::UnitAttention,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_after_vcr_change() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::VcrChanged,
+    ));
+}
+
+#[test]
+#[ignore = "isolated FDB and guarded SG worker"]
+fn paged_get_after_dp_checkpoint_rereads_label_after_sibling_dispatch() {
+    run_body_fixture(BodyCase::PagedGetAfterDp(
+        crate::daemon::drive::AfterDp::Sibling,
+    ));
+}
+
+#[test]
 #[ignore = "isolated FDB and guarded SG worker; retain original paged checkpoint after catalog GET"]
 fn paged_dp_checkpoint_after_verified_get() {
     run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHop);
@@ -3319,6 +3367,7 @@ enum BodyCase {
     PagedSharedIpCatchupFault,
     PagedSharedAfterIpDebt,
     PagedSharedAfterIpDebtSg,
+    PagedGetAfterDp(crate::daemon::drive::AfterDp),
     PagedSharedAfterIpDebtReadHop,
     PagedSharedAfterIpDebtReadHopBaseline,
     PagedSharedAfterIpDebtReadHopStale,
@@ -3529,6 +3578,7 @@ async fn run_body_execution(case: BodyCase) {
         case,
         BodyCase::MixedWrite(30 | 31 | 32)
             | BodyCase::SharedDeferredFault(8)
+            | BodyCase::PagedGetAfterDp(_)
             | BodyCase::PagedSharedAfterIpDebtSg
             | BodyCase::PagedSharedAfterIpDebtReadHop
             | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
@@ -3540,6 +3590,7 @@ async fn run_body_execution(case: BodyCase) {
     );
     use crate::daemon::drive::ReadHopFixture;
     let read_hop = match case {
+        BodyCase::PagedGetAfterDp(case) => Some(ReadHopFixture::AfterDp(case)),
         BodyCase::PagedSharedAfterIpDebtReadHop => Some(ReadHopFixture::Complete),
         BodyCase::PagedSharedAfterIpDebtReadHopBaseline => Some(ReadHopFixture::Baseline),
         BodyCase::PagedSharedAfterIpDebtReadHopStale => Some(ReadHopFixture::Stale),
@@ -3556,6 +3607,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedRange
             | BodyCase::PagedSharedIpCatchupFault
             | BodyCase::PagedSharedAfterIpDebt
+            | BodyCase::PagedGetAfterDp(_)
             | BodyCase::PagedSharedAfterIpDebtSg
             | BodyCase::PagedSharedAfterIpDebtReadHop
             | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
@@ -3572,6 +3624,7 @@ async fn run_body_execution(case: BodyCase) {
     let prior_ip_debt = matches!(
         case,
         BodyCase::PagedSharedAfterIpDebt
+            | BodyCase::PagedGetAfterDp(_)
             | BodyCase::PagedSharedAfterIpDebtSg
             | BodyCase::PagedSharedAfterIpDebtReadHop
             | BodyCase::PagedSharedAfterIpDebtReadHopBaseline
@@ -3603,6 +3656,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedIpCatchupFault
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
+        | BodyCase::PagedGetAfterDp(_)
         | BodyCase::PagedSharedAfterIpDebtSg
         | BodyCase::PagedSharedAfterIpDebtReadHop
         | BodyCase::PagedSharedAfterIpDebtReadHopBaseline

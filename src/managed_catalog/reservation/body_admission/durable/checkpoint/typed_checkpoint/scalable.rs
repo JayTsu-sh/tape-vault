@@ -1064,7 +1064,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn ScsiTransport,
         dp_only: bool,
-        retained: &mut Option<Box<DeferredVolumeSession>>,
+        retained: &mut crate::ltfs::volume::PagedCheckpointSession,
         mut admit: impl FnMut() -> bool,
     ) -> TapeResult<Option<IssuedPlan>> {
         let (expected_files, recorded) = {
@@ -1108,7 +1108,13 @@ impl ManagedCatalog {
             .as_ref()
             .map_or(device, |transport| transport as &dyn ScsiTransport);
         let (handle, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
-        let session = take_retained_paged_session(retained, fresh_dp, prefix, device, reservation);
+        let session = take_retained_paged_session(
+            &mut retained.pending,
+            fresh_dp,
+            prefix,
+            device,
+            reservation,
+        );
         let hot = session.is_some();
         log::debug!(
             "分页 DP 检查点实际会话复用 volume={} continuous={hot}",
@@ -1245,7 +1251,7 @@ impl ManagedCatalog {
             admission?;
             if !restored || !admit() {
                 if hot {
-                    *retained = save_retained_paged_session(volume, usage);
+                    retained.pending = save_retained_paged_session(volume, usage);
                 }
                 return Ok(None);
             }
@@ -1281,7 +1287,7 @@ impl ManagedCatalog {
             }
             if !admit() {
                 if hot {
-                    *retained = save_retained_paged_session(volume, usage);
+                    retained.pending = save_retained_paged_session(volume, usage);
                 }
                 return Ok(None);
             }
@@ -1316,7 +1322,9 @@ impl ManagedCatalog {
                 let transport = strict
                     .as_ref()
                     .expect("fresh DP checkpoint has strict lane");
-                volume.commit_fresh_dp_checkpoint(&sealed, || transport.check())?
+                volume.commit_fresh_dp_checkpoint(&sealed, &mut retained.read_label, || {
+                    transport.check()
+                })?
             } else {
                 volume.commit_sealed_deferred_checkpoint(&sealed)?
             };
@@ -1355,7 +1363,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn ScsiTransport,
         dp_only: bool,
-        retained: &mut Option<Box<DeferredVolumeSession>>,
+        retained: &mut crate::ltfs::volume::PagedCheckpointSession,
         admit: impl FnMut() -> bool,
         #[cfg(test)] stop_after_one: bool,
         #[cfg(test)] lose_reply: bool,

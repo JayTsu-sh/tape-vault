@@ -213,6 +213,49 @@ impl PreparedDeferredCheckpoint {
     }
 }
 
+/// Local, non-persistent handoff. Yield may return the original paged
+/// session. A completed checkpoint can instead attest only its read label.
+#[cfg(feature = "fdb")]
+#[derive(Default)]
+pub(crate) struct PagedCheckpointSession {
+    pub(crate) pending: Option<Box<DeferredVolumeSession>>,
+    pub(crate) read_label: Option<Box<CheckpointReadLabel>>,
+}
+
+#[cfg(feature = "fdb")]
+pub(crate) struct CheckpointReadLabel {
+    label: LtfsLabel,
+    device: String,
+    index: CommittedIndexConstruct,
+    vcr: Bytes,
+    witness: SharedBodyEnd,
+}
+
+#[cfg(feature = "fdb")]
+impl CheckpointReadLabel {
+    /// Consume only after the ordinary GET's current PR, FDB head and VCR
+    /// checks. Keep sibling dispatch excluded until this read finishes.
+    pub(crate) fn into_read<'a>(
+        self,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
+        key: crate::scsi::reservation::ReservationKey,
+        head: crate::managed_catalog::ActiveLoadedVolumeHead,
+        vcr: &[u8],
+    ) -> Option<(LtfsLabel, crate::scsi::transport::GuardedLaneScope<'a>)> {
+        if self.device != device.identity()
+            || self.witness.reservation != key
+            || self.label.volume_uuid != head.volume_id
+            || head.index != self.index.into()
+            || !super::mam::vcr_matches(&self.vcr, vcr)
+        {
+            return None;
+        }
+        let lane = device.pin_guarded_lane(self.witness.guarded_handle).ok()?;
+        self.witness.check(device).ok()?;
+        Some((self.label, lane))
+    }
+}
+
 /// Actual read-back confirmation after the complete original DP/IP checkpoint.
 #[cfg(feature = "fdb")]
 pub(crate) struct VerifiedDeferredCheckpoint {
@@ -4039,6 +4082,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn commit_fresh_dp_checkpoint(
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
+        read_label: &mut Option<Box<CheckpointReadLabel>>,
         check_original: impl Fn() -> Result<()>,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let prepared = sealed.prepared();
@@ -4095,7 +4139,7 @@ impl<'a> LtfsVolume<'a> {
             check_original()?;
             return self.verify_deferred_dp_checkpoint_on_media(description, reservation);
         };
-        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr.clone()))?;
         check_original()?;
         let dp = recovery::IndexCandidate {
             start_block: description.dp.location.start_block,
@@ -4160,6 +4204,13 @@ impl<'a> LtfsVolume<'a> {
         state.device_epoch = epoch;
         state.medium_token = medium;
         self.deferred_mount = Some((reservation, epoch, medium, guarded_handle));
+        *read_label = Some(Box::new(CheckpointReadLabel {
+            label: self.label.clone(),
+            device: self.device.identity().to_owned(),
+            index: description.dp,
+            vcr,
+            witness,
+        }));
         Ok(VerifiedDeferredCheckpoint {
             description: description.clone(),
             reservation,

@@ -1090,7 +1090,7 @@ impl ManagedCatalog {
             reservation,
             device,
             dp_only,
-            &mut None,
+            &mut Default::default(),
             admit,
         ))
         .await
@@ -1104,7 +1104,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn crate::scsi::transport::ScsiTransport,
         dp_only: bool,
-        retained: &mut Option<Box<crate::ltfs::volume::DeferredVolumeSession>>,
+        retained: &mut crate::ltfs::volume::PagedCheckpointSession,
         mut admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]

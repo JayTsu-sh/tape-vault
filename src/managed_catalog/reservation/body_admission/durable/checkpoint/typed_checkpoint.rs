@@ -713,7 +713,7 @@ impl ManagedCatalog {
             reservation,
             device,
             true,
-            &mut None,
+            &mut Default::default(),
             || true,
             false,
             lose_reply,
@@ -740,7 +740,7 @@ impl ManagedCatalog {
             reservation,
             device,
             true,
-            &mut None,
+            &mut Default::default(),
             || true,
             false,
             false,
@@ -901,7 +901,7 @@ impl ManagedCatalog {
             reservation,
             device,
             false,
-            &mut None,
+            &mut Default::default(),
             || true,
             true,
             lose_reply,
@@ -930,7 +930,7 @@ impl ManagedCatalog {
             reservation,
             device,
             true,
-            &mut None,
+            &mut Default::default(),
             || true,
             false,
             false,
@@ -1058,7 +1058,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn ScsiTransport,
         dp_only: bool,
-        retained: &mut Option<Box<DeferredVolumeSession>>,
+        retained: &mut crate::ltfs::volume::PagedCheckpointSession,
         mut admit: impl FnMut() -> bool,
         #[cfg(test)] strict: bool,
         #[cfg(test)] lose_reply: bool,
@@ -1196,7 +1196,13 @@ impl ManagedCatalog {
             .as_ref()
             .map_or(device, |transport| transport as &dyn ScsiTransport);
         let (_, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
-        let session = take_retained_paged_session(retained, fresh_dp, &prefix, device, reservation);
+        let session = take_retained_paged_session(
+            &mut retained.pending,
+            fresh_dp,
+            &prefix,
+            device,
+            reservation,
+        );
         let hot = session.is_some();
         log::debug!(
             "分页 DP 检查点实际会话复用 volume={} continuous={hot}",
@@ -1344,7 +1350,7 @@ impl ManagedCatalog {
             }
             if !admit() {
                 if hot {
-                    *retained = save_retained_paged_session(volume, usage);
+                    retained.pending = save_retained_paged_session(volume, usage);
                 }
                 return Ok(None);
             }
@@ -1413,7 +1419,7 @@ impl ManagedCatalog {
             // has closed; the original successful body barrier stays valid.
             if !admit() {
                 if hot {
-                    *retained = save_retained_paged_session(volume, usage);
+                    retained.pending = save_retained_paged_session(volume, usage);
                 }
                 return Ok(None);
             }
@@ -1474,7 +1480,9 @@ impl ManagedCatalog {
                 let transport = strict_transport
                     .as_ref()
                     .expect("fresh DP checkpoint has strict lane");
-                volume.commit_fresh_dp_checkpoint(&sealed, || transport.check())?
+                volume.commit_fresh_dp_checkpoint(&sealed, &mut retained.read_label, || {
+                    transport.check()
+                })?
             } else {
                 volume.commit_sealed_deferred_checkpoint(&sealed)?
             }

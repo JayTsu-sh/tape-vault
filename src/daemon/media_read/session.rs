@@ -231,9 +231,20 @@ impl ReadSession {
     }
 }
 
-/// A label witnessed during a guarded cold mount or a successfully
-/// published, clean write session on this exact device execution.
-pub(crate) struct MountedReadLabel {
+/// Only the original guarded recall may also supply a qualification label.
+/// A fresh DP checkpoint receipt is consumed exclusively by a loaded GET.
+pub(crate) enum MountedReadLabel {
+    Recalled(RecallReadLabel),
+    Checkpoint {
+        proof: Box<crate::ltfs::volume::CheckpointReadLabel>,
+        mount: Option<crate::managed_catalog::RecallMount>,
+        owner: DriveReadOwner,
+        writer: u64,
+        route: ActiveLibraryRoute,
+    },
+}
+
+pub(crate) struct RecallReadLabel {
     label: LtfsLabel,
     device: String,
     epoch: u64,
@@ -243,13 +254,13 @@ pub(crate) struct MountedReadLabel {
 
 impl MountedReadLabel {
     pub(crate) fn witnessed(label: LtfsLabel, device: &dyn ScsiTransport) -> Option<Self> {
-        Some(Self {
+        Some(Self::Recalled(RecallReadLabel {
             label,
             device: device.identity().into(),
             epoch: device.session_epoch()?,
             guard: device.execution_guard()?,
             guarded_handle: device.guarded_handle_id(),
-        })
+        }))
     }
 
     pub(crate) fn witnessed_label(
@@ -257,12 +268,17 @@ impl MountedReadLabel {
         device: &dyn ScsiTransport,
         volume: Uuid,
     ) -> Option<&LtfsLabel> {
-        (self.guarded_handle.is_some()
-            && self.guarded_handle == device.guarded_handle_id()
-            && self.matches(device, volume))
-        .then_some(&self.label)
+        let Self::Recalled(recalled) = self else {
+            return None;
+        };
+        (recalled.guarded_handle.is_some()
+            && recalled.guarded_handle == device.guarded_handle_id()
+            && recalled.matches(device, volume))
+        .then_some(&recalled.label)
     }
+}
 
+impl RecallReadLabel {
     fn matches(&self, device: &dyn ScsiTransport, volume: Uuid) -> bool {
         self.label.volume_uuid == volume
             && self.device == device.identity()
@@ -688,6 +704,7 @@ impl ActiveMediaReader<'_> {
         let same_session_medium = reusable
             .as_ref()
             .is_none_or(|session| session.medium_change == medium_change);
+        let _checkpoint_lane;
         let mut session = match reusable {
             Some(session) => session,
             None => {
@@ -695,7 +712,20 @@ impl ActiveMediaReader<'_> {
                     output.check_live()?;
                 }
                 let label = match mounted_label {
-                    Some(mounted) if mounted.matches(self.device, head.volume_id) => mounted.label,
+                    Some(MountedReadLabel::Checkpoint { proof, .. }) => {
+                        match proof.into_read(self.device, self.key, head, &vcr) {
+                            Some((label, lane)) => {
+                                _checkpoint_lane = lane;
+                                label
+                            }
+                            None => read_label_only(self.device)?,
+                        }
+                    }
+                    Some(MountedReadLabel::Recalled(recalled))
+                        if recalled.matches(self.device, head.volume_id) =>
+                    {
+                        recalled.label
+                    }
                     _ => read_label_only(self.device)?,
                 };
                 if label.volume_uuid != head.volume_id {
