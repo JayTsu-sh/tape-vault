@@ -1253,16 +1253,32 @@ fn validate_candidate(
     part_char: char,
     start_block: u64,
 ) -> std::result::Result<(), String> {
-    if idx.incremental && part_char != label.data_partition {
+    validate_index_location(
+        idx,
+        label.volume_uuid,
+        label.data_partition,
+        part_char,
+        start_block,
+    )
+}
+
+fn validate_index_location(
+    idx: &LtfsIndex,
+    volume_uuid: uuid::Uuid,
+    data_partition: char,
+    part_char: char,
+    start_block: u64,
+) -> std::result::Result<(), String> {
+    if idx.incremental && part_char != data_partition {
         return Err("增量索引只允许位于 DP".into());
     }
     if idx.previous_incremental_location.is_some_and(|p| {
-        p.partition != label.data_partition
-            || (part_char == label.data_partition && p.start_block >= start_block)
+        p.partition != data_partition
+            || (part_char == data_partition && p.start_block >= start_block)
     }) {
         return Err("增量回指分区或方向非法".into());
     }
-    if idx.volume_uuid != label.volume_uuid {
+    if idx.volume_uuid != volume_uuid {
         return Err(format!("卷 UUID 不符: {}", idx.volume_uuid));
     }
     if idx.self_location.partition != part_char || idx.self_location.start_block != start_block {
@@ -2213,21 +2229,20 @@ mod candidate_tests {
 #[cfg(feature = "fdb")]
 pub(super) fn read_managed_full_head(
     drive: &TapeDrive<'_>,
-    label: &LtfsLabel,
     expected: super::volume::CommittedIndexConstruct,
     vci: &VolumeCoherencyInfo,
 ) -> Result<PartitionScan> {
+    use super::label::{PART_DATA, PART_INDEX};
     let start = expected.location.start_block;
-    let partition = if expected.location.partition == label.data_partition {
+    let partition = if expected.location.partition == PART_DATA {
         1
-    } else if expected.location.partition == label.index_partition {
+    } else if expected.location.partition == PART_INDEX {
         0
     } else {
         return Err(TapeError::ReadIntegrity("受管索引分区不同"));
     };
     if expected.incremental
-        || expected.volume_uuid != label.volume_uuid
-        || vci.volume_uuid != label.volume_uuid
+        || vci.volume_uuid != expected.volume_uuid
         || vci.block != start
         || vci.generation != expected.generation
         || start > u32::MAX as u64
@@ -2238,7 +2253,7 @@ pub(super) fn read_managed_full_head(
     let mut reader = ConstructReader::new(
         drive,
         start,
-        label.blocksize as usize,
+        crate::tape::commands::BATCH_RECORD_BYTES,
         RecoveryBudget::default().max_index_bytes,
     )?;
     reader.strict_partition = Some(partition);
@@ -2254,8 +2269,14 @@ pub(super) fn read_managed_full_head(
         ));
     }
     let index = bytes.parse()?;
-    validate_candidate(&index, label, expected.location.partition, start)
-        .map_err(TapeError::Ltfs)?;
+    validate_index_location(
+        &index,
+        expected.volume_uuid,
+        PART_DATA,
+        expected.location.partition,
+        start,
+    )
+    .map_err(TapeError::Ltfs)?;
     if index.incremental || index.generation != expected.generation {
         return Err(TapeError::ReadIntegrity("受管原索引类型或代次不同"));
     }

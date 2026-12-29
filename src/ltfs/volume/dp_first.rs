@@ -7,11 +7,12 @@ use crate::managed_catalog::{
 };
 use crate::scsi::reservation::{ReservationKey, verify_holder_without_ua_retry};
 use crate::scsi::transport::ScsiTransport;
+use crate::tape::commands::BATCH_RECORD_BYTES;
 
 pub(crate) struct PendingIpRead<'a> {
     lane: &'a SharedCheckpointTransport<'a>,
     key: ReservationKey,
-    label: LtfsLabel,
+    early_label: Option<LtfsLabel>,
     hints: [Option<VolumeCoherencyInfo>; 2],
     dp: recovery::PartitionScan,
     old_ip: CommittedIndexConstruct,
@@ -24,6 +25,7 @@ impl<'a> LtfsVolume<'a> {
         key: ReservationKey,
         base: CommittedIndexConstruct,
         eod: u64,
+        fixed_paged: bool,
         original: &DeferredIncrementalProof,
         source_proof: [u8; 32],
     ) -> Result<Option<PendingIpRead<'a>>> {
@@ -65,22 +67,23 @@ impl<'a> LtfsVolume<'a> {
         if hints.iter().any(Option::is_none) {
             return Ok(None);
         }
+        let early_label = if fixed_paged {
+            None
+        } else {
+            let label = read_data_label(lane)?;
+            require_data_identity(&label, base)?;
+            if label.blocksize as usize != BATCH_RECORD_BYTES {
+                return Ok(None);
+            }
+            Some(label)
+        };
         let drive = TapeDrive::new(lane);
-        let label = read_data_label(lane)?;
-        if label.location != PART_DATA
-            || label.volume_uuid != base.volume_uuid
-            || label.data_partition != PART_DATA
-            || label.index_partition != PART_INDEX
-        {
-            return Err(TapeError::ReadIntegrity("同代追平 DP 标签或块长不同"));
-        }
-        if label.blocksize != DEFAULT_BLOCK_SIZE {
-            return Ok(None);
-        }
+        // The original writer's exact Full, both fresh VCI and the physical
+        // EOD bind this observation to the retained DP. Only a zero-count
+        // flush may follow sealing until BOTH actual labels have been read.
         verify_holder_without_ua_retry(lane, key)?;
         let dp = recovery::read_managed_full_head(
             &drive,
-            &label,
             base,
             hints[1]
                 .as_ref()
@@ -103,19 +106,30 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("同代追平目录、卷尾或覆盖资格不同"));
         }
-        let description = Self::ip_copy_description(index, &label, base, original, source_proof)?;
+        let description = Self::ip_copy_description(index, base, original, source_proof)?;
         verify_holder_without_ua_retry(lane, key)?;
         lane.require_unmodified_mount(lane)?;
         Ok(Some(PendingIpRead {
             lane,
             key,
-            label,
+            early_label,
             hints,
             dp,
             old_ip,
             description,
         }))
     }
+}
+
+fn require_data_identity(label: &LtfsLabel, base: CommittedIndexConstruct) -> Result<()> {
+    if label.location != PART_DATA
+        || label.volume_uuid != base.volume_uuid
+        || label.data_partition != PART_DATA
+        || label.index_partition != PART_INDEX
+    {
+        return Err(TapeError::ReadIntegrity("同代追平 DP 标签不同"));
+    }
+    Ok(())
 }
 
 impl<'a> PendingIpRead<'a> {
@@ -150,13 +164,22 @@ impl<'a> PendingIpRead<'a> {
             .last_index
             .as_ref()
             .ok_or(TapeError::ReadIntegrity("缺少屏障后 DP Full"))?;
-        LtfsVolume::verify_index_on_device(lane, self.label.blocksize, 1, dp, key, None)?;
+        LtfsVolume::verify_index_on_device(lane, BATCH_RECORD_BYTES as u32, 1, dp, key, None)?;
 
-        let label = verify_label_pair(read_index_label(lane)?, self.label)?;
+        // Stay at the DP tail through both DP reads. Visit the labels in
+        // physical order only when leaving for IP, never before a DP reseek.
+        let data = match self.early_label {
+            Some(label) => label,
+            None => read_data_label(lane)?,
+        };
+        require_data_identity(&data, self.description.dp)?;
+        if data.blocksize as usize != BATCH_RECORD_BYTES {
+            return Err(TapeError::ReadIntegrity("同代追平 DP 块长与原分页证明不同"));
+        }
+        let label = verify_label_pair(read_index_label(lane)?, data)?;
         verify_holder_without_ua_retry(lane, key)?;
         let ip = recovery::read_managed_full_head(
             &drive,
-            &label,
             self.old_ip,
             self.hints[0]
                 .as_ref()

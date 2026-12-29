@@ -4475,8 +4475,7 @@ impl<'a> LtfsVolume<'a> {
         {
             return Err(TapeError::ReadIntegrity("IP 追平原 DP/IP 或目录不同"));
         }
-        let description =
-            Self::ip_copy_description(&self.index, &self.label, base, original, source_proof)?;
+        let description = Self::ip_copy_description(&self.index, base, original, source_proof)?;
         self.require_exact_deferred_dp(&description)?;
         Ok(description)
     }
@@ -4484,7 +4483,6 @@ impl<'a> LtfsVolume<'a> {
     #[cfg(feature = "fdb")]
     fn ip_copy_description(
         index: &LtfsIndex,
-        label: &LtfsLabel,
         base: CommittedIndexConstruct,
         original: &DeferredIncrementalProof,
         source_proof: [u8; 32],
@@ -4494,8 +4492,8 @@ impl<'a> LtfsVolume<'a> {
             dp: base,
             ip_sha256: Sha256::digest(full_ip_xml(
                 index,
-                label.index_partition,
-                label.data_partition,
+                original.retained_ip.location.partition,
+                base.location.partition,
                 base.location.start_block,
             )?)
             .into(),
@@ -4532,6 +4530,14 @@ impl<'a> LtfsVolume<'a> {
             description,
             transport,
         })
+    }
+
+    #[cfg(feature = "fdb")]
+    fn require_same_catchup_label(&self, current: &Self) -> Result<()> {
+        if current.label.to_xml()? != self.label.to_xml()? {
+            return Err(TapeError::ReadIntegrity("IP 追平恢复期间实际卷标改变"));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "fdb")]
@@ -4605,6 +4611,13 @@ impl<'a> LtfsVolume<'a> {
                 catchup.is_some(),
             )?)
         };
+        // Cold IP catch-up validates the original layout on entry. Do not
+        // let a second mount silently replace it before the first mutation.
+        if catchup.is_some()
+            && let Some(current) = remounted.as_ref()
+        {
+            self.require_same_catchup_label(current)?;
+        }
         let observed = remounted.as_mut().unwrap_or(self);
         let expected_medium = observed.device.medium_change_token();
         // Only PreparedIpCatchup retains the pre-seal DP readback. A cold
@@ -5045,6 +5058,9 @@ impl<'a> LtfsVolume<'a> {
         // Both physical constructs are independently recovered under the
         // current guard, not inferred from a successful WRITE or memory view.
         let mut observed = Self::mount_for_deferred_recovery(self.device, reservation)?;
+        if description.base == description.dp {
+            self.require_same_catchup_label(&observed)?;
+        }
         let actual = observed.verified_deferred_recovery_index_construct()?;
         let dp = observed
             .recovery
