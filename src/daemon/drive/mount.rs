@@ -53,6 +53,10 @@ impl ActiveDrive {
         }
         #[cfg(feature = "fdb")]
         self.clear_write_qualification();
+        #[cfg(feature = "fdb")]
+        {
+            self.checkpoint_read_session = None;
+        }
         self.session = None;
         self.read_session = None;
         self.recalled_label = None;

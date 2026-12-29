@@ -1564,6 +1564,25 @@ impl ManagedCatalog {
         Self::verify_append_tail_at(&tr, serial, route, epoch, head, eod).await
     }
 
+    /// The just-settled checkpoint's actual EOD must still match the current
+    /// writer's durable tail, with all the obligations required for unloading
+    /// absent in this same read version. The original unload transaction
+    /// independently checks its own operation and eviction conditions again.
+    pub(crate) async fn verify_settled_writer_boundary(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        head: ActiveIndexIdentity,
+        eod: u64,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        Self::verify_append_tail_at(&tr, serial, route, epoch, head, eod).await?;
+        let namespace = require_for_route(&tr, serial, route, epoch, head.volume_uuid).await?;
+        require_deferred_release_work_at(&tr, namespace, head.volume_uuid).await?;
+        require_settled_eviction(&tr, serial, head.volume_uuid, head).await
+    }
+
     pub(super) async fn verify_append_tail_at(
         tr: &Transaction,
         serial: &str,

@@ -591,9 +591,45 @@ async fn last_full_time_at(
     Err(CatalogError::Corrupt("DP 增量链超出边界"))
 }
 
+// A normal DP-only checkpoint may opt into the same strict dispatcher
+// without a shared-record qualification. Only the exact current writer's
+// settled tail can authorize retention of the fresh physical mount.
+async fn ordinary_ip_retained_eod_at(
+    tr: &Transaction,
+    context: &Context,
+    epoch: u64,
+) -> Result<Option<u64>> {
+    let Some(raw) = tr
+        .get(
+            &volume_write_binding::append_tail_key(context.namespace, context.base.volume_uuid),
+            false,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(end) = raw.len().checked_sub(8) else {
+        return Ok(None);
+    };
+    let eod = read_u64(&raw[end..]);
+    if !volume_write_binding::append_tail(epoch, context.base, eod)
+        .is_ok_and(|expected| raw.as_ref() == expected.as_slice())
+    {
+        return Ok(None);
+    }
+    volume_write_binding::require_execution_at(
+        tr,
+        context.namespace,
+        context.base.volume_uuid,
+        epoch,
+    )
+    .await?;
+    Ok(Some(eod))
+}
+
 #[derive(Clone, Copy)]
-struct SharedIpCatchupScope<'a, 'device> {
-    origin: StrictOrigin,
+struct RetainedIpCatchupScope<'a, 'device> {
+    origin: Option<StrictOrigin>,
     transport: &'a super::super::super::shared_records::SharedCheckpointTransport<'device>,
     base: ActiveIndexIdentity,
     plan_sha: [u8; 32],
@@ -854,6 +890,7 @@ impl ManagedCatalog {
             &mut admit,
             now,
             None,
+            None,
         )
         .await
     }
@@ -881,13 +918,14 @@ impl ManagedCatalog {
             true,
             admit,
             chrono::Utc::now(),
-            Some(SharedIpCatchupScope {
-                origin: StrictOrigin::Shared,
+            Some(RetainedIpCatchupScope {
+                origin: Some(StrictOrigin::Shared),
                 transport,
                 base,
                 plan_sha,
                 dp_eod,
             }),
+            None,
         )
         .await
     }
@@ -943,29 +981,31 @@ impl ManagedCatalog {
             true,
             admit,
             chrono::Utc::now(),
-            Some(SharedIpCatchupScope {
-                origin: StrictOrigin::Mixed,
+            Some(RetainedIpCatchupScope {
+                origin: Some(StrictOrigin::Mixed),
                 transport,
                 base,
                 plan_sha,
                 dp_eod,
             }),
+            None,
         )
         .await
     }
 
-    async fn checkpoint_deferred_maintenance_inner(
+    async fn checkpoint_deferred_maintenance_inner<'a>(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         epoch: u64,
         volume_id: Uuid,
         reservation: ReservationKey,
-        device: &dyn crate::scsi::transport::ScsiTransport,
+        device: &'a dyn crate::scsi::transport::ScsiTransport,
         force_ip: bool,
         admit: &mut dyn FnMut() -> bool,
         now: chrono::DateTime<chrono::Utc>,
-        strict_shared: Option<SharedIpCatchupScope<'_, '_>>,
+        strict_scope: Option<RetainedIpCatchupScope<'_, '_>>,
+        verified_mount: Option<LtfsVolume<'a>>,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
@@ -989,7 +1029,7 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
-        if strict_shared.is_none() && context.origin == Some(StrictOrigin::Mixed) {
+        if strict_scope.is_none() && context.origin == Some(StrictOrigin::Mixed) {
             if !force_ip && context.stored.is_none() {
                 return Ok(None);
             }
@@ -1004,7 +1044,7 @@ impl ManagedCatalog {
             ))
             .await;
         }
-        if strict_shared.is_none() && context.origin == Some(StrictOrigin::Shared) {
+        if strict_scope.is_none() && context.origin == Some(StrictOrigin::Shared) {
             // A sealed original IP operation can also resume during idle.
             // No new periodic DP Full is due for a shared DP Full.
             if !force_ip && context.stored.is_none() {
@@ -1021,19 +1061,26 @@ impl ManagedCatalog {
             ))
             .await;
         }
-        if strict_shared.is_none() && context.origin == Some(StrictOrigin::PagedShared) {
+        if strict_scope.is_none() && context.origin == Some(StrictOrigin::PagedShared) {
             if context.stored.is_none() && (!force_ip || !admit()) {
                 return Ok(None);
             }
             let transport =
                 super::super::super::shared_records::SharedCheckpointTransport::new(device)?;
-            let dp_eod = Box::pin(self.verify_paged_shared_prefix_for_ip(
+            let maintenance = context
+                .stored
+                .as_ref()
+                .map(MaintenancePlan::encode)
+                .transpose()
+                .map_err(catalog)?;
+            let (dp_eod, mounted) = Box::pin(self.verify_paged_shared_prefix_for_ip(
                 serial,
                 route,
                 epoch,
                 reservation,
                 context.base,
                 context.source_proof,
+                maintenance.as_deref(),
                 &transport,
             ))
             .await?;
@@ -1052,19 +1099,96 @@ impl ManagedCatalog {
                 true,
                 admit,
                 now,
-                Some(SharedIpCatchupScope {
-                    origin: StrictOrigin::PagedShared,
+                Some(RetainedIpCatchupScope {
+                    origin: Some(StrictOrigin::PagedShared),
                     transport: &transport,
                     base: context.base,
                     plan_sha: context.source_proof,
                     dp_eod,
                 }),
+                Some(mounted),
             ))
             .await;
         }
-        match strict_shared {
+        if strict_scope.is_none()
+            && context.origin.is_none()
+            && context.stored.is_none()
+            && !context.base.incremental
+            && force_ip
+            && device.execution_guard().is_some()
+            && crate::scsi::transport::shared_medium_evidence(device).is_ok()
+        {
+            let dp_eod = {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                ordinary_ip_retained_eod_at(&tr, &context, epoch)
+                    .await
+                    .map_err(catalog)?
+            };
+            if let Some(dp_eod) = dp_eod {
+                if !admit() {
+                    return Ok(None);
+                }
+                // Capability probes are read-only. Unsupported MAM or
+                // append-only overwrite authorization remain on the
+                // established ordinary, independently remounted path.
+                let (handle, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
+                let execution = device.execution_guard();
+                let medium = crate::scsi::transport::shared_medium_evidence(device)?;
+                let supported = crate::tape::commands::TapeDrive::new(device)
+                    .deferred_append_only_mode()
+                    .is_ok_and(|append_only| !append_only)
+                    && crate::ltfs::mam::Mam::with_partition(device, 0)
+                        .read_vcr_deferred()
+                        .is_ok_and(|vcr| vcr.is_some_and(|v| crate::ltfs::mam::vcr_is_valid(&v)));
+                if device.guarded_handle_id() != Some(handle)
+                    || device.execution_guard() != execution
+                    || crate::scsi::transport::shared_medium_evidence(device)? != medium
+                {
+                    return Err(crate::error::TapeError::ReadIntegrity(
+                        "普通 IP 追平原设备执行通道改变",
+                    ));
+                }
+                if supported {
+                    let transport =
+                        super::super::super::shared_records::SharedCheckpointTransport::new(
+                            device,
+                        )?;
+                    let mounted = LtfsVolume::mount_for_deferred_recovery(&transport, reservation)?;
+                    if !admit() {
+                        return Ok(None);
+                    }
+                    transport.permit_mutations()?;
+                    return Box::pin(self.checkpoint_deferred_maintenance_inner(
+                        serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        &transport,
+                        true,
+                        admit,
+                        now,
+                        Some(RetainedIpCatchupScope {
+                            origin: None,
+                            transport: &transport,
+                            base: context.base,
+                            plan_sha: context.source_proof,
+                            dp_eod,
+                        }),
+                        Some(mounted),
+                    ))
+                    .await;
+                }
+            }
+        }
+        match strict_scope {
             Some(scope)
-                if context.origin == Some(scope.origin)
+                if context.origin == scope.origin
+                    && (scope.origin.is_some() || context.stored.is_none())
                     && force_ip
                     && !context.base.incremental
                     && context.base == scope.base
@@ -1085,9 +1209,12 @@ impl ManagedCatalog {
         if context.stored.is_none() && !admit() {
             return Ok(None);
         }
-        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let mut volume = match verified_mount {
+            Some(mounted) => mounted,
+            None => LtfsVolume::mount_for_deferred_recovery(device, reservation)?,
+        };
         let current = volume.verified_deferred_recovery_index_construct()?;
-        if let Some(scope) = strict_shared {
+        if let Some(scope) = strict_scope {
             scope.transport.check()?;
             if current != committed(scope.base) || volume.recovery().dp.eod != scope.dp_eod {
                 return Err(crate::error::TapeError::ReadIntegrity(
@@ -1145,6 +1272,8 @@ impl ManagedCatalog {
             };
             (plan.clone(), receipt)
         } else if context.stored.is_none() && !context.base.incremental {
+            let retained_scope = strict_scope
+                .filter(|scope| matches!(scope.origin, None | Some(StrictOrigin::PagedShared)));
             let plan = MaintenancePlan {
                 operation: Uuid::new_v4(),
                 namespace: context.namespace,
@@ -1156,6 +1285,12 @@ impl ManagedCatalog {
                     context.source_proof,
                 )?,
             };
+            if let Some(scope) = retained_scope {
+                // The exact DP read above changed tape position on the same
+                // strictly tracked, unmodified dispatcher. Preserve that
+                // observation across the seal, without inventing a new one.
+                volume.retain_deferred_mount_after_shared_reads(scope.transport)?;
+            }
             let raw = plan.encode().map_err(catalog)?;
             {
                 let tr = self
@@ -1170,6 +1305,16 @@ impl ManagedCatalog {
                     return Err(catalog(CatalogError::Incomplete));
                 }
                 require_quiet(&tr, &context).await.map_err(catalog)?;
+                if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
+                    if ordinary_ip_retained_eod_at(&tr, &context, epoch)
+                        .await
+                        .map_err(catalog)?
+                        != Some(scope.dp_eod)
+                    {
+                        return Err(catalog(CatalogError::Incomplete));
+                    }
+                    scope.transport.check()?;
+                }
                 if !admit() {
                     return Ok(None);
                 }
@@ -1184,7 +1329,38 @@ impl ManagedCatalog {
                 description: plan.description.clone(),
                 reservation,
             };
-            let receipt = volume.recover_deferred_ip_catchup(&recorded, &context.original)?;
+            if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
+                let tr = self
+                    .db
+                    .create_trx()
+                    .map_err(CatalogError::from)
+                    .map_err(catalog)?;
+                let fresh = context_at(&tr, serial, route, epoch, volume_id, reservation)
+                    .await
+                    .map_err(catalog)?
+                    .ok_or_else(|| catalog(CatalogError::Incomplete))?;
+                let mut expected = context.clone();
+                expected.stored = Some(plan.clone());
+                if fresh != expected
+                    || ordinary_ip_retained_eod_at(&tr, &fresh, epoch)
+                        .await
+                        .map_err(catalog)?
+                        != Some(scope.dp_eod)
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+                require_quiet(&tr, &fresh).await.map_err(catalog)?;
+                scope.transport.check()?;
+            }
+            let receipt = if let Some(scope) = retained_scope {
+                volume.commit_deferred_ip_catchup_on_retained_mount(
+                    &recorded,
+                    &context.original,
+                    scope.transport,
+                )?
+            } else {
+                volume.recover_deferred_ip_catchup(&recorded, &context.original)?
+            };
             (plan, receipt)
         } else {
             let time = context
@@ -1256,7 +1432,7 @@ impl ManagedCatalog {
         {
             return Err(catalog(CatalogError::Corrupt("周期 Full 实际检查点不同")));
         }
-        let shared_witness = if let Some(scope) = strict_shared {
+        let shared_witness = if let Some(scope) = strict_scope {
             scope.transport.check()?;
             if !plan.ip_catchup()
                 || receipt.description().dp != committed(scope.base)
@@ -1268,11 +1444,13 @@ impl ManagedCatalog {
                 ));
             }
             let witness = volume.shared_verified_checkpoint_witness(&receipt)?;
-            volume.verify_shared_checkpoint_vci(
-                receipt.description(),
-                receipt.dp_eod(),
-                &witness,
-            )?;
+            if scope.origin.is_some() {
+                volume.verify_shared_checkpoint_vci(
+                    receipt.description(),
+                    receipt.dp_eod(),
+                    &witness,
+                )?;
+            }
             Some(witness)
         } else {
             None
@@ -1292,6 +1470,15 @@ impl ManagedCatalog {
                 return Err(catalog(CatalogError::Incomplete));
             }
             require_quiet(&tr, &fresh).await.map_err(catalog)?;
+            if let Some(scope) = strict_scope.filter(|scope| scope.origin.is_none()) {
+                if ordinary_ip_retained_eod_at(&tr, &fresh, epoch)
+                    .await
+                    .map_err(catalog)?
+                    != Some(scope.dp_eod)
+                {
+                    return Err(catalog(CatalogError::Incomplete));
+                }
+            }
             active_volume::record_deferred_maintenance_at(
                 &tr,
                 serial,
@@ -1315,7 +1502,7 @@ impl ManagedCatalog {
             )
             .await
             .map_err(catalog)?;
-            if let (Some(scope), Some(witness)) = (strict_shared, shared_witness.as_ref()) {
+            if let (Some(scope), Some(witness)) = (strict_scope, shared_witness.as_ref()) {
                 scope.transport.check()?;
                 witness.check(scope.transport)?;
             }

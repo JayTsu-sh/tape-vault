@@ -1,11 +1,12 @@
 //! Isolated v9 checkpoint: original typed visibility stays authoritative until
 //! one exact physical Full and bounded canonical settlement commit.
-#[cfg(test)]
 use super::super::super::shared_records::SharedCheckpointTransport;
 use super::debt::directory_overlay::typed;
 use super::*;
 pub(super) mod scalable;
+use super::debt::frontier::paged::PagedPrefixProof;
 use crate::error::{Result as TapeResult, TapeError};
+use crate::ltfs::volume::DeferredVolumeSession;
 use crate::scsi::transport::ScsiTransport;
 use crate::tape::commands::TapeDrive;
 
@@ -20,6 +21,40 @@ const COMMON_SETTLEMENT_SUBTYPE: u8 = 29;
 // reservation releases, physical history and append tail. Larger prefixes
 // need a durable retirement cursor rather than a larger FDB transaction.
 const MAX_ATOMIC_TYPED_MIGRATION_BYTES: usize = 4 * 1024 * 1024;
+
+fn take_retained_paged_session(
+    retained: &mut Option<Box<DeferredVolumeSession>>,
+    fresh_dp: bool,
+    prefix: &PagedPrefixProof,
+    device: &dyn ScsiTransport,
+    reservation: ReservationKey,
+) -> Option<Box<DeferredVolumeSession>> {
+    retained.take().filter(|session| {
+        fresh_dp
+            && session
+                .paged_route_witness(device, reservation)
+                .is_some_and(|witness| {
+                    witness.base == prefix.base
+                        && witness.source == prefix.source_proof
+                        && witness.after == prefix.after
+                        && witness.end == prefix.end
+                        && witness.groups == prefix.group_count
+                })
+    })
+}
+
+fn save_retained_paged_session(
+    volume: LtfsVolume<'_>,
+    usage: Option<(usize, u64)>,
+) -> Option<Box<DeferredVolumeSession>> {
+    volume.into_deferred_session().map(|mut session| {
+        session.mark_paged();
+        if let Some((files, bytes)) = usage {
+            session.record_first_group_usage(files, bytes);
+        }
+        Box::new(session)
+    })
+}
 
 pub(super) fn issue_key(intent: &ActiveFileIntent) -> Vec<u8> {
     record_key_for(intent, ISSUE_SUBTYPE)
@@ -678,6 +713,7 @@ impl ManagedCatalog {
             reservation,
             device,
             true,
+            &mut None,
             || true,
             false,
             lose_reply,
@@ -704,6 +740,7 @@ impl ManagedCatalog {
             reservation,
             device,
             true,
+            &mut None,
             || true,
             false,
             false,
@@ -864,6 +901,7 @@ impl ManagedCatalog {
             reservation,
             device,
             false,
+            &mut None,
             || true,
             true,
             lose_reply,
@@ -892,6 +930,7 @@ impl ManagedCatalog {
             reservation,
             device,
             true,
+            &mut None,
             || true,
             false,
             false,
@@ -1019,6 +1058,7 @@ impl ManagedCatalog {
         reservation: ReservationKey,
         device: &dyn ScsiTransport,
         dp_only: bool,
+        retained: &mut Option<Box<DeferredVolumeSession>>,
         mut admit: impl FnMut() -> bool,
         #[cfg(test)] strict: bool,
         #[cfg(test)] lose_reply: bool,
@@ -1036,7 +1076,7 @@ impl ManagedCatalog {
             || Ok(()),
         )
         .await?;
-        let multi_prefix = {
+        let prefix = {
             let tr = self
                 .db
                 .create_trx()
@@ -1049,9 +1089,9 @@ impl ManagedCatalog {
             if ordinal != 0 || prefix.first_leader != *leader {
                 return Err(catalog(bad()));
             }
-            (prefix.group_count > 1).then_some(prefix)
+            prefix
         };
-        if let Some(prefix) = multi_prefix {
+        if prefix.group_count > 1 {
             return Box::pin(self.run_scalable_checkpoint(
                 &prefix,
                 route,
@@ -1059,6 +1099,7 @@ impl ManagedCatalog {
                 reservation,
                 device,
                 dp_only,
+                retained,
                 admit,
                 #[cfg(test)]
                 stop_after_one,
@@ -1142,16 +1183,33 @@ impl ManagedCatalog {
         if plan.is_none() && !admit() {
             return Ok(None);
         }
+        let fresh_dp = plan.is_none()
+            && dp_only
+            && crate::scsi::transport::shared_medium_evidence(device).is_ok();
+        let strict_lane = fresh_dp;
         #[cfg(test)]
-        let strict_transport = strict
+        let strict_lane = strict_lane || strict;
+        let strict_transport = strict_lane
             .then(|| SharedCheckpointTransport::new(device))
             .transpose()?;
-        #[cfg(test)]
         let device = strict_transport
             .as_ref()
             .map_or(device, |transport| transport as &dyn ScsiTransport);
         let (_, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
-        let mut volume = LtfsVolume::mount_for_deferred_recovery(device, reservation)?;
+        let session = take_retained_paged_session(retained, fresh_dp, &prefix, device, reservation);
+        let hot = session.is_some();
+        log::debug!(
+            "分页 DP 检查点实际会话复用 volume={} continuous={hot}",
+            prefix.base.volume_uuid
+        );
+        let usage = session
+            .as_ref()
+            .and_then(|session| session.first_group_usage());
+        let mut volume = if let Some(session) = session {
+            session.resume(device, reservation)?
+        } else {
+            LtfsVolume::mount_for_deferred_recovery(device, reservation)?
+        };
         let current = volume.verified_deferred_recovery_index_construct()?;
         let mut physical_files = 0u64;
         volume.index().walk_files(|_, _| physical_files += 1);
@@ -1206,7 +1264,6 @@ impl ManagedCatalog {
                 }
                 require_issue(leader, root, &raw, &issue).map_err(catalog)?;
             }
-            #[cfg(test)]
             if let Some(transport) = &strict_transport {
                 transport.permit_mutations()?;
             }
@@ -1222,60 +1279,69 @@ impl ManagedCatalog {
             // independent network thread supports this scoped synchronous
             // authority recheck, without changing the ordinary PUT path.
             let mut admission = Ok(());
-            let restored = volume.restore_deferred_body_with_admission(recovery, || {
-                if !admit() {
-                    return false;
-                }
+            let restored = if hot {
+                volume.verify_retained_paged_checkpoint(recovery)?;
                 #[cfg(test)]
-                let hook = after_body_reads();
-                #[cfg(not(test))]
-                let hook = Ok(());
-                admission = hook.and_then(|()| {
-                    // A synchronous device callback cannot yield to Tokio to
-                    // replenish its cooperative budget. Limit unconstrained
-                    // execution to this original bounded FDB recheck.
-                    futures_executor::block_on(tokio::task::unconstrained(async {
-                        let tr = self
-                            .db
-                            .create_trx()
-                            .map_err(CatalogError::from)
-                            .map_err(catalog)?;
-                        if published_authority_at(&tr, &members, route, epoch, reservation)
-                            .await
-                            .map_err(catalog)?
-                            != authority
-                        {
-                            return Err(catalog(bad()));
-                        }
-                        if tr
-                            .get(&key_for(leader), false)
-                            .await
-                            .map_err(CatalogError::from)
-                            .map_err(catalog)?
-                            .is_some()
-                            || tr
-                                .get(&issue_key(leader), false)
+                after_body_reads()?;
+                true
+            } else {
+                volume.restore_deferred_body_with_admission(recovery, || {
+                    if !admit() {
+                        return false;
+                    }
+                    #[cfg(test)]
+                    let hook = after_body_reads();
+                    #[cfg(not(test))]
+                    let hook = Ok(());
+                    admission = hook.and_then(|()| {
+                        // A synchronous device callback cannot yield to Tokio to
+                        // replenish its cooperative budget. Limit unconstrained
+                        // execution to this original bounded FDB recheck.
+                        futures_executor::block_on(tokio::task::unconstrained(async {
+                            let tr = self
+                                .db
+                                .create_trx()
+                                .map_err(CatalogError::from)
+                                .map_err(catalog)?;
+                            if published_authority_at(&tr, &members, route, epoch, reservation)
+                                .await
+                                .map_err(catalog)?
+                                != authority
+                            {
+                                return Err(catalog(bad()));
+                            }
+                            if tr
+                                .get(&key_for(leader), false)
                                 .await
                                 .map_err(CatalogError::from)
                                 .map_err(catalog)?
                                 .is_some()
-                        {
-                            return Err(catalog(bad()));
-                        }
-                        #[cfg(test)]
-                        if let Some(transport) = &strict_transport {
-                            transport.permit_recovery_body_barrier()?;
-                        }
-                        Ok(())
-                    }))
-                });
-                admission.is_ok()
-            })?;
+                                || tr
+                                    .get(&issue_key(leader), false)
+                                    .await
+                                    .map_err(CatalogError::from)
+                                    .map_err(catalog)?
+                                    .is_some()
+                            {
+                                return Err(catalog(bad()));
+                            }
+                            if let Some(transport) = &strict_transport {
+                                transport.permit_recovery_body_barrier()?;
+                            }
+                            Ok(())
+                        }))
+                    });
+                    admission.is_ok()
+                })?
+            };
             admission?;
             if !restored {
                 return Ok(None);
             }
             if !admit() {
+                if hot {
+                    *retained = save_retained_paged_session(volume, usage);
+                }
                 return Ok(None);
             }
             let prepared = if dp_only {
@@ -1342,6 +1408,9 @@ impl ManagedCatalog {
             // checks wait. Do not seal fresh background work after admission
             // has closed; the original successful body barrier stays valid.
             if !admit() {
+                if hot {
+                    *retained = save_retained_paged_session(volume, usage);
+                }
                 return Ok(None);
             }
             tr.set(&key_for(leader), &raw);
@@ -1393,12 +1462,22 @@ impl ManagedCatalog {
             {
                 return Err(TapeError::ReadIntegrity("分页原封存发令通道改变"));
             }
-            #[cfg(test)]
             if let Some(transport) = &strict_transport {
                 transport.permit_mutations()?;
             }
-            volume.commit_sealed_deferred_checkpoint(&SealedDeferredCheckpoint { prepared })?
+            let sealed = SealedDeferredCheckpoint { prepared };
+            if fresh_dp {
+                let transport = strict_transport
+                    .as_ref()
+                    .expect("fresh DP checkpoint has strict lane");
+                volume.commit_fresh_dp_checkpoint(&sealed, || transport.check())?
+            } else {
+                volume.commit_sealed_deferred_checkpoint(&sealed)?
+            }
         };
+        if let Some(transport) = &strict_transport {
+            transport.check()?;
+        }
         volume.require_original_checkpoint_witness(&receipt)?;
         #[cfg(test)]
         let witness = if strict {

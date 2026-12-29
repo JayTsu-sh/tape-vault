@@ -11,7 +11,7 @@ mod metadata;
 mod mixed;
 pub(crate) use metadata::SharedMetadata;
 mod standalone;
-pub(in crate::managed_catalog) use deferred_checkpoint::SharedCheckpointTransport;
+pub(crate) use deferred_checkpoint::SharedCheckpointTransport;
 pub(in crate::managed_catalog) use deferred_checkpoint::shared_history_description_at;
 pub(crate) use mixed::IssuedMixedSharedRecords;
 pub(in crate::managed_catalog) use mixed::{

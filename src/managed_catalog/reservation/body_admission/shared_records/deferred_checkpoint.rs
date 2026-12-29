@@ -10,7 +10,7 @@ use crate::scsi::reservation::ReservationKey;
 
 /// One independently retained physical witness spans the cold mount, original
 /// issue, all DP/IP mutations, MAM and final media verification.
-pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
+pub(crate) struct SharedCheckpointTransport<'a> {
     device: &'a dyn crate::scsi::transport::ScsiTransport,
     _lane: crate::scsi::transport::GuardedLaneScope<'a>,
     execution: (u64, usize),
@@ -20,6 +20,7 @@ pub(in crate::managed_catalog) struct SharedCheckpointTransport<'a> {
     mutations_allowed: std::cell::Cell<bool>,
     recovery_barrier_allowed: std::cell::Cell<bool>,
     recovery_record_allowed: std::cell::Cell<Option<(usize, [u8; 32])>>,
+    mutation_seen: std::cell::Cell<bool>,
     failed: std::cell::Cell<bool>,
 }
 
@@ -41,6 +42,7 @@ impl<'a> SharedCheckpointTransport<'a> {
             mutations_allowed: std::cell::Cell::new(false),
             recovery_barrier_allowed: std::cell::Cell::new(false),
             recovery_record_allowed: std::cell::Cell::new(None),
+            mutation_seen: std::cell::Cell::new(false),
             failed: std::cell::Cell::new(false),
         };
         transport.check()?;
@@ -63,6 +65,31 @@ impl<'a> SharedCheckpointTransport<'a> {
             return Err(Self::lost());
         }
         Ok(())
+    }
+
+    /// Only the same strictly tracked, unmodified dispatcher may refresh a
+    /// mounted observation after original-body reads moved its tape head.
+    pub(crate) fn require_unmodified_mount(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<()> {
+        if self.mutation_seen.get()
+            || self.recovery_barrier_allowed.get()
+            || self.recovery_record_allowed.get().is_some()
+        {
+            return Err(Self::lost());
+        }
+        self.check_retained_mount_lane(device)
+    }
+
+    pub(crate) fn check_retained_mount_lane(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+    ) -> TapeResult<()> {
+        if !std::ptr::addr_eq(device, self as &dyn crate::scsi::transport::ScsiTransport) {
+            return Err(Self::lost());
+        }
+        self.check()
     }
 
     /// Reestablish original successful body durability after exact cold
@@ -142,6 +169,9 @@ impl<'a> SharedCheckpointTransport<'a> {
         {
             self.failed.set(true);
             return Err(Self::lost());
+        }
+        if mutation {
+            self.mutation_seen.set(true);
         }
         let result = match command() {
             Ok(result) => result,
