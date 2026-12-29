@@ -2565,6 +2565,12 @@ fn paged_dp_checkpoint_final_position_fault_preserves_seal() {
 }
 
 #[test]
+#[ignore = "isolated FDB; checkpoint-only GET evidence cannot authorize a PUT after yielding"]
+fn paged_dp_checkpoint_after_get_yield_keeps_write_route_closed() {
+    run_body_fixture(BodyCase::PagedSharedAfterIpDebtReadHopYield);
+}
+
+#[test]
 #[ignore = "isolated FDB and guarded worker; shared original unknown barrier and registration recovery after DP-only checkpoint"]
 fn paged_shared_recovery_after_ip_debt() {
     run_body_fixture(BodyCase::PagedSharedRecoveryAfterIpDebt);
@@ -3296,6 +3302,7 @@ enum BodyCase {
     PagedSharedAfterIpDebtReadHopStale,
     PagedSharedAfterIpDebtReadHopFailed,
     PagedSharedAfterIpDebtReadHopReanchorFault,
+    PagedSharedAfterIpDebtReadHopYield,
     PagedSharedAfterIpDebtReadHopPositionFault,
     PagedSharedRecoveryAfterIpDebt,
     PagedSharedTypedRecovery,
@@ -3506,6 +3513,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedAfterIpDebtReadHopStale
             | BodyCase::PagedSharedAfterIpDebtReadHopFailed
             | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopYield
             | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
     );
     use crate::daemon::drive::ReadHopFixture;
@@ -3515,6 +3523,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedAfterIpDebtReadHopStale => Some(ReadHopFixture::Stale),
         BodyCase::PagedSharedAfterIpDebtReadHopFailed => Some(ReadHopFixture::Failed),
         BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault => Some(ReadHopFixture::ReanchorFault),
+        BodyCase::PagedSharedAfterIpDebtReadHopYield => Some(ReadHopFixture::Yield),
         BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => Some(ReadHopFixture::PositionFault),
         _ => None,
     };
@@ -3531,6 +3540,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedAfterIpDebtReadHopStale
             | BodyCase::PagedSharedAfterIpDebtReadHopFailed
             | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopYield
             | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
             | BodyCase::PagedSharedTypedRecovery
@@ -3546,6 +3556,7 @@ async fn run_body_execution(case: BodyCase) {
             | BodyCase::PagedSharedAfterIpDebtReadHopStale
             | BodyCase::PagedSharedAfterIpDebtReadHopFailed
             | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+            | BodyCase::PagedSharedAfterIpDebtReadHopYield
             | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault
             | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
@@ -3576,6 +3587,7 @@ async fn run_body_execution(case: BodyCase) {
         | BodyCase::PagedSharedAfterIpDebtReadHopStale
         | BodyCase::PagedSharedAfterIpDebtReadHopFailed
         | BodyCase::PagedSharedAfterIpDebtReadHopReanchorFault
+        | BodyCase::PagedSharedAfterIpDebtReadHopYield
         | BodyCase::PagedSharedAfterIpDebtReadHopPositionFault => {
             BodyCase::PagedWorkerCohort(true, true, false, false, 1, true, true)
         }
@@ -16436,6 +16448,29 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap()
                         .is_none()
                 );
+                if case == BodyCase::CommonHot {
+                    use crate::scsi::cdb::opcode;
+                    device.start_timing(std::time::Instant::now());
+                    let full = Box::pin(c.checkpoint_deferred_ip_maintenance(
+                        &serial, route, epoch, volume_id, reservation, &device,
+                    )).await.unwrap().unwrap();
+                    assert_eq!(full.generation, settled.generation + 1);
+                    assert!(!full.incremental);
+                    let trace = device.finish_timing();
+                    let last_write = trace.iter().rposition(|e| e.cdb[0] == opcode::WRITE_6).unwrap();
+                    let mut partition = None;
+                    let mut verified = [false; 2];
+                    for command in &trace[last_write + 1..] {
+                        match command.cdb[0] {
+                            opcode::LOCATE_16 => partition = Some(command.cdb[3] as usize),
+                            opcode::READ_6 if command.status == Some(0) => {
+                                verified[partition.expect("locate new index before readback")] = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(verified, [true, true], "read both new Full indexes before release");
+                }
                 if case == BodyCase::CommonDpFull {
                     let tr = c.db.create_trx().unwrap();
                     assert_eq!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap(), Some(settled));

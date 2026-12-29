@@ -1036,7 +1036,7 @@ impl ManagedCatalog {
         else {
             return Ok(None);
         };
-        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed)?;
+        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed, false)?;
         let settled = self
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await

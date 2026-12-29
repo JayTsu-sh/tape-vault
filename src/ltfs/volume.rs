@@ -883,10 +883,6 @@ impl DeferredVolumeSession {
         self.resume_inner(device, key, false)
     }
 
-    pub(crate) fn clear_checkpoint_read_eod(&mut self) {
-        self.read_eod = None;
-    }
-
     pub(crate) fn resume_paged_checkpoint<'a>(
         self,
         device: &'a dyn crate::scsi::transport::ScsiTransport,
@@ -4144,6 +4140,7 @@ impl<'a> LtfsVolume<'a> {
     pub(crate) fn commit_continuous_deferred_checkpoint(
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
+        verify_new_pair: bool,
     ) -> Result<VerifiedDeferredCheckpoint> {
         if !self
             .deferred_recovery
@@ -4209,10 +4206,40 @@ impl<'a> LtfsVolume<'a> {
         }
         self.repair_deferred_checkpoint_vci(description, reservation, None)?;
         let expected_medium = self.device.medium_change_token();
-        // After the known exact successful barriers, only move once back to
-        // the already verified DP end. No post-write index or body READ.
-        self.drive.deferred_locate(1, None)?;
-        self.drive.deferred_position(1, self.p1_write_head)?;
+        let dp = recovery::IndexCandidate {
+            start_block: description.dp.location.start_block,
+            end_block: self.p1_write_head - 1,
+            construct_sha256: description.dp.sha256,
+            index: self.index.clone(),
+        };
+        let ip = if description.updates_ip() {
+            let mut ip = self.index.clone();
+            ip.self_location = IndexLocation {
+                partition: self.label.index_partition,
+                start_block: P0_INDEX_BLOCK,
+            };
+            ip.previous_incremental_location = None;
+            ip.previous_location = Some(description.dp.location);
+            let bytes = ip.to_xml()?;
+            let end = P0_INDEX_BLOCK + bytes.len().div_ceil(self.block_size as usize) as u64;
+            Some(recovery::IndexCandidate {
+                start_block: P0_INDEX_BLOCK,
+                end_block: end,
+                construct_sha256: description.ip_sha256,
+                index: ip,
+            })
+        } else {
+            None
+        };
+        // Only forced promotion from an incremental DP writes two new
+        // indexes whose readback will also authorize the unload boundary.
+        if verify_new_pair && let Some(ip) = &ip {
+            self.verify_deferred_index_records(0, ip, reservation)?;
+            self.verify_deferred_index_records(1, &dp, reservation)?;
+        } else {
+            self.drive.deferred_locate(1, None)?;
+            self.drive.deferred_position(1, self.p1_write_head)?;
+        }
         let epoch = self.device.session_epoch();
         let medium = self.device.medium_change_token();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
@@ -4228,34 +4255,15 @@ impl<'a> LtfsVolume<'a> {
         // the same execution guard. Preserve the current evidence for the
         // next append instead of retaining the stale mount report.
         self.recovery.dp.eod = self.p1_write_head;
-        self.recovery.dp.last_index = Some(recovery::IndexCandidate {
-            start_block: description.dp.location.start_block,
-            end_block: self.p1_write_head - 1,
-            construct_sha256: description.dp.sha256,
-            index: self.index.clone(),
-        });
+        self.recovery.dp.last_index = Some(dp);
         self.recovery.dp.tail = recovery::TailKind::Complete;
         self.recovery.dp.hint_used = false;
         self.recovery.dp.back_steps = 0;
         self.recovery.dp.budget_exhausted = false;
         self.recovery.dp.notes.clear();
-        if description.updates_ip() {
-            let mut ip = self.index.clone();
-            ip.self_location = IndexLocation {
-                partition: self.label.index_partition,
-                start_block: P0_INDEX_BLOCK,
-            };
-            ip.previous_incremental_location = None;
-            ip.previous_location = Some(description.dp.location);
-            let bytes = ip.to_xml()?;
-            let end = P0_INDEX_BLOCK + bytes.len().div_ceil(self.block_size as usize) as u64;
-            self.recovery.ip.eod = end + 1;
-            self.recovery.ip.last_index = Some(recovery::IndexCandidate {
-                start_block: P0_INDEX_BLOCK,
-                end_block: end,
-                construct_sha256: description.ip_sha256,
-                index: ip,
-            });
+        if let Some(ip) = ip {
+            self.recovery.ip.eod = ip.end_block + 1;
+            self.recovery.ip.last_index = Some(ip);
             self.recovery.ip.tail = recovery::TailKind::Complete;
             self.recovery.ip.hint_used = false;
             self.recovery.ip.back_steps = 0;

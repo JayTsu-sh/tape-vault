@@ -1201,6 +1201,7 @@ impl Worker {
                 .take()
                 .filter(|session| session.matches_device(&checked, key));
             let read_checkpoint = active.checkpoint_read_session.take();
+            let can_resume_writes = session.is_some();
             let mut continuous_candidate = false;
             active.session = None;
             active.read_session = None;
@@ -1320,12 +1321,9 @@ impl Worker {
                             &mut admit,
                         )
                         .await?;
-                    if settled.is_none() {
-                        // Admission may close before the catalog even takes
-                        // this session. Never carry read EOD into another turn.
-                        if let Some(session) = &mut paged_session {
-                            session.clear_checkpoint_read_eod();
-                        }
+                    // A reanchored GET proves only this checkpoint. On yield
+                    // only the original write session may restore a PUT route.
+                    if settled.is_none() && can_resume_writes {
                         active.deferred_session = paged_session;
                     }
                     settled
@@ -2644,6 +2642,7 @@ pub(crate) enum ReadHopFixture {
     Failed,
     ReanchorFault,
     PositionFault,
+    Yield,
 }
 
 #[cfg(all(test, feature = "fdb"))]
@@ -4815,6 +4814,7 @@ async fn fixture_paged_shared_after_ip_debt(
                             | ReadHopFixture::Stale
                             | ReadHopFixture::ReanchorFault
                             | ReadHopFixture::PositionFault
+                            | ReadHopFixture::Yield
                     )
                 );
                 if matches!(
@@ -4854,7 +4854,24 @@ async fn fixture_paged_shared_after_ip_debt(
                     file.read_to_end(&mut bytes).unwrap();
                     assert_eq!(bytes, vec![0x71; size]);
                 }
-                if matches!(
+                if read_hop == ReadHopFixture::Yield {
+                    drop(_activity);
+                    let start = timing.lock().unwrap().as_ref().unwrap().1.len();
+                    let reanchored = || {
+                        timing.lock().unwrap().as_ref().unwrap().1[start..]
+                            .iter()
+                            .any(|entry| entry.cdb == crate::scsi::cdb::locate_eod_16(1))
+                    };
+                    assert!(
+                        worker
+                            .checkpoint_pending_deferred_body(active, permit, || !reanchored())
+                            .await
+                            .unwrap()
+                    );
+                    assert!(reanchored());
+                    assert!(active.deferred_session.is_none());
+                    assert!(!active.paged_route_advertised);
+                } else if matches!(
                     read_hop,
                     ReadHopFixture::ReanchorFault | ReadHopFixture::PositionFault
                 ) {
