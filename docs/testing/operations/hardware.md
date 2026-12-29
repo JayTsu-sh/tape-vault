@@ -174,7 +174,16 @@ legacy_acquire(){ ltfsctl -e "${EP:?}" -l "${LIB:?}" library acquire --namespace
 
 **机械往返**仅使用获准的离线测试卷和专用空槽。robot_only 只做存储槽与共享槽之间的认证批次，不直接从驱动器出库。**受控取放**另需独立站锁、连续在位代次、门周期和实物身份。仅有条码或 Full 位不能放行。现行 SG_IO 无相应证明时停止该分支，不人工开门或直接发 SCSI 命令绕过。驱动器归槽另需装载代次和卷 UUID，不能用共享槽收回代替。
 
-FT-EXP-09 用认证网关按原逻辑库提交三盘：`ltfsctl -e "$GATEWAY" tape move "$A" "$B" "$C" -l "$LL" -L ieslot --management-domain "$DOMAIN" --request "$MOVE_REQ" --async`。GATEWAY、DOMAIN 为本轮认证网关与原管理域，MOVE_REQ 为新的批次请求目录。用 `ltfsctl -e "$GATEWAY" task show "$BATCH" --management-domain "$DOMAIN"` 查询原批次，并按同一路径加 `--item "$ITEM"` 逐盘留证。确认 A 到位且获取其原出库与交接代次后，按网关契约使用 `tape pickup`；实际取走并确认门周期后再查原 B 项。介质重新放入时用 `tape deposit` 的原放入代次提交 `tape intake`。网关或 CLI 缺少相应能力时记 BLOCKED，保留原请求。
+FT-EXP-09 用认证网关按原逻辑库提交三盘：`ltfsctl -e "$GATEWAY" tape move "$A" "$B" "$C" -l "$LL" -L ieslot --management-domain "$DOMAIN" --request "$MOVE_REQ" --async`。GATEWAY、DOMAIN 为本轮认证网关与原管理域，MOVE_REQ 为单个请求文件，首次使用尚不存在的路径（如 `MOVE_REQ="$WORK/move-batch.json"`），仅预建父目录。普通多盘 MOVE 的目录约定不适用于认证批次。用 `ltfsctl -e "$GATEWAY" task show "$BATCH" --management-domain "$DOMAIN"` 查询原批次，并按同一路径加 `--item "$ITEM"` 逐盘留证。确认 A 到位且获取其原出库与交接代次后，按网关契约使用 `tape pickup`；实际取走并确认门周期后再查原 B 项。介质重新放入时用 `tape deposit` 的原放入代次提交 `tape intake`。网关或 CLI 缺少相应能力时记 BLOCKED，保留原请求。
+
+[HA-IE-10](../cases/06-media-movement.md#ha-ie-10) 仅在隔离 T1/T2 夹具复现确认丢失。已知 batch ID 时先查原批次。确需恢复时核实原凭据、管理域和请求文件，省略条码及目标参数。文件缺失或不一致立即停止，不创建新请求。
+
+```bash
+test -s "${MOVE_REQ:?}" || exit 1
+ltfsctl -e "${GATEWAY:?}" tape move --management-domain "${DOMAIN:?}" --request "$MOVE_REQ" --async
+```
+
+按原 batch/item ID 逐项查询，核对原预约和模拟命令轨迹。A 已到位不重搬，B 在原门周期完成后续排，C 仍拒绝。全程出库 MOVE 次数为 A、B 各一次，C 零次。
 
 [分支步骤与判据](../cases/06-media-movement.md#ft-ie-01) · [失权恢复](../cases/06-media-movement.md#ha-ie-01)
 
@@ -184,7 +193,9 @@ FT-EXP-09 用认证网关按原逻辑库提交三盘：`ltfsctl -e "$GATEWAY" ta
 
 每条独立准备样本。步骤 1 的清单由源端在操作前生成，至少包含相对路径、字节数、SHA-256、版本和来源。另存受管卷 UUID、条码、池、代次和任务 ID。对比成功数据须通过独立读端，不能只查目录。需要内部错误或暂停点的分支由隔离测试夹具提供，实带只复核获准的可观察行为，分别报告证据。
 
-**EE 交接**　按 [导入接口](../../cli-reference.md)先完成 Full、卸载、停止前一系统并核实设备独占释放，再允许另一系统接入。交还证明不足即停止。首次导入保存原请求文件，多盘保存原请求目录。等待逐卷任务终态，旧请求只查原结果，主动刷新使用新请求。刷新必须保留库、池、卷身份与首次路径映射，失败须在池屏障内恢复原字节。结束后由交接双方共同核实最终持有方。
+**Tape Vault → EE**　按[整库交还](#handoff)保留驻驱卷及索引欠账，不提前卸载、手动同步或停服。沿同一 release UUID 核排空后的装载清单、逐卷原位 DP/IP Full 与持久证明，全部封存后才释放 PR。槽位及 I/E 卷不召回。交还证明不足即停止，独立核实独占权移交后才允许 EE 实读并校验摘要。单卷归槽另排 FT-LTFS-02。
+
+**EE → Tape Vault**　按 [导入接口](../../cli-reference.md)由 EE 完成必要的 Full、卸载并停止设备访问，核实独占释放后再允许 Tape Vault 接入。首次导入保存原请求文件，多盘保存原请求目录。等待逐卷任务终态，旧请求只查原结果，主动刷新使用新请求。刷新必须保留库、池、卷身份与首次路径映射，失败须在池屏障内恢复原字节。结束后由交接双方共同核实最终持有方。
 
 **回收与初始化**　按[回收协议](../../native-reclaim.md)封存物理对象和逻辑版本两份清单。同库数据通道关闭期间只用管理记录和迁移校验证明，正常恢复后再由独立客户端读回。每次可能初始化源卷前须单独获得该卷明确授权。未知结果保留原任务与占用，禁止重提、强制归槽或清除证据。
 
@@ -396,7 +407,7 @@ with open("old","rb") as f:
 
 ### 同一文件的 N → S → F 连续操作
 
-仅用于 FT-E2E-06。使用全新 ASCII 前缀 K、同一逻辑库和池，按附录 F 的可写命令启动挂载并核实 MNT。以下命令按顺序在操作端执行；每条保存原请求和证据。在新的本地取证目录运行，禁用 Python 优化模式。按操作时间、路径和可用的请求 ID 关联上传及文件变更回执、服务日志与各阶段 stat。V1～V3 是内容阶段名，逻辑版本取 version，不用介质 generation 或 ETag 代替。
+仅用于 FT-E2E-06。使用全新 ASCII 前缀 K、同一逻辑库和池，按附录 F 的可写命令启动挂载并核实 MNT。以下命令按顺序在操作端执行；每条保存原请求和证据。在新的本地取证目录运行，禁用 Python 优化模式。每次先核对 .transfer 中的 curl 退出码，再核 HTTP 状态。完整 GET 用 cmp 核长度与正文，HEAD 不按正文计数。传输异常立即停止，保留响应头、已收正文和退出码，结果未知先核原操作。按操作时间、路径和可用的请求 ID 关联上传及文件变更回执、服务日志与各阶段 stat。V1～V3 是内容阶段名，逻辑版本取 version，不用介质 generation 或 ETag 代替。
 
 ```bash
 (
@@ -433,6 +444,14 @@ REMOTE="$DIR/object.bin"
 DEST="$DIR/renamed.bin"
 OBJ="$BASE$REMOTE"
 NEW_OBJ="$BASE$DEST"
+expect_http(){
+  local expected=$1 tag=$2 result rc
+  shift 2
+  result=$(req "$tag" "$@") && rc=0 || rc=$?
+  printf 'curl=%s http_bytes=%s\n' "$rc" "$result" > "$tag.transfer" || return 1
+  (( rc == 0 )) || return "$rc"
+  [[ $result == "$expected "* ]] || return 1
+}
 etag(){ awk 'tolower($1)=="etag:" {sub(/\r$/,"",$2); print $2}' "$1"; }
 tv -p "$P" fdb --logical-library "${LL:?}" fs prepare "$DIR" --namespace "$NS" \
   --change '{"kind":"create-directory"}' --request e2e-parent
@@ -442,19 +461,19 @@ tv -p "$P" fdb --logical-library "$LL" prepare "$V1" "$REMOTE" --request e2e-v1
 ctl fdb upload e2e-v1
 ctl fdb status e2e-v1 --details | tee e2e-v1.receipt
 snapshot v1 "$REMOTE" "$V1"
-[[ $(req e2e-head-v1 -I "$OBJ") == 200\ * ]] || exit 1
+expect_http 200 e2e-head-v1 -I "$OBJ" || exit 1
 OLDTAG=$(etag e2e-head-v1.headers)
 test -n "$OLDTAG"
 SUM=$(sha256sum "$V2" | cut -d' ' -f1)
-[[ $(req e2e-v2 -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $SUM" -T "$V2" "$OBJ") == 200\ * ]] || exit 1
-[[ $(req e2e-get-v2 "$OBJ") == 200\ * ]] || exit 1
+expect_http 200 e2e-v2 -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $SUM" -T "$V2" "$OBJ" || exit 1
+expect_http 200 e2e-get-v2 "$OBJ" || exit 1
 cmp "$V2" e2e-get-v2.body || exit 1
 snapshot v2 "$REMOTE" "$V2"
 TAG_V2=$(etag e2e-get-v2.headers)
 test -n "$TAG_V2"
 test "$TAG_V2" != "$OLDTAG"
 STALE_SUM=$(sha256sum "$V1" | cut -d' ' -f1)
-[[ $(req e2e-stale -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $STALE_SUM" -T "$V1" "$OBJ") == 412\ * ]] || exit 1
+expect_http 412 e2e-stale -H "If-Match: $OLDTAG" -H "x-amz-content-sha256: $STALE_SUM" -T "$V1" "$OBJ" || exit 1
 snapshot stale "$REMOTE" "$V2"
 python3 - "$MNT$REMOTE" "$MNT$DEST" "$V2" > e2e-handle.log <<'PY'
 import os
@@ -482,16 +501,16 @@ PY
 snapshot v3 "$DEST" e2e-v3.expected
 missing old "$REMOTE"
 tv -p "$P" fdb --logical-library "$LL" get "$DEST" e2e-v3.native
-[[ $(req e2e-get-v3 "$NEW_OBJ") == 200\ * ]] || exit 1
+expect_http 200 e2e-get-v3 "$NEW_OBJ" || exit 1
 cmp e2e-v3.expected e2e-v3.native && cmp e2e-v3.native e2e-get-v3.body || exit 1
 sha256sum e2e-v3.expected e2e-v3.native e2e-get-v3.body "$MNT$DEST"
-[[ $(req e2e-old -I "$OBJ") == 404\ * ]] || exit 1
+expect_http 404 e2e-old -I "$OBJ" || exit 1
 ETAG=$(etag e2e-get-v3.headers)
 test -n "$ETAG"
 test "$ETAG" != "$TAG_V2"
-[[ $(req e2e-delete -H "If-Match: $ETAG" -X DELETE "$NEW_OBJ") == 204\ * ]] || exit 1
-[[ $(req e2e-deleted -I "$NEW_OBJ") == 404\ * ]] || exit 1
-[[ $(req e2e-old-final -I "$OBJ") == 404\ * ]] || exit 1
+expect_http 204 e2e-delete -H "If-Match: $ETAG" -X DELETE "$NEW_OBJ" || exit 1
+expect_http 404 e2e-deleted -I "$NEW_OBJ" || exit 1
+expect_http 404 e2e-old-final -I "$OBJ" || exit 1
 missing old-final "$REMOTE"
 missing deleted "$DEST"
 mountpoint -q "$MNT"

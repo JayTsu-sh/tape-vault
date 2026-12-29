@@ -191,10 +191,15 @@ def run(root, case, label, endpoint, bucket, timeout, write=False, source=None):
     length = size // count
     if parent:
         require(source and not write and re.fullmatch(r"[a-zA-Z0-9_-]+", source), "请指定来源轮次")
-        prev = load(root / f"{parent}-{source}" / "result.json")
+        origin = root / f"{parent}-{source}"
+        prev = load(origin / "result.json")
         require(matches_source(prev, case=parent, label=source, endpoint=endpoint,
                                bucket=bucket, size=size, sha256=manifest["sha256"]),
                 "写入来源不匹配")
+        original_plan = load(origin / "plan.json")
+        require(all(original_plan[k] == prev[k] for k in
+                    ("case", "label", "endpoint", "bucket", "size", "sha256")), "来源计划不符")
+        check_objects(origin, original_plan, prev, manifest)
         require(shutil.disk_usage(root).free > size, "下载空间不足")
     else:
         require(write and not source, "写入需要 --allow-write，且不能指定来源")
@@ -240,13 +245,68 @@ def run(root, case, label, endpoint, bucket, timeout, write=False, source=None):
     print(folder, round(result["client_mib_s"], 2), "MiB/s，客户端采样完成，待核对设备及业务证据")
 
 
+def check_objects(folder, plan, result, manifest):
+    case = plan["case"]
+    _, objects, parent = CASES[case]
+    ranged = case == "R-03"
+    count = 16 if ranged else objects
+    jobs, workers = plan["jobs"], result["workers"]
+    require(isinstance(jobs, list) and isinstance(workers, list)
+            and len(jobs) == len(workers) == count, "请求或响应数量不符")
+    if count > 1:
+        parts = manifest["parts"]
+        require(isinstance(parts, list) and len(parts) == count and
+                all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in parts),
+                "分段摘要清单无效")
+    length = plan["size"] // count
+    paths = set()
+    for i, (job, worker) in enumerate(zip(jobs, workers)):
+        path, tag = worker["path"], worker["etag"]
+        require(isinstance(path, str) and path.startswith("/"+plan["bucket"]+"/")
+                and isinstance(tag, str) and tag.strip() and "error" not in worker,
+                f"对象 {i} 路径、版本或响应无效")
+        paths.add(path)
+        expected = dict(index=i, case=case, endpoint=plan["endpoint"], path=path,
+                        offset=i*length, length=length,
+                        sha256=parts[i] if count > 1 else plan["sha256"])
+        for record in (job, worker):
+            require(all(type(record[k]) is type(v) and record[k] == v
+                        for k, v in expected.items()), f"对象 {i} 计划或响应错配")
+        require(job["etag"] == (tag if parent else None)
+                and worker["status"] == (206 if ranged else 200)
+                and load(folder / f"worker-{i:02}.json") == worker,
+                f"对象 {i} 版本或原始响应不符")
+        if ranged:
+            span = f"bytes {i*length}-{(i+1)*length-1}/{plan['size']}"
+            require(worker["content_range"] == span, f"区间 {i} 未准确覆盖")
+    require(len(paths) == objects, "对象路径重复或区间跨对象")
+
+
+def check_windows(proof):
+    for key in ("device", "business"):
+        if key in proof:
+            begin, end = proof[key]
+            require(type(begin) is int and type(end) is int and 0 <= begin < end,
+                    "证据时间戳无效")
+    if "device" in proof and "business" in proof:
+        clock = proof.get("clock")
+        require(clock in ("same", "aligned"), "双窗口须注明同一时基或已校时")
+        error = proof.get("error_ns", 0 if clock == "same" else None)
+        require(type(error) is int and error >= 0 and (clock == "aligned" or error == 0),
+                "校时误差无效")
+        start, end = proof["business"]
+        first, last = proof["device"]
+        require(start <= first + error and last <= end + error, "设备传输超出业务窗口")
+
+
 def read_round(folder, case, label):
     identity = ("case", "label", "source", "endpoint", "bucket", "size", "sha256")
     plan = load(folder / "plan.json")
     require(plan["case"] == case and plan["label"] == label, "计划与目录不符")
     require(all(isinstance(plan[k], str) and plan[k].strip()
                 for k in ("endpoint", "bucket", "sha256")), "计划字段无效")
-    check_dataset(load(folder.parent / "manifest.json"), case, plan["size"], plan["sha256"])
+    manifest = load(folder.parent / "manifest.json")
+    check_dataset(manifest, case, plan["size"], plan["sha256"])
     require(isinstance(plan["source"], str) and re.fullmatch(r"[a-zA-Z0-9_-]+", plan["source"])
             if CASES[case][2] else plan["source"] is None, "来源轮次无效")
     result = folder / "result.json"
@@ -258,6 +318,7 @@ def read_round(folder, case, label):
     require(type(r["ok"]) is bool, "结果状态无效")
     r.pop("proof", None)
     if r["ok"]:
+        check_objects(folder, plan, r, manifest)
         rate = r["client_mib_s"]
         require(type(rate) in (float, int) and math.isfinite(rate) and rate > 0
                 and type(r["overlap"]) is bool, "客户端指标无效")
@@ -268,11 +329,7 @@ def read_round(folder, case, label):
                     and isinstance(proof.get("reference"), str) and proof["reference"].strip(),
                     "证据未确认")
             require("device" in proof or "business" in proof, "缺少计时窗口")
-            for key in ("device", "business"):
-                if key in proof:
-                    begin, end = proof[key]
-                    require(type(begin) is int and type(end) is int and 0 <= begin < end,
-                            "证据时间戳无效")
+            check_windows(proof)
             r["proof"] = proof
     return r
 
@@ -299,6 +356,13 @@ def report(root):
         if not matches_source(source, case=parent, label=r["source"], endpoint=r["endpoint"],
                               bucket=r["bucket"], size=r["size"], sha256=r["sha256"]):
             r.update(ok=False, problem=f"异常样本 {folder.name} · 写入来源不匹配")
+            continue
+        written = source["workers"]
+        for i, read in enumerate(r["workers"]):
+            original = written[0 if r["case"] == "R-03" else i]
+            if (read["path"], read["etag"]) != (original["path"], original["etag"]):
+                r.update(ok=False, problem=f"异常样本 {folder.name} · 对象 {i} 与原写入不符")
+                break
     verified = {(BASE_READ[r["case"]], r["source"], r["endpoint"], r["bucket"],
                  r["size"], r["sha256"])
                 for _, r in samples if r["ok"] and r["case"] in BASE_READ}

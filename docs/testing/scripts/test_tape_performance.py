@@ -56,6 +56,7 @@ class Handler(BaseHTTPRequestHandler):
 
 DIGEST = "a" * 64
 DATASET_SIZE = 2048 * perf.MIB
+PARTS = [f"{i:064x}" for i in range(16)]
 
 
 def round_fixture(root, case, label, *, source=None, size=DATASET_SIZE, sha256=DIGEST):
@@ -63,8 +64,24 @@ def round_fixture(root, case, label, *, source=None, size=DATASET_SIZE, sha256=D
     folder.mkdir()
     row = dict(case=case, label=label, source=source, endpoint="localhost", bucket="test",
                sha256=sha256, size=size, ok=True, overlap=True, client_mib_s=1)
-    perf.save(folder / "plan.json", row)
-    perf.save(folder / "result.json", row)
+    parent = perf.CASES[case][2]
+    count = 1 if case.endswith("01") else 16
+    jobs, workers = [], []
+    for i in range(count):
+        part = 0 if case == "R-03" else i
+        length = size // count
+        job = dict(index=i, case=case, endpoint=row["endpoint"], offset=i*length,
+                   length=length, sha256=sha256 if count == 1 else PARTS[i],
+                   path=f"/test/{parent or case}-{source or label}-{part}",
+                   etag='"v1"' if parent else None)
+        worker = dict(job, etag='"v1"', status=200)
+        if case == "R-03":
+            worker.update(status=206, content_range=f"bytes {i*length}-{(i+1)*length-1}/{size}")
+        jobs.append(job)
+        workers.append(worker)
+        (folder / f"worker-{i:02}.json").write_text(json.dumps(worker), encoding="utf8")
+    perf.save(folder / "plan.json", dict(row, jobs=jobs))
+    perf.save(folder / "result.json", dict(row, workers=workers))
     return folder
 
 
@@ -75,7 +92,7 @@ class TestIO(unittest.TestCase):
         proof = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST, parts=PARTS))
             round_fixture(root, "W-02", "01")
             round_fixture(root, "R-02", "01", source="01")
             perf.save(root/"W-02-01"/"evidence.json", proof)
@@ -117,7 +134,7 @@ class TestIO(unittest.TestCase):
     def test_ratio_requires_matched_rounds(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST, parts=PARTS))
             for case, elapsed in (("R-01", 9), ("R-02", 10)):
                 for label in ["warmup", "01", "02", "03", "04", "05"]:
                     round_fixture(root, perf.BASE_READ[case], label)
@@ -145,7 +162,7 @@ class TestIO(unittest.TestCase):
     def test_report_rejects_mismatched_dataset_and_origin(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST, parts=PARTS))
             for label in ("01", "02", "03", "04", "05"):
                 round_fixture(root, "W-01", label)
                 base = round_fixture(root, "R-01", label, source=label)
@@ -162,6 +179,55 @@ class TestIO(unittest.TestCase):
             self.assertNotIn("business_ratio", stats["R-02"])
             self.assertIn("business_mib_s", stats["R-01"])
 
+    def test_object_binding_and_range_coverage(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            perf.save(root/"manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST, parts=PARTS))
+            for case in ("W-01", "W-02"):
+                round_fixture(root, case, "01")
+            for case, field, value in [
+                    ("R-01", "path", "/test/other"), ("R-02", "etag", '"v2"'),
+                    ("R-02", "path", "/test/W-02-01-1"), ("R-02", "index", 1),
+                    ("R-02", "length", 1), ("R-02", "sha256", DIGEST),
+                    ("R-03", "offset", 1), ("R-03", "path", "/test/other"),
+                    ("R-03", "content_range", "bytes 1-2/3"), ("R-03", "etag", '"new"')]:
+                label = field + str(value == "/test/other")
+                folder = round_fixture(root, case, label, source="01")
+                # Even a matching read plan and response must agree with the write.
+                for name, key in [("plan", "jobs"), ("result", "workers")]:
+                    path = folder/(name+".json")
+                    doc = perf.load(path)
+                    item = doc[key][0]
+                    item[field] = value
+                    perf.save(path, doc, replace=True)
+                perf.save(folder/"worker-00.json", item, replace=True)
+            folder = round_fixture(root, "R-02", "missing", source="01")
+            (folder/"worker-15.json").unlink()
+            perf.report(root)
+            summary = perf.load(root/"summary.json")
+            for case in ("R-01","R-02","R-03"):
+                self.assertEqual(len(summary[case]["invalid"]), summary[case]["rounds"])
+            self.assertEqual((root/"samples.csv").read_text("utf-8-sig").count("待完整读回"), 2)
+
+    def test_window_order_and_clock_error(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            perf.save(root/"manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST, parts=PARTS))
+            round_fixture(root, "W-01", "01")
+            for i, fields in enumerate([
+                    dict(device=[0,20], business=[0,10], clock="same"),
+                    dict(device=[0,10], business=[1,10], clock="same"),
+                    dict(device=[0,11], business=[0,10], clock="aligned", error_ns=1),
+                    dict(device=[0,12], business=[0,10], clock="aligned", error_ns=1),
+                    dict(device=[0,10], business=[0,10]), dict(device=[1,10]),
+                    dict(device=[0,10], business=[0,10], clock="aligned", error_ns=-1)]):
+                f = round_fixture(root, "R-01", str(i), source="01")
+                perf.save(f/"evidence.json", dict(confirmed=True, reference="trace", **fields))
+            perf.report(root)
+            stats = perf.load(root/"summary.json")["R-01"]
+            self.assertEqual(stats["invalid"], ["0","1","3","4","6"])
+            self.assertNotIn("business_mib_s", stats)
+
     def test_atomic_interruption_and_exclusive_create(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.json"
@@ -177,7 +243,7 @@ class TestIO(unittest.TestCase):
     def test_invalid_round_is_kept(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST))
+            perf.save(root / "manifest.json", dict(size=DATASET_SIZE, sha256=DIGEST, parts=PARTS))
             for label in ("01","02","03","04","05","06"):
                 round_fixture(root, "W-01", label)
                 folder = round_fixture(root, "R-01", label, source=label)
@@ -227,7 +293,7 @@ class TestIO(unittest.TestCase):
                 for case in ("R-01", "R-02", "R-03"):
                     sample(case, source="01")
                 perf.save(root / "R-01-01" / "evidence.json",
-                          dict(confirmed=True, reference="loopback", device=[0, 10**9],
+                          dict(confirmed=True, reference="loopback", clock="same", device=[0, 10**9],
                                business=[0, 2*10**9]))
                 perf.report(root)
                 summary = perf.load(root / "summary.json")

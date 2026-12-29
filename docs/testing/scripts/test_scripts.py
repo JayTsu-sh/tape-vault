@@ -1,5 +1,9 @@
 """Offline regression checks for the catalog and planner."""
 import re
+import shutil
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 from unittest.mock import patch
 import check_cli
@@ -144,6 +148,68 @@ class Tests(unittest.TestCase):
         fault = (ROOT/'operations/fault-injection.md').read_text(encoding='utf8')
         self.assertIn('hardware.md#handoff', fault)
         self.assertNotIn('library release --namespace', fault)
+
+    def test_directional_handoff_and_move_recovery(self):
+        card = (ROOT/'operations/hardware.md').read_text(encoding='utf8')
+        outbound = card.split('**Tape Vault → EE**')[1].split('**EE → Tape Vault**')[0]
+        for term in ('不提前卸载', '同一 release UUID', '逐卷原位 DP/IP Full', '全部封存后才释放 PR'):
+            self.assertIn(term, outbound)
+        self.assertIn('由 EE 完成必要的 Full、卸载', card)
+        self.assertNotIn('MOVE_REQ 为新的批次请求目录', card)
+        self.assertIn('MOVE_REQ="$WORK/move-batch.json"', card)
+        self.assertIn('tape move --management-domain "${DOMAIN:?}" --request "$MOVE_REQ" --async', card)
+        self.assertIn('不带条码恢复', self.by['HA-IE-10'].fields['步骤 2'])
+
+    def test_journey_transfer_failure_stops_before_mutation(self):
+        card = (ROOT/'operations/hardware.md').read_text(encoding='utf8')
+        journey = card.split('<a id="same-file-journey"></a>')[1].split('\n### D')[0]
+        self.assertNotIn('[[ $(req ', journey)
+        calls = re.findall(r'^expect_http .*$', journey, re.M)
+        self.assertEqual(len(calls), 9)
+        self.assertTrue(all(c.endswith(' || exit 1') for c in calls))
+        get = next(c for c in calls if 'e2e-get-v2' in c)
+        req = re.search(r'^req\(\).*$', card, re.M)[0]
+        guard = re.search(r'^expect_http\(\)\{.*?^\}', journey, re.M | re.S)[0]
+        git_bash = Path('C:/Program Files/Git/bin/bash.exe')
+        bash = str(git_bash) if git_bash.exists() else shutil.which('bash')
+        if not bash or not shutil.which('curl'):
+            self.skipTest('回环验证需要 bash 和 curl')
+
+        class Reply(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == '/disconnect':
+                    return
+                if self.path == '/timeout':
+                    threading.Event().wait(1)
+                    return
+                self.send_response(404 if self.path == '/wrong' else 200)
+                self.send_header('Content-Length', '5' if self.path == '/short' else '4')
+                self.end_headers()
+                self.wfile.write(b'abcd')
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Reply) as server, TemporaryDirectory() as tmp:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for mode, code in [('short',18), ('disconnect',52), ('timeout',28),
+                                   ('wrong',0), ('ok',0)]:
+                    prefix = ('set -eu\ncurl(){ command curl -q --noproxy "*" --max-time 0.5 "$@"; }'
+                              f'\nOBJ=http://127.0.0.1:{server.server_port}/{mode}')
+                    # Run only the documented GET. A marker substitutes for all later mutations.
+                    script = '\n'.join([prefix, req, guard, get, 'echo continued'])
+                    capture = Path(tmp)/'e2e-get-v2.transfer'
+                    capture.unlink(missing_ok=True)
+                    run = subprocess.run([bash, '--noprofile', '--norc'], input=script.encode(),
+                                         cwd=tmp, capture_output=True, timeout=15)
+                    self.assertEqual(run.returncode == 0, mode == 'ok', (mode,run.stderr))
+                    self.assertEqual(b'continued' in run.stdout, mode == 'ok')
+                    self.assertIn(f'curl={code} ', capture.read_text())
+                    if mode == 'short':
+                        self.assertEqual((Path(tmp)/'e2e-get-v2.body').read_bytes(), b'abcd')
+            finally:
+                server.shutdown()
 
     def test_catalog(self):
         self.assertEqual(validate()[2], [])
