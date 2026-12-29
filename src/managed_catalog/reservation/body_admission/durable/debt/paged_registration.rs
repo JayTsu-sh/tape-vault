@@ -438,15 +438,25 @@ pub(super) async fn stage(
             .run(|tr, _| async move {
                 set_retry_budget(&tr)?;
                 let result = async {
-                    super::super::super::require_exact_group_at(&tr, admissions).await?;
-                    evidence.require_registration_at(&tr).await?;
-                    plan.require_guard_at(&tr, leader).await?;
-                    if tr.get(&barrier_key(leader), false).await?.is_some() {
+                    let barrier_key = barrier_key(leader);
+                    let seal_key = member_seal_key(leader, ordinal);
+                    // Overlap only non-snapshot reads of this original transaction.
+                    let (group, current, guard, barrier, saved, seal) = tokio::join!(
+                        super::super::super::require_exact_group_at(&tr, admissions),
+                        evidence.require_registration_at(&tr),
+                        plan.require_guard_at(&tr, leader),
+                        tr.get(&barrier_key, false),
+                        read_page(&tr, prefix, None, MAX_MEMBER_PAGES + 1, false),
+                        tr.get(&seal_key, false),
+                    );
+                    group?;
+                    current?;
+                    guard?;
+                    if barrier?.is_some() {
                         return Err(CatalogError::Incomplete);
                     }
-                    let saved = read_page(&tr, prefix, None, MAX_MEMBER_PAGES + 1, false).await?;
-                    let seal_key = member_seal_key(leader, ordinal);
-                    let seal = tr.get(&seal_key, false).await?;
+                    let saved = saved?;
+                    let seal = seal?;
                     if saved.next.is_some() {
                         return Err(CatalogError::Corrupt("分页正文原成员暂存页不同"));
                     }
@@ -641,10 +651,16 @@ pub(in super::super) async fn resume(
             .run(|tr, _| async move {
                 set_retry_budget(&tr)?;
                 let result = async {
-                    super::super::super::require_exact_group_at(&tr, admissions).await?;
-                    plan.require_guard_at(&tr, leader).await?;
-                    plan.require_barrier_at(&tr, leader).await?;
-                    let member = Member::load_at(&tr, plan, leader, ordinal, admission).await?;
+                    let (group, guard, barrier, member) = tokio::join!(
+                        super::super::super::require_exact_group_at(&tr, admissions),
+                        plan.require_guard_at(&tr, leader),
+                        plan.require_barrier_at(&tr, leader),
+                        Member::load_at(&tr, plan, leader, ordinal, admission),
+                    );
+                    group?;
+                    guard?;
+                    barrier?;
+                    let member = member?;
                     member
                         .evidence
                         .require_recovered_registration_at(&tr, route, epoch, reservation)

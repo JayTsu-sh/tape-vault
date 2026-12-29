@@ -1551,32 +1551,20 @@ impl Worker {
         let _activity = permit
             .begin_device_activity(active.claim.round)
             .map_err(lost)?;
-        let head = control
+        let (head, file_limit, file_count) = control
             .catalog
-            .active_loaded_volume_head(&control.serial, &barcode, control.route, epoch)
+            .loaded_write_group_inputs(
+                &control.serial,
+                &barcode,
+                control.route,
+                epoch,
+                owner.volume,
+                pool,
+            )
             .await
             .map_err(catalog)
             .map_err(lost)?
-            .filter(|head| {
-                head.volume_id == owner.volume
-                    && head.pool_id == pool
-                    && head.online
-                    && !head.blacklisted
-            })
-            .ok_or_else(|| ReadError::Busy("写驱目标卷当前不可追加".into()))?;
-        let policy = control
-            .catalog
-            .active_pool_for_route(&control.serial, control.route, pool)
-            .await
-            .map_err(catalog)
-            .map_err(lost)?
-            .ok_or_else(|| ReadError::Busy("写入池不存在".into()))?;
-        let file_count = control
-            .catalog
-            .active_volume_file_count(&control.serial, control.route, epoch, owner.volume)
-            .await
-            .map_err(catalog)
-            .map_err(lost)?;
+            .ok_or_else(|| ReadError::Busy("写驱目标卷或写入池当前不可追加".into()))?;
         #[cfg(feature = "fdb")]
         let admitted_count = active
             .deferred_session
@@ -1584,7 +1572,7 @@ impl Worker {
             .map_or(file_count, |session| session.staged_file_count());
         #[cfg(not(feature = "fdb"))]
         let admitted_count = file_count;
-        let slots = policy.file_limit.saturating_sub(admitted_count);
+        let slots = file_limit.saturating_sub(admitted_count);
         #[cfg(feature = "fdb")]
         let mut paged_selected = false;
         // Legacy explicit preconstructed cohorts are used by the fault and
@@ -2044,7 +2032,33 @@ impl Worker {
                             head.index.generation
                         );
                     }),
-                    None => LtfsVolume::mount(&checked),
+                    None => {
+                        if let Some(scope) = active
+                            .write_qualification
+                            .as_mut()
+                            .filter(|s| s.initial_available())
+                        {
+                            let owner = active
+                                .owner
+                                .as_ref()
+                                .ok_or_else(|| ReadError::Lost("首次追加缺少已装卷".into()))?;
+                            let mount = control
+                                .catalog
+                                .current_recall_mount(&control.serial, control.route, owner)
+                                .await
+                                .map_err(catalog_guard)?;
+                            let _pin = active
+                                .device
+                                .pin_guarded_lane(active.device.guarded_handle_id())
+                                .map_err(lost)?;
+                            let label = scope
+                                .take_mount_label(&active.device, owner, epoch, mount)
+                                .map_err(lost)?;
+                            LtfsVolume::mount_after_verified_read(&checked, label)
+                        } else {
+                            LtfsVolume::mount(&checked)
+                        }
+                    }
                 }
                 .map_err(lost)?
             };
@@ -2740,6 +2754,18 @@ async fn assert_paged_publication(
 }
 
 #[cfg(all(test, feature = "fdb"))]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AutomaticPaged {
+    Ready(u8),
+    Scale(u8),
+    Retirement(u8),
+    Http,
+    QueuedHttp,
+    NativeShort,
+    S3ShortRetry,
+}
+
+#[cfg(all(test, feature = "fdb"))]
 pub(crate) async fn fixture_paged_worker_cohort(
     control: DeviceCatalog,
     owner: DriveReadOwner,
@@ -2760,7 +2786,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     sg_epoch: bool,
     read_hop: Option<ReadHopFixture>,
     ip_catchup_fault: bool,
-    automatic_members: Option<u8>,
+    automatic: Option<AutomaticPaged>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
     alternate: Option<(DriveReadOwner, u64)>,
@@ -2779,8 +2805,10 @@ pub(crate) async fn fixture_paged_worker_cohort(
     };
     let trace = raw.fixture_command_log_handle();
     let faults = raw.fixture_fault_handle();
-    let scale = matches!(automatic_members, Some(16 | 17 | 32 | 64));
-    if common_fault || prior_ip_debt || scale {
+    use AutomaticPaged::*;
+    let scale = matches!(automatic, Some(Scale(_) | Retirement(_)));
+    let qualified_short_put = matches!(automatic, Some(NativeShort | S3ShortRetry));
+    if common_fault || prior_ip_debt || scale || qualified_short_put {
         raw.start_timing(Instant::now());
     }
     let timing = raw.fixture_timing_handle();
@@ -2832,7 +2860,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         .observed_active_volume_index(&serial, owner.volume)
         .await
         .unwrap();
-    if matches!(automatic_members, Some(253 | 254)) {
+    if qualified_short_put {
         let label = read_label_only(&active.device).unwrap();
         let evidence = crate::managed_catalog::PhysicalWriteEvidence {
             report_sha256: "ab".repeat(32),
@@ -2855,6 +2883,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             })
             .await
             .unwrap();
+        timing.lock().unwrap().as_mut().unwrap().1.clear();
         assert_eq!(
             worker
                 .claim_writer(&mut active, &permit, owner.claim.round, owner.volume)
@@ -2863,38 +2892,54 @@ pub(crate) async fn fixture_paged_worker_cohort(
             epoch
         );
     }
-    if matches!(automatic_members, Some(0 | 253 | 254 | u8::MAX)) {
-        Box::pin(fixture_qualified_route_http(
-            worker,
-            active,
-            permit,
-            library,
-            owner,
-            epoch,
-            pool,
-            barcode,
-            base,
-            trace,
-            true,
-            automatic_members == Some(u8::MAX),
-            match automatic_members {
-                Some(253) => Some(false),
-                Some(254) => Some(true),
-                _ => None,
-            },
-        ))
-        .await;
-        return;
-    }
+    let member_count = match automatic {
+        None if paged => 17u8,
+        None => 16u8,
+        Some(Ready(count) | Scale(count) | Retirement(count)) => count,
+        Some(http) => {
+            Box::pin(fixture_qualified_route_http(
+                worker,
+                active,
+                permit,
+                library,
+                owner,
+                epoch,
+                pool,
+                barcode,
+                base,
+                trace,
+                true,
+                http == QueuedHttp,
+                match http {
+                    S3ShortRetry => Some(false),
+                    NativeShort => Some(true),
+                    _ => None,
+                },
+            ))
+            .await;
+            if qualified_short_put {
+                let (_, commands) = timing.lock().unwrap().take().unwrap();
+                let labels = commands
+                    .iter()
+                    .take_while(|entry| entry.cdb[0] != opcode::WRITE_6)
+                    .filter(|entry| entry.cdb == crate::scsi::cdb::locate_16(0, 2, true, false))
+                    .count();
+                assert_eq!(
+                    labels, 1,
+                    "qualification and first PUT share one verified label"
+                );
+            }
+            return;
+        }
+    };
     let mut payloads = Vec::new();
     let mut originals = Vec::new();
     let mut producers = Vec::new();
-    let member_count = automatic_members.unwrap_or(if paged { 17u8 } else { 16u8 });
     // The 64-member debug run can span multiple simulated leases. Renew
     // only at completed phase boundaries. Permission::renew atomically
     // rejects a closed or expired round, including a race with expiry.
     let renew_scale_permit = || {
-        if automatic_members == Some(64) {
+        if matches!(automatic, Some(Retirement(_))) {
             assert!(permit.allows(owner.claim.round, Phase::Serving));
             assert!(permit.renew(
                 owner.claim.round,
@@ -2929,7 +2974,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .await
             .unwrap();
         let request = intent.request();
-        if scheduled && (automatic_members.is_none() || index == 0 && member_count > 1) {
+        if scheduled && (automatic.is_none() || index == 0 && member_count > 1) {
             let metadata = crate::ltfs::volume::FileMetadata::replacement(if index == 0 {
                 vec![crate::ltfs::index::Xattr {
                     key: "tapers.s3.headers".into(),
@@ -2949,6 +2994,14 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     // Acquire real receive credits lazily. Refill only the windows released by
     // the previous group, keeping the same drive, queue and guarded session.
+    // Model one burst. Refilling receive credits after a slow simulated
+    // group must not change the arrival span of the original requests.
+    let burst = scale.then(Instant::now);
+    let receive_budget = if scale {
+        permit_duration
+    } else {
+        Duration::from_secs(60)
+    };
     let mut ready = originals
         .iter()
         .zip(payloads)
@@ -2972,7 +3025,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                             sender,
                             size as u64,
                             digest,
-                            Duration::from_secs(60),
+                            receive_budget,
                         )
                         .await
                         .unwrap();
@@ -2990,8 +3043,8 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 request: request.clone(),
                 queue: WriteArrival {
                     independent: true,
-                    parent_plan_free: scheduled && automatic_members.is_none(),
-                    at: Instant::now(),
+                    parent_plan_free: scheduled && automatic.is_none(),
+                    at: burst.unwrap_or_else(Instant::now),
                 },
                 body,
                 reply: mpsc::channel().0,
@@ -4702,7 +4755,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     }
     for (request, size, byte) in originals {
         if scheduled
-            && ((byte == 0 && (automatic_members.is_none() || member_count > 1))
+            && ((byte == 0 && (automatic.is_none() || member_count > 1))
                 || (range_group && byte == later_byte)
                 || (shared_group && matches!(byte, 0x31..=0x33 | 0x55))
                 || (shared_group && range_group && byte == 0x61))

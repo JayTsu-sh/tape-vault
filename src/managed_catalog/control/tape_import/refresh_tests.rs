@@ -1,5 +1,6 @@
 use super::tests::{fixture, start_target, target_entries};
 use super::*;
+use crate::daemon::drive::AutomaticPaged;
 use crate::ltfs::index::{DirectoryNode, Extent, FileNode, LtfsIndex};
 use crate::managed_catalog::DriveAppendBoundary::{Confirmed, Mounted};
 
@@ -3270,49 +3271,49 @@ fn common_typed_many_group_worker_recovers_partial_retirement() {
 #[test]
 #[ignore = "isolated FDB and guarded worker; native/S3 compatible singleton starts paged session"]
 fn paged_automatic_native_singleton_then_range() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(1));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Ready(1)));
 }
 
 #[test]
 #[ignore = "isolated FDB; next public S3 PUT arrives during the first native WRITE"]
 fn paged_automatic_http_queues_behind_open_original() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(u8::MAX));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::QueuedHttp));
 }
 
 #[test]
 #[ignore = "isolated FDB and actual HTTP native/S3 through clean qualified actor"]
 fn paged_automatic_native_http_starts_clean_session() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(0));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Http));
 }
 
 #[test]
 #[ignore = "isolated FDB actual native slow short body, then aligned S3 continuation"]
 fn paged_automatic_native_short_http_starts_clean_session() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(254));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::NativeShort));
 }
 
 #[test]
 #[ignore = "isolated FDB actual S3 exact retry of a slow short body, then aligned native continuation"]
 fn paged_automatic_s3_short_retry_starts_clean_session() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(253));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::S3ShortRetry));
 }
 
 #[test]
 #[ignore = "isolated FDB and guarded worker; one v9 group at the ordinary group limit"]
 fn paged_automatic_sixteen_ready_members() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(16));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Scale(16)));
 }
 
 #[test]
 #[ignore = "isolated FDB and guarded worker; one full v9 group"]
 fn paged_automatic_seventeen_ready_members() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(17));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Scale(17)));
 }
 
 #[test]
 #[ignore = "isolated FDB and guarded worker; repeated full groups and interrupted retirement"]
 fn paged_automatic_sixty_four_recovers_partial_retirement() {
-    run_body_fixture(BodyCase::PagedAutomaticRetirement(64));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Retirement(64)));
 }
 
 #[test]
@@ -3330,13 +3331,13 @@ fn paged_group_reserves_exactly_sixty_four_gib() {
 #[test]
 #[ignore = "isolated FDB and guarded worker; consecutive bounded v9 groups"]
 fn paged_automatic_thirty_two_ready_members() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(32));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Scale(32)));
 }
 
 #[test]
 #[ignore = "isolated FDB and guarded worker; adaptive native/S3 ready prefix"]
 fn paged_automatic_mixed_ready_prefix_then_range() {
-    run_body_fixture(BodyCase::PagedAutomaticFixed(3));
+    run_body_fixture(BodyCase::PagedAutomatic(AutomaticPaged::Ready(3)));
 }
 
 #[test]
@@ -3463,9 +3464,8 @@ enum BodyCase {
     PagedSharedRangeRecovery,
     PagedSharedPending,
     PagedQualifiedRoute,
-    PagedAutomaticFixed(u8),
+    PagedAutomatic(AutomaticPaged),
     PagedGroupCapacity(u64),
-    PagedAutomaticRetirement(u8),
     WorkerCopy(usize, usize),
     WorkerLabel(usize, u32),
     CapacitySelection,
@@ -3717,12 +3717,9 @@ async fn run_body_execution(case: BodyCase) {
     );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
     let ip_catchup_fault = matches!(case, BodyCase::PagedSharedIpCatchupFault);
-    let automatic_members = if let BodyCase::PagedAutomaticFixed(count)
-    | BodyCase::PagedAutomaticRetirement(count) = case
-    {
-        Some(count)
-    } else {
-        None
+    let automatic = match case {
+        BodyCase::PagedAutomatic(scenario) => Some(scenario),
+        _ => None,
     };
     let bad_layout = matches!(case, BodyCase::PagedIpLayoutConflict);
     let bad_ip = bad_layout || matches!(case, BodyCase::PagedIpConflict);
@@ -3743,9 +3740,10 @@ async fn run_body_execution(case: BodyCase) {
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
         | BodyCase::PagedSharedAfterIpDebtSg
-        | BodyCase::PagedAutomaticFixed(_)
         | BodyCase::PagedQualifiedRoute => BodyCase::paged_range_cohort(false),
-        BodyCase::PagedAutomaticRetirement(_) => BodyCase::paged_range_cohort(true),
+        BodyCase::PagedAutomatic(scenario) => {
+            BodyCase::paged_range_cohort(matches!(scenario, AutomaticPaged::Retirement(_)))
+        }
         BodyCase::PagedSharedTypedRecovery => {
             BodyCase::PagedWorkerCohort(true, true, false, true, 0, true, false)
         }
@@ -3912,14 +3910,15 @@ async fn run_body_execution(case: BodyCase) {
         };
         let library = if routing_alternate {
             SimLibrary::with_serials(&serial, vec![drive.clone(), alternate_drive.clone()], 2, 1)
-        } else if matches!(automatic_members, Some(253 | 254))
-            || matches!(
-                case,
-                BodyCase::CapacitySwap(..)
-                    | BodyCase::PagedDirectoryColdRecall
-                    | BodyCase::WorkerSharedPacked(..)
-            )
-        {
+        } else if matches!(
+            automatic,
+            Some(AutomaticPaged::NativeShort | AutomaticPaged::S3ShortRetry)
+        ) || matches!(
+            case,
+            BodyCase::CapacitySwap(..)
+                | BodyCase::PagedDirectoryColdRecall
+                | BodyCase::WorkerSharedPacked(..)
+        ) {
             SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1)
         } else {
             SimLibrary::new(1, 2, 1)
@@ -5408,7 +5407,7 @@ async fn run_body_execution(case: BodyCase) {
                 sg_epoch,
                 read_hop,
                 ip_catchup_fault,
-                automatic_members,
+                automatic,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
                 alternate_writer,

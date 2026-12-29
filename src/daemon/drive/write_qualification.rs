@@ -42,6 +42,18 @@ fn require_qualification_completion(cdb: &[u8], result: &ScsiResult) -> Result<(
     Ok(())
 }
 
+/// Only a physical read in this pinned observation can replace a mount READ.
+/// Older labels remain usable solely for the original qualification check.
+struct ObservedLabel {
+    label: crate::ltfs::label::LtfsLabel,
+    fresh: Option<LabelReadEvidence>,
+}
+
+struct LabelReadEvidence {
+    medium: Option<[u8; 32]>,
+    epoch: Option<u64>,
+}
+
 fn observe_qualification<'a>(
     device: &'a GuardedTransport,
     qualification: &PhysicalWriteScope,
@@ -49,7 +61,7 @@ fn observe_qualification<'a>(
     witnessed_label: impl FnOnce() -> Option<crate::ltfs::label::LtfsLabel>,
     allow_cold_label: bool,
 ) -> Result<(
-    Option<crate::ltfs::label::LtfsLabel>,
+    Option<ObservedLabel>,
     crate::scsi::transport::GuardedLaneScope<'a>,
 )> {
     // Establish a fresh local lane before the independent identity/label
@@ -96,9 +108,17 @@ fn observe_qualification<'a>(
             None
         };
         if label.is_some() || !allow_cold_label {
-            Ok(label)
+            Ok(label.map(|label| ObservedLabel { label, fresh: None }))
         } else {
-            read_label_only(&checked).map(Some)
+            let medium = device.medium_change_token();
+            let label = read_label_only(&checked)?;
+            Ok(Some(ObservedLabel {
+                label,
+                fresh: Some(LabelReadEvidence {
+                    medium,
+                    epoch: device.session_epoch(),
+                }),
+            }))
         }
     })();
     let label = match observation {
@@ -115,6 +135,12 @@ fn observe_qualification<'a>(
         }
     };
     checked.verify_proof()?;
+    if let Some(evidence) = label.as_ref().and_then(|o| o.fresh.as_ref())
+        && (evidence.medium != device.medium_change_token()
+            || evidence.epoch != device.session_epoch())
+    {
+        return Err(TapeError::ReadIntegrity("资格卷标读取期间介质或会话改变"));
+    }
     if device.guarded_handle_id() != handle {
         return Err(TapeError::ReadIntegrity("物理写入资格原执行通道已改变"));
     }
@@ -153,7 +179,16 @@ fn qualification_mismatch(
     None
 }
 
+/// Single use. Never advance this observation to a later body epoch.
+struct QualifiedMountLabel {
+    label: crate::ltfs::label::LtfsLabel,
+    mount: Option<RecallMount>,
+    medium: Option<[u8; 32]>,
+    execution: (u64, usize),
+}
+
 pub(super) struct WriteQualificationScope {
+    initial: Option<Box<QualifiedMountLabel>>,
     owner: DriveReadOwner,
     epoch: u64,
     handle: Option<uuid::Uuid>,
@@ -169,7 +204,36 @@ impl WriteQualificationScope {
             && (self.record.is_none() || self.session_epoch == device.session_epoch())
     }
 
+    pub(super) fn initial_available(&self) -> bool {
+        self.initial.is_some()
+    }
+
+    pub(super) fn take_mount_label(
+        &mut self,
+        device: &GuardedTransport,
+        owner: &DriveReadOwner,
+        epoch: u64,
+        mount: Option<RecallMount>,
+    ) -> Result<crate::ltfs::label::LtfsLabel> {
+        let initial = self
+            .initial
+            .take()
+            .ok_or(TapeError::ReadIntegrity("首次追加缺少已核验卷标"))?;
+        if !self.current(owner, epoch, device)
+            || initial.mount != mount
+            || Some(initial.execution) != device.execution_guard()
+            || initial.medium != crate::scsi::transport::shared_medium_evidence(device)?
+        {
+            return Err(TapeError::ReadIntegrity(
+                "首次追加前原卷标的装载或设备证明已改变",
+            ));
+        }
+        verify_identity(device, mount)?;
+        Ok(initial.label)
+    }
+
     pub(super) fn advance_known_group(&mut self, device: &GuardedTransport) {
+        self.initial = None;
         if self.handle == device.guarded_handle_id() {
             self.session_epoch = device.session_epoch();
         }
@@ -268,6 +332,7 @@ impl Worker {
             (paged, shared, record)
         };
         let mut record = record;
+        let mut initial = None;
         let mut pinned_scope = None;
         if let Some(qualification) = &mut record {
             let mount = control
@@ -284,7 +349,7 @@ impl Worker {
             // The qualification is one bracketed observation. Revalidate
             // the original writer, loaded mount and PR before and after
             // every identity/label CDB, invalidating the observation on UA.
-            let (label, scope) = observe_qualification(
+            let (observed, scope) = observe_qualification(
                 &active.device,
                 qualification,
                 || {
@@ -339,24 +404,37 @@ impl Worker {
                 active.pending_deferred_volume.is_none(),
             )?;
             pinned_scope = Some(scope);
+            let label = observed.as_ref().map(|o| &o.label);
             #[cfg(feature = "hardware-fault-tests")]
             if qualification.format_time.is_empty()
-                && let Some(label) = &label
+                && let Some(label) = label
             {
                 // Only the explicit lab candidate can omit formatTime. The
                 // durable production record validator rejects an empty time.
                 qualification.format_time = label.format_time.clone();
                 qualification.validate().map_err(catalog)?;
             }
-            if let Some(reason) =
-                qualification_mismatch(qualification, label.as_ref(), &active.device)
-            {
+            if let Some(reason) = qualification_mismatch(qualification, label, &active.device) {
                 log::warn!(
                     "驱动器 {} 卷 {} 的物理写入资格与当前执行通道不匹配：{reason}",
                     owner.drive,
                     owner.volume
                 );
                 record = None;
+            } else if let (
+                Some(ObservedLabel {
+                    label,
+                    fresh: Some(read),
+                }),
+                Some(execution),
+            ) = (observed, active.device.execution_guard())
+            {
+                initial = Some(Box::new(QualifiedMountLabel {
+                    label,
+                    mount,
+                    medium: read.medium,
+                    execution,
+                }));
             }
         }
         if let Some(qualification) = &record {
@@ -374,6 +452,7 @@ impl Worker {
         active.paged_continuation_qualified = record.is_some() && paged;
         active.shared_records_qualified = record.is_some() && paged && shared;
         active.write_qualification = Some(WriteQualificationScope {
+            initial,
             owner: owner.clone(),
             epoch,
             handle: active.device.guarded_handle_id(),
@@ -507,11 +586,11 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(scope.matches_label(label.as_ref().unwrap()));
-        assert_eq!(
-            qualification_mismatch(&scope, label.as_ref(), &device),
-            None
-        );
+        let observation = label.unwrap();
+        let original_read = observation.fresh.unwrap();
+        let label = observation.label;
+        assert!(scope.matches_label(&label));
+        assert_eq!(qualification_mismatch(&scope, Some(&label), &device), None);
         assert!(
             sibling
                 .execute_no_data(&cdb::test_unit_ready(), 1000)
@@ -519,6 +598,76 @@ mod tests {
         );
         drop(pinned);
         assert_ne!(device.guarded_handle_id(), Some(original));
+
+        let (prior, pin) = observe_qualification(
+            &device,
+            &scope,
+            || reservation::verify_holder_without_ua_retry(&device, key),
+            || Some(label.clone()),
+            true,
+        )
+        .unwrap();
+        assert!(
+            prior.unwrap().fresh.is_none(),
+            "a prior label cannot replace a new mount read"
+        );
+        drop(pin);
+
+        let owner = DriveReadOwner {
+            drive: scope.drive_serial.clone(),
+            claim: DeviceClaim { node: 1, round: 1 },
+            volume: label.volume_uuid,
+        };
+        let fresh_scope = || WriteQualificationScope {
+            initial: Some(Box::new(QualifiedMountLabel {
+                label: label.clone(),
+                mount: None,
+                medium: original_read.medium,
+                execution: device.execution_guard().unwrap(),
+            })),
+            owner: owner.clone(),
+            epoch: 7,
+            handle: device.guarded_handle_id(),
+            session_epoch: device.session_epoch(),
+            record: Some(scope.clone()),
+        };
+        let mut once = fresh_scope();
+        let start = trace.lock().unwrap().len();
+        once.take_mount_label(&device, &owner, 7, None).unwrap();
+        assert!(once.take_mount_label(&device, &owner, 7, None).is_err());
+        let changed_mount = RecallMount {
+            address: 1,
+            identity: None,
+            volume: owner.volume,
+        };
+        assert!(
+            fresh_scope()
+                .take_mount_label(&device, &owner, 7, Some(changed_mount))
+                .is_err()
+        );
+        assert!(
+            fresh_scope()
+                .take_mount_label(&device, &owner, 8, None)
+                .is_err()
+        );
+        let mut stale = fresh_scope();
+        stale.session_epoch = None;
+        assert!(stale.take_mount_label(&device, &owner, 7, None).is_err());
+        // Isolate a stale dispatcher from a medium change.
+        let mut stale_lane = fresh_scope();
+        stale_lane.handle = Some(uuid::Uuid::new_v4());
+        assert_eq!(original_read.medium, device.medium_change_token());
+        assert!(
+            stale_lane
+                .take_mount_label(&device, &owner, 7, None)
+                .is_err()
+        );
+        let mut changed = fresh_scope();
+        library.set_drive_source_address(0, None);
+        assert_ne!(original_read.medium, device.medium_change_token());
+        assert!(changed.take_mount_label(&device, &owner, 7, None).is_err());
+        assert_eq!(trace.lock().unwrap().len(), start);
+        let mut interrupted = fresh_scope();
 
         // An unindexed tail cannot be repositioned even to obtain a fresh
         // label. An observation after another dispatcher must discard the old
@@ -529,6 +678,11 @@ mod tests {
             .require_good()
             .unwrap();
         assert!(device.guarded_handle_id().is_none());
+        assert!(
+            interrupted
+                .take_mount_label(&device, &owner, 7, None)
+                .is_err()
+        );
         let before = trace.lock().unwrap().len();
         let (label, pinned) = observe_qualification(
             &device,

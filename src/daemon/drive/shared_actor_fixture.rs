@@ -351,25 +351,18 @@ pub(crate) async fn fixture_queued_shared_actor(
                             "paged_fixed": true,
                             "shared_records": true,
                         });
-                        for (field, stale) in [
+                        let stale_scopes = [
                             ("format_time", ""),
                             ("format_time", "different-format"),
                             ("firmware", "0002"),
                             ("drive_serial", "other-drive"),
                             ("volume_uuid", "00000000-0000-0000-0000-000000000001"),
-                        ] {
+                        ]
+                        .map(|(field, stale)| {
                             let mut other = candidate.clone();
                             other["scope"][field] = stale.into();
-                            write_qualification::TEST_VALIDATION_SCOPE
-                                .replace(Some(other.to_string().into()));
-                            assert_eq!(claim(&mut active).unwrap(), epoch);
-                            assert!(
-                                active.paged_continuation_qualified
-                                    && !active.shared_records_qualified,
-                                "{field}"
-                            );
-                            active.clear_write_qualification();
-                        }
+                            other.to_string()
+                        });
                         // A broken global trial cannot revoke an independently
                         // reviewed grant or confer a new one.
                         let mut invalid_flags = candidate.clone();
@@ -379,12 +372,12 @@ pub(crate) async fn fixture_queued_shared_actor(
                         let mut unknown_profile = candidate.clone();
                         unknown_profile["scope"]["drive_serial"] = "other-drive".into();
                         unknown_profile["scope"]["profile"] = "unknown".into();
-                        for invalid in [
+                        for invalid in stale_scopes.into_iter().chain([
                             unknown_profile.to_string(),
                             other_flags.to_string(),
                             invalid_flags.to_string(),
                             "{".to_owned(),
-                        ] {
+                        ]) {
                             write_qualification::TEST_VALIDATION_SCOPE
                                 .replace(Some(invalid.into()));
                             assert_eq!(claim(&mut active).unwrap(), epoch);
