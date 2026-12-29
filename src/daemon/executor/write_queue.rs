@@ -919,6 +919,18 @@ impl AdaptiveQueue {
             <= TARGET
     }
 
+    // Fixed paging cannot include the small file. Budget both the fixed
+    // group and the following small group's own barrier and publication.
+    fn fits_before_small(&self, arrival: Instant, fixed_bytes: u64) -> bool {
+        arrival
+            .elapsed()
+            .saturating_add(self.cost(fixed_bytes, false))
+            .saturating_add(self.tail(false))
+            .saturating_add(self.cost(SMALL, true))
+            .saturating_add(self.tail(true))
+            <= TARGET
+    }
+
     pub(in crate::daemon) fn select_initial(
         &mut self,
         first: QueuedWrite,
@@ -1131,7 +1143,30 @@ impl<'a> RollingWriteQueue<'a> {
         self.state.fill(self.receiver, self.drive);
         let mut seen = vec![&first.request];
         let mut total = first.request.expected_size;
+        // Bound the arrival span, not the time spent qualifying the drive
+        // or checking metadata. Both previews see the same original arrivals,
+        // even when independent HTTP producers enqueue out of timestamp order.
         let mut oldest = first.queue.at;
+        let mut newest = first.queue.at;
+        // The fixed prefix contains no small files, but a FIFO-only small
+        // request behind it cannot yield to the front in select_initial.
+        let waiting_small = self
+            .state
+            .prefix
+            .iter()
+            .filter_map(|message| match message {
+                ExecRequest::WriteLoadedDrive {
+                    round,
+                    epoch,
+                    intent,
+                    queue,
+                    ..
+                } if (*round, *epoch) == self.drive && intent.expected_size <= SMALL => {
+                    Some(queue.at)
+                }
+                _ => None,
+            })
+            .min();
         // The leader already owns the next execution slot, so it can prime
         // a streaming source as usual. Do not wait for any follower.
         let followers = if self.state.yielded.is_empty() {
@@ -1144,25 +1179,39 @@ impl<'a> RollingWriteQueue<'a> {
                 break;
             };
             if !eligible_body(request, body, arrival)
-                || !body.ready_for(request.expected_size)
-                || body.needs_more_range_input(request.expected_size)
                 || !eligible(request)
                 || request.parent != first.request.parent
                 || !compatible_requests(&seen, request)
             {
+                log::debug!("分页封组 后继不相容 files={}", seen.len());
+                break;
+            }
+            if !body.ready_for(request.expected_size)
+                || body.needs_more_range_input(request.expected_size)
+            {
+                log::debug!("分页封组 后继供数不足 files={}", seen.len());
                 break;
             }
             let Some(next_total) = total.checked_add(request.expected_size) else {
                 break;
             };
             oldest = oldest.min(arrival.at);
-            if oldest.elapsed() >= self.policy.max_wait
-                || next_total
-                    > self
-                        .policy
-                        .max_bytes
-                        .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
+            newest = newest.max(arrival.at);
+            if newest.duration_since(oldest) >= self.policy.max_wait {
+                log::debug!("分页封组 到达时间跨度已达上限 files={}", seen.len());
+                break;
+            }
+            if next_total
+                > self
+                    .policy
+                    .max_bytes
+                    .min(crate::managed_catalog::MAX_DEFERRED_GROUP_BYTES)
             {
+                log::debug!("分页封组 正文字节上限 files={}", seen.len());
+                break;
+            }
+            if waiting_small.is_some_and(|at| !self.state.fits_before_small(at, next_total)) {
+                log::debug!("分页封组 排队小文件等待预算 files={}", seen.len());
                 break;
             }
             total = next_total;
@@ -1179,14 +1228,23 @@ impl<'a> RollingWriteQueue<'a> {
         expected: &[ActiveFileRequest],
         eligible: impl Fn(&ActiveFileRequest) -> bool,
     ) -> bool {
-        if expected.is_empty()
-            || !self
-                .preview_ready_paged(writes, slots, eligible)
-                .is_some_and(|actual| actual.starts_with(expected))
-        {
+        let Some(current) = self.preview_ready_paged(writes, slots, eligible) else {
+            return false;
+        };
+        // Preflight can outlive a follower's eligibility or a small file's
+        // slack. Keep only the prefix checked in both snapshots, in order.
+        let count = current.len().min(expected.len());
+        if count == 0 || current[..count] != expected[..count] {
             return false;
         }
-        for _ in 1..expected.len() {
+        log::debug!(
+            "分页选组 files={} preflight={} leader_wait_ms={} buffered={}",
+            count,
+            expected.len(),
+            writes[0].queue.at.elapsed().as_millis(),
+            self.state.prefix.len(),
+        );
+        for _ in 1..count {
             writes.push(
                 self.state
                     .pop_front()
@@ -1530,21 +1588,141 @@ mod tests {
     }
 
     #[cfg(feature = "fdb")]
+    fn supply_paged(sender: &DirectSender) {
+        futures_executor::block_on(async {
+            for _ in 0..QUEUED_RECORDS {
+                sender.send_record(vec![9; RECORD]).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "fdb")]
+    fn ready_paged(
+        windows: &Arc<Semaphore>,
+        template: Option<&ActiveFileRequest>,
+        at: Instant,
+    ) -> (QueuedWrite, DirectSender) {
+        let mut write = queued(template, 8 << 20);
+        let (body, sender) =
+            WriteBody::stream_with_window(UploadWindow::acquire_from(windows, 0).unwrap());
+        supply_paged(&sender);
+        write.queue.at = at;
+        write.body = body;
+        (write, sender)
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paged_recheck_keeps_the_leader_when_a_small_file_arrives_during_preflight() {
+        let (tx, rx) = channel();
+        let windows = Arc::new(Semaphore::new(2 * DIRECT_WINDOW_CREDITS));
+        let start = Instant::now() - Duration::from_secs(79);
+        let (mut first, _first) = ready_paged(&windows, None, start);
+        first.queue.parent_plan_free = false;
+        let (second, _second) = ready_paged(&windows, Some(&first.request), start);
+        let small = queued(Some(&first.request), SMALL);
+        let second_id = second.request.operation_id;
+        enqueue(&tx, second);
+
+        let mut state = AdaptiveQueue::default();
+        let first = state.select_initial(first, &rx, DRIVE, |_| true);
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+        let mut writes = vec![first];
+        let expected = rolling.preview_ready_paged(&writes, 17, |_| true).unwrap();
+        assert_eq!(expected.len(), 2);
+        // Even a fresh small file needs a separate group and barrier.
+        enqueue(&tx, small);
+        assert!(rolling.take_ready_paged(&mut writes, 17, &expected, |_| true));
+        assert_eq!(writes.len(), 1);
+        assert_eq!(state.prefix.len(), 2);
+        assert_eq!(
+            queued_request(state.pop_front().unwrap())
+                .unwrap()
+                .request
+                .operation_id,
+            second_id
+        );
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paged_prefix_can_expand_with_two_fast_tails_but_protects_an_overdue_small_file() {
+        for (age, count) in [(Duration::ZERO, 2), (TARGET, 1)] {
+            let windows = Arc::new(Semaphore::new(2 * DIRECT_WINDOW_CREDITS));
+            let now = Instant::now();
+            let (first, _first) = ready_paged(&windows, None, now);
+            let (second, _second) = ready_paged(&windows, Some(&first.request), now);
+            let mut small = queued(Some(&first.request), SMALL);
+            small.queue.at = now - age;
+            let (tx, rx) = channel();
+            enqueue(&tx, second);
+            enqueue(&tx, small);
+            let mut state = AdaptiveQueue::default();
+            for _ in 0..3 {
+                for small_only in [false, true] {
+                    state.observe(
+                        SMALL,
+                        small_only,
+                        Duration::from_millis(10),
+                        Duration::from_millis(200),
+                    );
+                }
+            }
+            let mut rolling =
+                RollingWriteQueue::new(&rx, &mut state, BatchPolicy::default(), DRIVE);
+            assert_eq!(
+                rolling
+                    .preview_ready_paged(&[first], 17, |_| true)
+                    .unwrap()
+                    .len(),
+                count
+            );
+        }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paged_ready_prefix_survives_qualification_but_excludes_late_arrivals() {
+        let (tx, rx) = channel();
+        let windows = Arc::new(Semaphore::new(3 * DIRECT_WINDOW_CREDITS));
+        let policy = BatchPolicy::default();
+        // TD8 label qualification can take 79 s before the first preview.
+        let start = Instant::now() - Duration::from_secs(79);
+        let (first, _first) = ready_paged(&windows, None, start);
+        let (second, _second) = ready_paged(
+            &windows,
+            Some(&first.request),
+            start + Duration::from_millis(1),
+        );
+        let (late, _late) = ready_paged(&windows, Some(&first.request), start + policy.max_wait);
+        let expected = [first.request.clone(), second.request.clone()];
+        let late_id = late.request.operation_id;
+        enqueue(&tx, second);
+        enqueue(&tx, late);
+        let mut writes = vec![first];
+        let mut state = AdaptiveQueue::default();
+        let mut rolling = RollingWriteQueue::new(&rx, &mut state, policy, DRIVE);
+        assert_eq!(
+            rolling
+                .preview_ready_paged(&writes, 17, |_| true)
+                .as_deref(),
+            Some(expected.as_slice())
+        );
+        assert!(rolling.take_ready_paged(&mut writes, 17, &expected, |_| true));
+        assert_eq!(writes.len(), 2);
+        let next = queued_request(state.pop_front().unwrap()).unwrap();
+        assert_eq!(next.request.operation_id, late_id);
+    }
+
+    #[cfg(feature = "fdb")]
     #[test]
     fn paged_preview_leaves_unready_or_ineligible_prefix_unconsumed() {
         let windows = Arc::new(Semaphore::new(17 * DIRECT_WINDOW_CREDITS));
         let ready =
             || WriteBody::stream_with_window(UploadWindow::acquire_from(&windows, 0).unwrap());
-        let supply = |sender: &DirectSender| {
-            futures_executor::block_on(async {
-                for _ in 0..QUEUED_RECORDS {
-                    sender.send_record(vec![9; RECORD]).await.unwrap();
-                }
-            });
-        };
         let mut first = queued(None, 8 << 20);
         let (body, sender) = ready();
-        supply(&sender);
+        supply_paged(&sender);
         first.body = body;
         let mut senders = vec![sender];
         let mut expected = vec![first.request.clone()];
@@ -1553,7 +1731,7 @@ mod tests {
             let mut candidate = queued(Some(&first.request), 8 << 20);
             let (body, sender) = ready();
             if ordinal < 16 {
-                supply(&sender);
+                supply_paged(&sender);
             }
             candidate.body = body;
             expected.push(candidate.request.clone());
@@ -1572,7 +1750,7 @@ mod tests {
             rolling.preview_ready_paged(&writes, 1, |_| true),
             Some(expected[..1].to_vec())
         );
-        supply(&senders[16]);
+        supply_paged(&senders[16]);
         assert_eq!(
             rolling.preview_ready_paged(&writes, 16, |_| true),
             Some(expected[..16].to_vec())
