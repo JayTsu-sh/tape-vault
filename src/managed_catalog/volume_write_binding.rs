@@ -890,7 +890,12 @@ async fn check_volume_owner(
                     None => routing::require_expected_active_namespace(tr, serial, None).await,
                 }
             },
-            control::management::handoff::drive::allow_inflight(tr, ns, serial),
+            control::management::handoff::drive::allow_writer_inflight(
+                tr,
+                ns,
+                serial,
+                execution.then_some(volume)
+            ),
             control::management::moves::require_drive_readable_at(tr, ns, serial),
             check_loaded(tr, ns, serial, &loaded_owner),
             isolation,
@@ -2002,6 +2007,30 @@ impl ManagedCatalog {
         volume_has_writer(&tr, ns, volume).await
     }
 
+    pub(crate) async fn require_maintenance_writer(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<()> {
+        let tr = self.db.create_trx()?;
+        let ns =
+            require_deferred_checkpoint_writer_at(&tr, serial, route, epoch, volume, reservation)
+                .await?;
+        require_execution_at(&tr, ns, volume, epoch).await?;
+        control::management::handoff::drive::require_unsealed(&tr, ns, serial).await?;
+        if !control::management::handoff::drive::release_checkpoint_scoped_at(
+            &tr, ns, serial, volume,
+        )
+        .await?
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn require_volume_writer(
         &self,
         serial: &str,
@@ -2009,11 +2038,9 @@ impl ManagedCatalog {
         epoch: u64,
         volume: Uuid,
     ) -> Result<()> {
-        if !is_drive_epoch(epoch) {
-            return Err(CatalogError::OwnerFenced);
-        }
         let tr = self.db.create_trx()?;
-        let ns = require_for_route(&tr, serial, route, epoch, volume).await?;
-        require_execution_at(&tr, ns, volume, epoch).await
+        require_write_execution_for_route(&tr, serial, route, epoch, volume)
+            .await
+            .map(|_| ())
     }
 }

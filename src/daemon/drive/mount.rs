@@ -214,6 +214,44 @@ impl Worker {
         Ok(())
     }
 
+    /// On a cold boundary the head must match in both directions, including
+    /// the IP back pointer and directory. A generation number is insufficient.
+    pub(super) fn verify_unload_pair(
+        &self,
+        device: &dyn ScsiTransport,
+        expected: crate::managed_catalog::ActiveIndexIdentity,
+    ) -> Result<()> {
+        let label = crate::ltfs::volume::read_label_pair(device)?;
+        if expected.incremental || label.volume_uuid != expected.volume_uuid {
+            return Err(unavailable("卸载前缺少对应卷的完整 DP 索引"));
+        }
+        let mut budget = crate::ltfs::recovery::RecoveryBudget::default();
+        budget.max_index_bytes = budget
+            .max_index_bytes
+            .min(usize::try_from(self.control.storage.index_bytes).unwrap_or(usize::MAX));
+        budget.index_scratch.directory = self.files.spool_dir().to_owned();
+        budget.index_scratch.max_bytes = self.control.storage.index_bytes;
+        budget.index_scratch.headroom_bytes = self.control.storage.headroom_bytes;
+        let proof = crate::ltfs::recovery::verify_dp_ip_head_with_evidence(
+            &TapeDrive::new(device),
+            &label,
+            crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: expected.volume_uuid,
+                generation: expected.generation,
+                location: expected.location,
+                sha256: expected.sha256,
+                incremental: false,
+            },
+            &budget,
+        )?;
+        if proof.full_dp_eod != Some(proof.dp_eod)
+            || proof.ip_generation != Some(expected.generation)
+        {
+            return Err(unavailable("卸载前实物 IP 未追平当前完整索引"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn verify_unload_source(
         &self,
         active: &mut ActiveDrive,
@@ -251,10 +289,45 @@ impl Worker {
                     .map(Some),
                 Some(_) => Err(unavailable("写驱尚未恢复原会话")),
                 None => {
-                    if read_label_only(&active.device)?.volume_uuid != volume {
-                        return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
+                    let (index, settled) = self
+                        .control
+                        .catalog
+                        .reader_unload_boundary(&self.control.serial, volume)
+                        .await
+                        .map_err(catalog)?;
+                    let owner = active
+                        .owner
+                        .as_ref()
+                        .ok_or_else(|| unavailable("卸载原卷会话已变化"))?;
+                    let _activity = permit.begin_device_activity(active.claim.round)?;
+                    let device = &active.device;
+                    let checked =
+                        crate::daemon::executor::operation_guard::Guard::new_bracketed_read(
+                            device,
+                            || {
+                                futures_executor::block_on(
+                                    self.control.catalog.require_drive_read_owner(
+                                        &self.control.serial,
+                                        self.control.route,
+                                        owner,
+                                    ),
+                                )
+                                .map_err(catalog)?;
+                                reservation::verify_holder_without_ua_retry(
+                                    device,
+                                    owner.claim.reservation(),
+                                )
+                            },
+                        );
+                    if settled {
+                        if read_label_only(&checked)?.volume_uuid != volume {
+                            return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
+                        }
+                    } else {
+                        self.verify_unload_pair(&checked, index)?;
                     }
-                    Ok(None)
+                    checked.verify_proof()?;
+                    Ok(Some(index))
                 }
             }
         }

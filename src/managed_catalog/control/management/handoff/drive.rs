@@ -90,10 +90,33 @@ pub(in crate::managed_catalog) async fn allow_inflight(
     ns: Uuid,
     serial: &str,
 ) -> Result<bool> {
+    allow_writer_inflight(tr, ns, serial, None).await
+}
+
+/// Old body recovery may finish while the robot is still building its
+/// inventory. Once there is a sealed maintenance plan all writer guards,
+/// including takeover and nested paged recovery, require its live scope.
+pub(in crate::managed_catalog) async fn allow_writer_inflight(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Option<Uuid>,
+) -> Result<bool> {
     Ok(match read_at(tr, ns, serial, None).await? {
         None => true,
         Some(row) if row.phase == LibraryHandoffPhase::Online => true,
         Some(row) if row.phase == LibraryHandoffPhase::Releasing => {
+            if let Some(volume) = volume
+                && tr
+                    .get(&active_volume::deferred_maintenance_key(volume), false)
+                    .await?
+                    .is_some()
+            {
+                require_unsealed(tr, ns, serial).await?;
+                if !release_checkpoint_scoped_at(tr, ns, serial, volume).await? {
+                    return Ok(false);
+                }
+            }
             routing::drive_mode_at(tr, serial).await?
         }
         _ => false,

@@ -662,6 +662,7 @@ impl ManagedCatalog {
                             volume_write_binding::require_deferred_release_at(&tr, ns, volume)
                                 .await?;
                         }
+                        unload::prepare_at(&tr, serial, volume, operation, index).await?;
                         record.drive_unload = Some(DriveUnload {
                             command,
                             original: claim,
@@ -693,6 +694,7 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         operation: Uuid,
         command: Uuid,
+        evidence: UnloadEvidence,
     ) -> Result<()> {
         self.db
             .run(|tr, _| async move {
@@ -711,6 +713,15 @@ impl ManagedCatalog {
                                     && import.request().operation() == operation
                             })
                             .ok_or(CatalogError::OwnerFenced)?;
+                        if unload.observed.is_none() {
+                            let volume = record
+                                .plan
+                                .eviction
+                                .as_ref()
+                                .ok_or(CatalogError::Incomplete)?
+                                .volume;
+                            unload::confirm_at(&tr, volume, operation, evidence).await?;
+                        }
                         unload.observed = Some(claim);
                         tr.set(&key(&import), &bytes(&record)?);
                         Ok(())

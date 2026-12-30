@@ -1,5 +1,6 @@
 //! The source drive unthreads a cartridge under its own permit and PR.
 use super::*;
+use crate::managed_catalog::UnloadEvidence;
 use crate::managed_catalog::{
     MovePhase, RejectedUnload, UnloadAdmission, UnloadAdmissionOutcome, UnloadHold,
 };
@@ -88,6 +89,10 @@ impl Worker {
         {
             return Ok(true);
         }
+        // Consume the local nomination before any fallible recheck. Only an
+        // explicit wait for the changer may grant it back. In particular a
+        // late medium-change notification leaves observation-only recovery.
+        active.move_command = None;
         let _activity = permit.begin_device_activity(claim.round)?;
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         if let Err(error) = verify_identity(&active.device, work.recall_mount) {
@@ -173,6 +178,7 @@ impl Worker {
                         claim,
                         operation,
                         Ok(Some(generation)),
+                        UnloadEvidence::Observed,
                     )
                     .await
                     .map_err(catalog)?;
@@ -208,6 +214,7 @@ impl Worker {
                         claim,
                         operation,
                         verify_after(active),
+                        UnloadEvidence::Observed,
                     )
                     .await
                     .map_err(catalog)?;
@@ -291,7 +298,6 @@ impl Worker {
                 }
             };
         }
-        active.move_command = Some((operation, command));
         let unload_started = std::time::Instant::now();
         let outcome = if work.phase == MovePhase::Unloading
             && owns_prepared_intent
@@ -319,12 +325,16 @@ impl Worker {
         if matches!(outcome, UnloadAdmissionOutcome::Pending) {
             // Keep the proposed command while the changer verifies this
             // exact request. A new owner must propose its own command.
-            if work.phase != MovePhase::Prepared || !work.requires_preflight {
-                active.move_command = None;
+            if work.phase == MovePhase::Prepared && work.requires_preflight {
+                active.move_command = Some((operation, command));
             }
             return Ok(true);
         }
 
+        #[cfg(all(test, feature = "fdb"))]
+        if let Some(interrupt) = active.before_unload_dispatch.take() {
+            interrupt();
+        }
         if let Some(binding) = &work.drive_return {
             let dispatch = work.phase == MovePhase::Unloading && work.nominated == Some(command);
             let refused = work.refused
@@ -385,7 +395,10 @@ impl Worker {
                     .await
                 {
                     Ok(UnloadAdmissionOutcome::Accepted) => {}
-                    Ok(_) => return Ok(true),
+                    Ok(_) => {
+                        active.move_command = Some((operation, command));
+                        return Ok(true);
+                    }
                     Err(error)
                         if matches!(
                             error.domain(),
@@ -510,7 +523,15 @@ impl Worker {
             detail.truncate(detail.floor_char_boundary(2048));
             control
                 .catalog
-                .record_drive_unload(serial, route, &self.drive, claim, operation, Err(&detail))
+                .record_drive_unload(
+                    serial,
+                    route,
+                    &self.drive,
+                    claim,
+                    operation,
+                    Err(&detail),
+                    UnloadEvidence::Observed,
+                )
                 .await
                 .map_err(catalog)?;
             return Ok(true);
@@ -524,6 +545,11 @@ impl Worker {
                 claim,
                 operation,
                 verify_after(active),
+                if already_unthreaded {
+                    UnloadEvidence::Observed
+                } else {
+                    UnloadEvidence::CommandGood
+                },
             )
             .await
             .map_err(catalog)?;

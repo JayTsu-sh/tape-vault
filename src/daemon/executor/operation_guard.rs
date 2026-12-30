@@ -595,6 +595,34 @@ mod tests {
 
     #[cfg(feature = "fdb")]
     #[test]
+    fn unload_final_holder_read_cannot_retry_across_medium_change() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimLibrary};
+        use crate::scsi::{cdb, reservation};
+        let library = SimLibrary::new(1, 1, 1);
+        let device = library.drive(0);
+        let key = reservation::ReservationKey(42);
+        reservation::fence(&device, key).unwrap();
+        let checked = Guard::new_bracketed_read(&device, || {
+            reservation::verify_holder_without_ua_retry(&device, key)
+        });
+        checked.verify_proof().unwrap();
+        device.inject(Fault {
+            opcode: cdb::opcode::PERSISTENT_RESERVE_IN,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        assert!(checked.verify_proof().is_err());
+        reservation::verify_holder(&device, key).unwrap();
+        assert!(checked.verify_proof().is_err());
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
     fn deferred_checkpoint_verifies_one_holder_snapshot_and_still_guards_raw_pr() {
         use crate::daemon::executor::monitor::Tracked;
         use crate::daemon::permission::{GuardedTransport, Permission, Phase};

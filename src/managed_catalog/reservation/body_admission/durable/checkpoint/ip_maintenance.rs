@@ -419,6 +419,14 @@ struct Context {
     origin: Option<StrictOrigin>,
 }
 
+/// Inventory fencing can postpone work. It cannot turn a recorded debt
+/// into a clean volume for the caller of a mandatory checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeRequirement {
+    Probe,
+    Required,
+}
+
 async fn context_at(
     tr: &Transaction,
     serial: &str,
@@ -426,6 +434,27 @@ async fn context_at(
     epoch: u64,
     volume: Uuid,
     reservation: ReservationKey,
+) -> Result<Option<Context>> {
+    scoped_context_at(
+        tr,
+        serial,
+        route,
+        epoch,
+        volume,
+        reservation,
+        ScopeRequirement::Required,
+    )
+    .await
+}
+
+async fn scoped_context_at(
+    tr: &Transaction,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    volume: Uuid,
+    reservation: ReservationKey,
+    scope: ScopeRequirement,
 ) -> Result<Option<Context>> {
     let namespace = volume_write_binding::require_deferred_checkpoint_writer_at(
         tr,
@@ -451,7 +480,10 @@ async fn context_at(
     )
     .await?
     {
-        return Ok(None);
+        return match scope {
+            ScopeRequirement::Probe => Ok(None),
+            ScopeRequirement::Required => Err(CatalogError::PoolBusy),
+        };
     }
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
@@ -666,9 +698,18 @@ struct MaintenanceRequest<'a> {
     context: &'a Context,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MaintenancePurpose {
+    Idle,
+    Forced,
+    // A forced operation first had to recover an older DP-only plan.
+    CatchUp(ActiveIndexIdentity),
+}
+
 /// In-memory result of one settlement. Never reconstructed from FDB.
 pub(crate) struct MaintenanceCompletion {
     pub(crate) index: ActiveIndexIdentity,
+    dp_only: bool,
     pub(crate) unload_end: Option<crate::ltfs::volume::VerifiedUnloadEnd>,
 }
 
@@ -676,6 +717,7 @@ impl MaintenanceCompletion {
     fn index_only(index: ActiveIndexIdentity) -> Self {
         Self {
             index,
+            dp_only: false,
             unload_end: None,
         }
     }
@@ -768,6 +810,30 @@ impl ManagedCatalog {
         Ok(Some(volume))
     }
 
+    /// Recovery may run before the changer has sealed inventory. It must
+    /// restore its own writer without starting out-of-scope maintenance.
+    pub(crate) async fn writer_ip_recovery_ready(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume: Uuid,
+        reservation: ReservationKey,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        Ok(scoped_context_at(
+            &tr,
+            serial,
+            route,
+            epoch,
+            volume,
+            reservation,
+            ScopeRequirement::Probe,
+        )
+        .await?
+        .is_some())
+    }
+
     pub(crate) async fn deferred_ip_maintenance_due(
         &self,
         serial: &str,
@@ -800,7 +866,13 @@ impl ManagedCatalog {
         routine_ip: bool,
     ) -> Result<bool> {
         let tr = self.db.create_trx()?;
-        let Some(context) = context_at(&tr, serial, route, epoch, volume, reservation).await?
+        let scope = if force {
+            ScopeRequirement::Required
+        } else {
+            ScopeRequirement::Probe
+        };
+        let Some(context) =
+            scoped_context_at(&tr, serial, route, epoch, volume, reservation, scope).await?
         else {
             return Ok(false);
         };
@@ -876,21 +948,22 @@ impl ManagedCatalog {
                 volume_id,
                 reservation,
                 device,
-                true,
+                MaintenancePurpose::Forced,
                 &mut admit,
                 chrono::Utc::now(),
                 None,
                 None,
             )
             .await?;
-        if result.is_some()
-            && self
-                .deferred_ip_maintenance_due(serial, route, epoch, volume_id, reservation, true)
-                .await
-                .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?
-        {
-            // Only the last successful maintenance turn may supply a position.
-            return self
+        let Some(mut completed) = result else {
+            return Ok(None);
+        };
+        let target = completed.index;
+        // Finish exactly the original plan. A recovered DP-only plan is
+        // the sole reason for a second turn. Never follow a new writer.
+        if completed.dp_only {
+            drop(completed);
+            completed = self
                 .checkpoint_deferred_maintenance_inner(
                     serial,
                     route,
@@ -898,15 +971,44 @@ impl ManagedCatalog {
                     volume_id,
                     reservation,
                     device,
-                    true,
+                    MaintenancePurpose::CatchUp(target),
                     &mut || true,
                     chrono::Utc::now(),
                     None,
                     None,
                 )
-                .await;
+                .await?
+                .ok_or(crate::error::TapeError::ReadIntegrity(
+                    "原 DP Full 的 IP 追平未完成",
+                ))?;
         }
-        Ok(result)
+        if completed.dp_only || completed.index != target || target.incremental {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "IP 追平未匹配原 DP Full",
+            ));
+        }
+        let confirm = async {
+            let tr = self.db.create_trx()?;
+            let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+                &tr,
+                serial,
+                route,
+                epoch,
+                volume_id,
+                reservation,
+            )
+            .await?;
+            volume_write_binding::require_deferred_release_at(&tr, ns, volume_id).await?;
+            let (_, observed) = active_volume::observed_at(&tr, serial, volume_id).await?;
+            if observed != target {
+                return Err(CatalogError::Incomplete);
+            }
+            Ok(())
+        };
+        confirm
+            .await
+            .map_err(|e| crate::error::TapeError::Catalog(e.to_string()))?;
+        Ok(Some(completed))
     }
 
     pub(crate) async fn checkpoint_deferred_maintenance_with_policy(
@@ -953,7 +1055,11 @@ impl ManagedCatalog {
             volume_id,
             reservation,
             device,
-            force_ip,
+            if force_ip {
+                MaintenancePurpose::Forced
+            } else {
+                MaintenancePurpose::Idle
+            },
             &mut admit,
             now,
             None,
@@ -983,7 +1089,7 @@ impl ManagedCatalog {
             volume_id,
             reservation,
             transport,
-            true,
+            MaintenancePurpose::Forced,
             admit,
             chrono::Utc::now(),
             Some(RetainedIpCatchupScope {
@@ -1047,7 +1153,7 @@ impl ManagedCatalog {
             volume_id,
             reservation,
             transport,
-            true,
+            MaintenancePurpose::Forced,
             admit,
             chrono::Utc::now(),
             Some(RetainedIpCatchupScope {
@@ -1071,12 +1177,13 @@ impl ManagedCatalog {
         volume_id: Uuid,
         reservation: ReservationKey,
         device: &'a dyn crate::scsi::transport::ScsiTransport,
-        force_ip: bool,
+        purpose: MaintenancePurpose,
         admit: &mut dyn FnMut() -> bool,
         now: chrono::DateTime<chrono::Utc>,
         strict_scope: Option<RetainedIpCatchupScope<'_, '_>>,
         verified_mount: Option<LtfsVolume<'a>>,
     ) -> crate::error::Result<Option<MaintenanceCompletion>> {
+        let force_ip = purpose != MaintenancePurpose::Idle;
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -1090,12 +1197,23 @@ impl ManagedCatalog {
                 .create_trx()
                 .map_err(CatalogError::from)
                 .map_err(catalog)?;
-            let Some(context) = context_at(&tr, serial, route, epoch, volume_id, reservation)
-                .await
-                .map_err(catalog)?
+            let scope = if force_ip || strict_scope.is_some() {
+                ScopeRequirement::Required
+            } else {
+                ScopeRequirement::Probe
+            };
+            let Some(context) =
+                scoped_context_at(&tr, serial, route, epoch, volume_id, reservation, scope)
+                    .await
+                    .map_err(catalog)?
             else {
                 return Ok(None);
             };
+            if let MaintenancePurpose::CatchUp(target) = purpose
+                && (target.incremental || context.base != target || context.stored.is_some())
+            {
+                return Err(catalog(CatalogError::Incomplete));
+            }
             require_quiet(&tr, &context).await.map_err(catalog)?;
             context
         };
@@ -1168,7 +1286,7 @@ impl ManagedCatalog {
                 volume_id,
                 reservation,
                 &transport,
-                true,
+                MaintenancePurpose::Forced,
                 admit,
                 now,
                 Some(RetainedIpCatchupScope {
@@ -1239,7 +1357,7 @@ impl ManagedCatalog {
                         volume_id,
                         reservation,
                         &transport,
-                        true,
+                        purpose,
                         admit,
                         now,
                         Some(RetainedIpCatchupScope {
@@ -1683,6 +1801,7 @@ impl ManagedCatalog {
         // The witness predates the FDB commit and binds the physical receipt.
         Ok(Some(MaintenanceCompletion {
             index: settled.description().dp.into(),
+            dp_only: !settled.description().updates_ip(),
             unload_end: shared_witness
                 .filter(|_| context.stored.is_none())
                 .and_then(|end| receipt.into_unload_end(end)),

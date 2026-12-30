@@ -1456,6 +1456,10 @@ pub(super) async fn end_inspection_at(
 }
 
 pub(super) fn store(tr: &Transaction, key: &[u8], mut record: Record) -> Result<()> {
+    if let Phase::Reading { volume } = record.phase {
+        // A new loaded owner cannot inherit a previous unload.
+        super::unload::invalidate(tr, volume);
+    }
     if record.phase == Phase::Idle {
         record.recall_mount = None;
         record.identity_wait = false;

@@ -586,7 +586,17 @@ async fn require_command_assignment_at(
 ) -> Result<()> {
     move_policy_at(tr, serial, request, plan)
         .await?
-        .require_command(ns, request)
+        .require_command(ns, request)?;
+    // A drive-source export must first be allowed to run the writer's
+    // checkpoint. A storage-source export has no such opportunity.
+    if plan.is_some_and(|p| {
+        p.source.kind == MoveLocationKind::Storage
+            && p.destination.kind == MoveLocationKind::ImportExport
+    }) && let Some(volume) = drive::volume_for(request)
+    {
+        unload::require_export_at(tr, ns, serial, volume).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn require_tape_policy_change_at(
@@ -1922,6 +1932,11 @@ impl ManagedCatalog {
                             // Retain only command IDs after releasing the live checkpoints.
                             result["move_command"] = json!(execution.command);
                             result["unload_command"] = json!(execution.unload.expect("settled").command);
+                        }
+                        if plan.source.kind == MoveLocationKind::ImportExport
+                            && let Some(volume) = drive::volume_for(request)
+                        {
+                            unload::forget_custody(&tr, volume);
                         }
                         result["barcode"] = json!(plan.barcode);
                         result["from"] = json!(plan.source.address);

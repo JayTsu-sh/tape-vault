@@ -1,4 +1,5 @@
 use super::*;
+use crate::managed_catalog::UnloadEvidence;
 use uuid::Uuid;
 
 impl Worker {
@@ -15,43 +16,37 @@ impl Worker {
             .await
             .map_err(super::catalog)?
         else {
-            active.unassign_command = None;
             return Ok(false);
         };
-        let operation = work.task.request().operation();
-        let local = active
-            .unassign_command
-            .filter(|(id, _)| *id == operation)
-            .map(|(_, command)| command);
         let _activity = permit.begin_device_activity(claim.round)?;
-        reservation::verify_holder(&active.device, claim.reservation())?;
-        if work.command.is_some() && local != work.command {
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        // No cached dispatch right survives a failed final holder check.
+        if work.command.is_some() {
             if observed_media_unthreaded(&TapeDrive::new(&active.device))? {
                 catalog
-                    .confirm_device_unassign_unload(&work.task, work.owner)
+                    .confirm_device_unassign_unload(
+                        &work.task,
+                        work.owner,
+                        UnloadEvidence::Observed,
+                    )
                     .await
                     .map_err(super::catalog)?;
             }
             return Ok(true);
         }
-        let index = if work.command.is_none() {
-            let mount = catalog
-                .maintenance_mount(&control.serial, control.route, &self.drive, claim)
-                .await
-                .map_err(super::catalog)?;
-            self.verify_unload_source(active, permit, work.volume, work.writer, mount)
-                .await?
-        } else {
-            None
-        };
-        let command = local.unwrap_or_else(Uuid::new_v4);
-        active.unassign_command = Some((operation, command));
+        let mount = catalog
+            .maintenance_mount(&control.serial, control.route, &self.drive, claim)
+            .await
+            .map_err(super::catalog)?;
+        let index = self
+            .verify_unload_source(active, permit, work.volume, work.writer, mount)
+            .await?;
+        let command = Uuid::new_v4();
         if !catalog
             .start_device_unassign_unload(&work.task, work.owner, command, index)
             .await
             .map_err(super::catalog)?
         {
-            active.unassign_command = None;
             return Ok(true);
         }
         active.owner = None;
@@ -59,11 +54,11 @@ impl Worker {
         active.read_session = None;
         active.recalled_at = None;
         active.yielded = active.writer.take().map(|epoch| (epoch, work.volume));
-        reservation::verify_holder(&active.device, claim.reservation())?;
-        active.unassign_command = None;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        verify_identity(&active.device, mount)?;
         TapeDrive::new(&active.device).set_threaded_once(false)?;
         catalog
-            .confirm_device_unassign_unload(&work.task, work.owner)
+            .confirm_device_unassign_unload(&work.task, work.owner, UnloadEvidence::CommandGood)
             .await
             .map_err(super::catalog)?;
         Ok(true)

@@ -122,7 +122,7 @@ impl DriveUnloadWork {
     }
 }
 
-fn volume_for(request: &ManagementRequest) -> Option<Uuid> {
+pub(super) fn volume_for(request: &ManagementRequest) -> Option<Uuid> {
     request.value()["change"]["volume"]
         .as_str()
         .map(|value| Uuid::parse_str(value).expect("validated volume"))
@@ -674,6 +674,9 @@ impl ManagedCatalog {
                             )
                             .await?;
                         }
+                        if let Some(volume) = volume {
+                            unload::prepare_at(&tr, serial, volume, operation, index).await?;
+                        }
                         execution.phase = MovePhase::Unloading;
                         execution.unload = Some(DriveUnload {
                             claim,
@@ -921,6 +924,7 @@ impl ManagedCatalog {
         claim: DeviceClaim,
         operation: Uuid,
         observation: std::result::Result<Option<DriveMountGeneration>, &str>,
+        evidence: UnloadEvidence,
     ) -> Result<()> {
         if observation
             .as_ref()
@@ -972,6 +976,9 @@ impl ManagedCatalog {
                                     .is_none_or(|token| !token.after_unload(binding.generation()))
                             {
                                 return Err(CatalogError::Invalid("卸载结果缺少原装载连续性"));
+                            }
+                            if let Some(volume) = step.volume {
+                                unload::confirm_at(&tr, volume, operation, evidence).await?;
                             }
                             step.generation = generation;
                             step.settled = true;
@@ -1265,6 +1272,7 @@ impl ManagedCatalog {
                             }
                         }
                         if execution.unload.is_some() && !rejected {
+                            let confirmed = execution.unload.is_some_and(|step| step.settled);
                             recover_unload(
                                 &mut execution,
                                 binding.as_ref(),
@@ -1272,6 +1280,20 @@ impl ManagedCatalog {
                                 no_medium,
                                 recovered,
                             );
+                            if !confirmed
+                                && let Some(volume) = execution
+                                    .unload
+                                    .filter(|s| s.settled)
+                                    .and_then(|s| s.volume)
+                            {
+                                unload::confirm_at(
+                                    &tr,
+                                    volume,
+                                    request.operation(),
+                                    UnloadEvidence::Observed,
+                                )
+                                .await?;
+                            }
                             save(&tr, &request, &mut task, &execution).await?;
                         }
                         store(

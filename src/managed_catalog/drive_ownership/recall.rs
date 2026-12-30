@@ -358,6 +358,7 @@ pub(crate) struct WriteRecall {
 
 enum RecallAdmission {
     Advance,
+    UnloadGood,
     Unload(Option<ActiveIndexIdentity>),
     NotIssued,
 }
@@ -2294,6 +2295,28 @@ impl ManagedCatalog {
         .map(|saved| saved.is_some())
     }
 
+    pub(crate) async fn record_recall_unload_good(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        authority: DeviceClaim,
+        original: &DriveRecall,
+    ) -> Result<bool> {
+        let RecallPhase::Unthreading { plan } = &original.phase else {
+            return Err(CatalogError::OwnerFenced);
+        };
+        self.advance_drive_recall_checked(
+            serial,
+            route,
+            authority,
+            original,
+            &RecallPhase::Unthreaded { plan: plan.clone() },
+            RecallAdmission::UnloadGood,
+        )
+        .await
+        .map(|saved| saved.is_some())
+    }
+
     pub(crate) async fn record_recall_rejection(
         &self,
         serial: &str,
@@ -2637,12 +2660,35 @@ impl ManagedCatalog {
                                     )
                                     .await?;
                                 }
+                                let RecallAdmission::Unload(index) = admission else {
+                                    return Err(CatalogError::Incomplete);
+                                };
+                                crate::managed_catalog::unload::prepare_at(
+                                    &tr,
+                                    serial,
+                                    old.volume,
+                                    original.id,
+                                    *index,
+                                )
+                                .await?;
                                 drive_change = Some(draining()?);
                                 reading()?
                             }
                             (RecallPhase::Unthreading { .. }, RecallPhase::Unthreaded { .. })
                                 if is_original_plan && on_drive =>
                             {
+                                let old = eviction.ok_or(CatalogError::OwnerFenced)?;
+                                crate::managed_catalog::unload::confirm_at(
+                                    &tr,
+                                    old.volume,
+                                    original.id,
+                                    if matches!(admission, RecallAdmission::UnloadGood) {
+                                        crate::managed_catalog::UnloadEvidence::CommandGood
+                                    } else {
+                                        crate::managed_catalog::UnloadEvidence::Observed
+                                    },
+                                )
+                                .await?;
                                 draining()?
                             }
                             (

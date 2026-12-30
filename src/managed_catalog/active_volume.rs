@@ -188,6 +188,7 @@ fn observed_key(volume: Uuid) -> Vec<u8> {
 /// in-flight references. Clear only the current cursor: immutable generation
 /// history remains available, and a future import establishes its own baseline.
 pub(super) fn clear_unassigned_cursor_at(tr: &Transaction, volume: Uuid) {
+    unload::forget_custody(tr, volume);
     tr.clear(&observed_key(volume));
     volume_write_binding::clear_capacity_observation_at(tr, volume);
 }
@@ -405,6 +406,25 @@ pub(super) async fn observed_at(
 ) -> Result<(VolumeScan, ActiveIndexIdentity)> {
     let head = observed_head_at(tr, serial, volume).await?;
     Ok((head.scan, head.index))
+}
+
+/// A plain import or an ordinary DP update is not evidence about IP.
+/// The validated deferred history includes the original IP digest or
+/// a separate checked catch-up. The caller must also check live debt.
+pub(super) async fn unload_head_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+) -> Result<(VolumeScan, ActiveIndexIdentity, bool)> {
+    let head = observed_head_at(tr, serial, volume).await?;
+    if head.index.incremental {
+        return Err(CatalogError::PoolBusy);
+    }
+    let deferred = matches!(
+        head.kind,
+        Some(IndexKind::DeferredCheckpoint(_) | IndexKind::DeferredMaintenance(_))
+    );
+    Ok((head.scan, head.index, deferred))
 }
 
 pub(super) async fn observed_index_with_namespace_at(
@@ -735,6 +755,7 @@ pub(super) async fn record_deferred_checkpoint_at(
         encode_index(&mut debt, history.index);
         tr.set(&deferred_ip_debt_key(history.index.volume_uuid), &debt);
     } else {
+        unload::record_pair_at(tr, serial, scan.id, history.index).await?;
         tr.clear(&deferred_ip_debt_key(history.index.volume_uuid));
     }
     tr.set(&deferred_completed_key(history.index), &raw);
@@ -835,6 +856,9 @@ pub(super) async fn record_deferred_maintenance_at(
         return Err(CatalogError::Incomplete);
     }
     tr.set(&history_key, raw);
+    if !dp_only {
+        unload::record_pair_at(tr, serial, scan.id, current).await?;
+    }
     if ip_catchup {
         let key = observed_key(current.volume_uuid);
         let mut observation = tr

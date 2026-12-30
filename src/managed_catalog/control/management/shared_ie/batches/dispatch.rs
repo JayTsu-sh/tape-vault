@@ -1039,6 +1039,19 @@ impl ManagedCatalog {
             })
             .ok_or(CatalogError::OwnerFenced)?;
         let record = require_command_record(&tr, serial, &gate).await?;
+        if gate.returning.is_none()
+            && let Some(assignment) =
+                ManagedCatalog::verified_assignment(&tr, serial, &gate.binding.plan.barcode).await?
+        {
+            if assignment.namespace != ns || assignment.online {
+                return Ok(false);
+            }
+            if let Some(volume) = assignment.volume_id
+                && !export_checkpoint_ready(&tr, ns, serial, volume).await?
+            {
+                return Ok(false);
+            }
+        }
         command_history_matches(&tr, serial, &gate, &record).await
     }
 
