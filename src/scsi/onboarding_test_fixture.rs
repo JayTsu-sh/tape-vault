@@ -482,6 +482,8 @@ impl SimLibrary {
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             timing: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_command: None,
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -511,6 +513,8 @@ impl SimLibrary {
             log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             timing: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_command: None,
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -655,6 +659,8 @@ pub struct SimTransport {
     log: Arc<Mutex<Vec<u8>>>,
     #[cfg(test)]
     timing: SimTimingHandle,
+    #[cfg(test)]
+    pub(crate) before_command: Option<Box<dyn Fn(&[u8]) + Send + Sync>>,
     session_epoch: std::sync::atomic::AtomicU64,
     handle_id: uuid::Uuid,
     handle_continuous: std::sync::atomic::AtomicBool,
@@ -825,6 +831,10 @@ impl SimTransport {
             (None, None) => (SimTransferDirection::None, 0),
             (Some(_), Some(_)) => unreachable!("simulator transport is unidirectional"),
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.before_command {
+            hook(cdb);
+        }
         let result = self.dispatch_inner(cdb, data_in, data_out);
         #[cfg(test)]
         {
