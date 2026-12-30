@@ -2180,6 +2180,12 @@ fn dp_full_checkpoint_retains_original_ip_until_forced_release() {
 }
 
 #[test]
+#[ignore = "隔离 FDB，交还库存未封存前不能把 IP 欠账报告为已清"]
+fn ip_settlement_waits_for_release_inventory() {
+    run_body_fixture(BodyCase::ReleaseScope);
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，模拟连续组增量链上限与真实 DP Full"]
 fn dp_only_checkpoint_chain_limit_keeps_old_ip_and_full_timestamp() {
     run_body_fixture(BodyCase::DpOnlyChain);
@@ -2586,7 +2592,31 @@ fn qualified_paged_worker_routes_published_original() {
 #[test]
 #[ignore = "隔离 FDB；结清后、归槽接收凭证前另一句柄发令，原任务必须停止"]
 fn paged_home_return_rejects_lost_checkpoint_handoff() {
-    run_body_fixture(BodyCase::PagedSharedRangeLostHandoff);
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::LostHandoff,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，准入后末次 PR 换带不能在后续轮次复发"]
+fn paged_home_return_final_attention_cannot_resume_dispatch() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::FinalAttention,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，原任务实退带后才登记该卷回执"]
+fn paged_home_return_records_confirmed_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::Confirmed,
+    ));
+}
+
+impl ManagedCatalog {
+    pub(crate) async fn fixture_confirmed_unload(&self, volume: Uuid) -> Option<Uuid> {
+        unload::fixture_confirmed(&self.db.create_trx().unwrap(), volume).await
+    }
 }
 
 #[test]
@@ -3476,6 +3506,7 @@ enum BodyCase {
     Range,
     RangeAbort,
     DpOnlyFull,
+    ReleaseScope,
     DpOnlyChain,
     IdleDpFull,
     PagedManifest,
@@ -3503,7 +3534,7 @@ enum BodyCase {
     PagedWorkerCohort(bool, bool, bool, bool, usize, bool, bool),
     PagedSharedFault,
     PagedSharedRange,
-    PagedSharedRangeLostHandoff,
+    HomeReturn(crate::daemon::drive::HomeReturnCase),
     PagedSharedIpCatchupFault,
     PagedSharedAfterIpDebt,
     PagedSharedAfterIpDebtSg,
@@ -3946,6 +3977,12 @@ async fn assert_migrated_shared_versions(
 }
 
 async fn run_body_execution(case: BodyCase) {
+    let unsealed_release = case == BodyCase::ReleaseScope;
+    let case = if unsealed_release {
+        BodyCase::DpOnlyFull
+    } else {
+        case
+    };
     let paged_reclaim = case == BodyCase::PagedSharedReclaim;
     let all_live = paged_reclaim || case == BodyCase::SharedReclaimAllLive;
     let pair = all_live || case == BodyCase::SharedReclaimPair;
@@ -3984,7 +4021,7 @@ async fn run_body_execution(case: BodyCase) {
     let shared_group = matches!(
         case,
         BodyCase::PagedSharedFault
-            | BodyCase::PagedSharedRangeLostHandoff
+            | BodyCase::HomeReturn(_)
             | BodyCase::PagedSharedRange
             | BodyCase::PagedSharedIpCatchupFault
             | BodyCase::PagedSharedAfterIpDebt
@@ -4005,7 +4042,11 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
-    let lost_handoff = matches!(case, BodyCase::PagedSharedRangeLostHandoff);
+    let home = if let BodyCase::HomeReturn(home) = case {
+        Some(home)
+    } else {
+        None
+    };
     let ip_catchup_fault = matches!(case, BodyCase::PagedSharedIpCatchupFault);
     let automatic = match case {
         BodyCase::PagedAutomatic(scenario) => Some(scenario),
@@ -4027,7 +4068,7 @@ async fn run_body_execution(case: BodyCase) {
             BodyCase::PagedWorkerCohort(true, true, true, false, 0, true, false)
         }
         BodyCase::PagedSharedIpCatchupFault
-        | BodyCase::PagedSharedRangeLostHandoff
+        | BodyCase::HomeReturn(_)
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
         | BodyCase::PagedSharedAfterIpDebtSg
@@ -5701,7 +5742,7 @@ async fn run_body_execution(case: BodyCase) {
                 sg_epoch,
                 read_hop,
                 ip_catchup_fault,
-                lost_handoff,
+                home,
                 automatic,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
@@ -18445,6 +18486,88 @@ async fn run_body_execution(case: BodyCase) {
             mounted.read_file_to_writer(&path, &mut actual).unwrap();
             assert_eq!(actual, data);
             drop(mounted);
+            if unsealed_release {
+                let operation = Uuid::new_v4();
+                c.begin_drive_ha_release(&serial, route, operation)
+                    .await
+                    .unwrap();
+                let trace = device.fixture_command_log_handle();
+                let count = trace.lock().unwrap().len();
+                assert!(matches!(
+                    c.require_maintenance_writer(&serial, route, epoch, volume_id, reservation)
+                        .await,
+                    Err(CatalogError::PoolBusy)
+                ));
+                assert!(
+                    !c.writer_ip_recovery_ready(&serial, route, epoch, volume_id, reservation)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !c.deferred_ip_maintenance_due_policy(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        false,
+                        false
+                    )
+                    .await
+                    .unwrap()
+                );
+                assert!(matches!(
+                    c.deferred_ip_maintenance_due(
+                        &serial,
+                        route,
+                        epoch,
+                        volume_id,
+                        reservation,
+                        true
+                    )
+                    .await,
+                    Err(CatalogError::PoolBusy)
+                ));
+                let pending = active_volume::deferred_maintenance_key(volume_id);
+                let tr = c.db.create_trx().unwrap();
+                tr.set(&pending, b"sealed");
+                assert!(matches!(
+                    volume_write_binding::require_write_execution_for_route(
+                        &tr, &serial, route, epoch, volume_id
+                    )
+                    .await,
+                    Err(CatalogError::OwnerFenced)
+                ));
+                drop(tr);
+                let result = Box::pin(c.checkpoint_deferred_ip_maintenance(
+                    &serial,
+                    route,
+                    epoch,
+                    volume_id,
+                    reservation,
+                    &device,
+                ))
+                .await;
+                assert!(
+                    result.is_err(),
+                    "out-of-scope forced checkpoint must not report a clean volume: {result:?}"
+                );
+                assert_eq!(trace.lock().unwrap().len(), count);
+                let tr = c.db.create_trx().unwrap();
+                assert_eq!(
+                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                        .await
+                        .unwrap(),
+                    Some(settled)
+                );
+                assert!(
+                    c.library_handoff(&serial, route, Some(operation))
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                return;
+            }
             if matches!(case, BodyCase::DpOnlyChain | BodyCase::IdleDpFull) {
                 let mut current = settled;
                 let mut first_full_time = None;
@@ -18846,6 +18969,49 @@ async fn run_body_execution(case: BodyCase) {
                 volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, settled)
                     .await
                     .unwrap();
+                assert_eq!(
+                    c.reader_unload_boundary(&serial, volume_id).await.unwrap(),
+                    (settled, true)
+                );
+                let ns = route.route.namespace;
+                unload::require_export_at(&tr, ns, &serial, volume_id)
+                    .await
+                    .unwrap();
+                // Returning from external custody invalidates both an actual
+                // unload and the independently settled pair, even with no head change.
+                let returned = c.db.create_trx().unwrap();
+                let operation = Uuid::new_v4();
+                unload::prepare_at(&returned, &serial, volume_id, operation, Some(settled))
+                    .await
+                    .unwrap();
+                unload::confirm_at(&returned, volume_id, operation, UnloadEvidence::CommandGood)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    unload::fixture_confirmed(&returned, volume_id).await,
+                    Some(operation)
+                );
+                unload::forget_custody(&returned, volume_id);
+                assert_eq!(unload::fixture_confirmed(&returned, volume_id).await, None);
+                assert!(matches!(
+                    unload::require_export_at(&returned, ns, &serial, volume_id).await,
+                    Err(CatalogError::Incomplete)
+                ));
+                drop(returned);
+                // Same barcode, UUID and head with a different handoff is
+                // insufficient even if the old IP history remains intact.
+                c.begin_drive_ha_release(&serial, route, Uuid::new_v4())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.reader_unload_boundary(&serial, volume_id).await.unwrap(),
+                    (settled, false)
+                );
+                assert!(matches!(
+                    unload::require_export_at(&c.db.create_trx().unwrap(), ns, &serial, volume_id)
+                        .await,
+                    Err(CatalogError::Incomplete)
+                ));
                 std::fs::remove_dir_all(root).unwrap();
                 return;
             }

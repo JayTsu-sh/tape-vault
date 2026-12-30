@@ -1005,6 +1005,14 @@ impl ManagedCatalog {
                             )
                             .await?;
                         }
+                        unload::prepare_at(
+                            &tr,
+                            task.serial(),
+                            volume,
+                            task.request().operation(),
+                            index,
+                        )
+                        .await?;
                         let raw = serde_json::to_vec(&UnassignUnload {
                             claim: *claim,
                             command,
@@ -1034,6 +1042,7 @@ impl ManagedCatalog {
         &self,
         task: &NativeDeviceTask,
         owner: u64,
+        evidence: UnloadEvidence,
     ) -> Result<()> {
         let MediaActor::Drive { claim, .. } = task.actor else {
             return Err(CatalogError::OwnerFenced);
@@ -1048,6 +1057,15 @@ impl ManagedCatalog {
                             .ok_or(CatalogError::Incomplete)?;
                         if state["phase"] != "planned" || unload.claim != claim {
                             return Err(CatalogError::OwnerFenced);
+                        }
+                        if !unload.settled {
+                            unload::confirm_at(
+                                &tr,
+                                request_volume(task),
+                                task.request().operation(),
+                                evidence,
+                            )
+                            .await?;
                         }
                         unload.settled = true;
                         let proof = serde_json::to_vec(&unload)
@@ -1232,6 +1250,15 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         unload.claim = claim;
+                        if !unload.settled && observed_unthreaded {
+                            unload::confirm_at(
+                                &tr,
+                                volume,
+                                task.request().operation(),
+                                UnloadEvidence::Observed,
+                            )
+                            .await?;
+                        }
                         unload.settled |= observed_unthreaded;
                         let raw = serde_json::to_vec(&unload)
                             .map_err(|_| CatalogError::Corrupt("原绑带卸载证明无法编码"))?;

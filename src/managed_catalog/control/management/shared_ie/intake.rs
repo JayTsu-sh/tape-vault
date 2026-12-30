@@ -1270,15 +1270,12 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
     let home = task.plan.destination.address;
     let logical = task.request.logical_library;
     let known = history::intake_home(tr, ns, serial, &task.plan.barcode, logical).await?;
+    let assignment = ManagedCatalog::verified_assignment(tr, serial, &task.plan.barcode).await?;
     if logical_libraries::storage_library_at(tr, ns, serial, home)
         .await?
         .map(|(id, _)| id)
         != logical
-        || ManagedCatalog::verified_assignment(tr, serial, &task.plan.barcode)
-            .await?
-            .as_ref()
-            .map(TapeAssignment::to_json)
-            != task.assignment
+        || assignment.as_ref().map(TapeAssignment::to_json) != task.assignment
         || known.is_none() != task.first_intake
     {
         return Err(CatalogError::OwnerFenced);
@@ -1324,6 +1321,9 @@ async fn commit_arrival(tr: &Transaction, ns: Uuid, serial: &str, task: &IntakeT
         };
         save_export(tr, serial, &record)?;
     } else {
+        if let Some(volume) = assignment.and_then(|a| a.volume_id) {
+            unload::forget_custody(tr, volume);
+        }
         door::consume_deposit(
             tr,
             serial,

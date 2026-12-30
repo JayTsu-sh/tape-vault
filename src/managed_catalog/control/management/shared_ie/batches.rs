@@ -330,6 +330,26 @@ fn source_change_reason(
     }
 }
 
+async fn export_checkpoint_ready(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    volume: Uuid,
+) -> Result<bool> {
+    match unload::require_export_at(tr, ns, serial, volume).await {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.domain(),
+                CatalogError::PoolBusy | CatalogError::Incomplete
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn resolve_move_source(
     inventory: &MoveInventory<'_>,
     barcode: &str,
@@ -450,6 +470,13 @@ async fn resolve_move_source(
         return Ok(Some(reject("no_authorized_shared_slot")));
     };
     if original.is_none() && requested.location == "ieslot" {
+        // Reject this cartridge only. A pending original plan cannot be
+        // repaired by the robot or by marking the cartridge offline.
+        if let Some(volume) = assignment.as_ref().and_then(|a| a.volume_id)
+            && !export_checkpoint_ready(tr, ns, serial, volume).await?
+        {
+            return Ok(Some(reject("ip_checkpoint_required")));
+        }
         match history::export_source_matches(tr, ns, serial, barcode, logical, placement.address)
             .await
             .map_err(|error| history_check.classify(error))
@@ -1896,7 +1923,7 @@ async fn accept_item<'a>(
         history::CheckMode::Admission,
     )
     .await?;
-    if let Some(reason @ ("home_unverified" | "damaged_history")) =
+    if let Some(reason @ ("home_unverified" | "damaged_history" | "ip_checkpoint_required")) =
         fresh.as_ref().and_then(|item| item.reason.as_deref())
     {
         return Ok(BatchItemResult::reject(reason));
@@ -2932,6 +2959,27 @@ async fn export_preview_rejects_conflicting_history_per_cartridge() {
         pool: None,
     };
     let routes = BTreeMap::from([(serial.clone(), route)]);
+    let volume = Uuid::new_v4();
+    let tr = catalog.db.create_trx().unwrap();
+    catalog
+        .offline_export_fixture(&tr, &serial, ns, Uuid::new_v4(), volume, "NEWL8")
+        .await;
+    let pending = active_volume::deferred_maintenance_key(volume);
+    tr.set(&pending, b"unconfirmed maintenance");
+    tr.commit().await.unwrap();
+    let withheld = catalog
+        .preview_move_batch(&routes, principal, &request)
+        .await
+        .unwrap()
+        .resolutions(&BTreeSet::new());
+    assert_eq!(
+        withheld[3].reason.as_deref(),
+        Some("ip_checkpoint_required")
+    );
+    assert!(withheld[3].source.is_none() && withheld[2].source.is_some());
+    let tr = catalog.db.create_trx().unwrap();
+    tr.clear(&pending);
+    tr.commit().await.unwrap();
     let preview = catalog
         .preview_move_batch(&routes, principal, &request)
         .await

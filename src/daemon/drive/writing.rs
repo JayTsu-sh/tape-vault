@@ -208,13 +208,12 @@ impl Worker {
                 && standalone_shared.is_none()
                 && control
                     .catalog
-                    .deferred_ip_maintenance_due(
+                    .writer_ip_recovery_ready(
                         &control.serial,
                         control.route,
                         epoch,
                         owner.volume,
                         active.claim.reservation(),
-                        true,
                     )
                     .await
                     .map_err(catalog)?;
@@ -237,13 +236,24 @@ impl Worker {
                     return Err(unavailable("原恢复写带命令失败，等待故障隔离与核验"));
                 }
                 verify_identity(&active.device, recall_mount)?;
-                futures_executor::block_on(control.catalog.require_volume_writer(
-                    &control.serial,
-                    control.route,
-                    epoch,
-                    owner.volume,
-                ))
-                .map_err(catalog)?;
+                if ip_maintenance {
+                    futures_executor::block_on(control.catalog.require_maintenance_writer(
+                        &control.serial,
+                        control.route,
+                        epoch,
+                        owner.volume,
+                        active.claim.reservation(),
+                    ))
+                    .map_err(catalog)?;
+                } else {
+                    futures_executor::block_on(control.catalog.require_volume_writer(
+                        &control.serial,
+                        control.route,
+                        epoch,
+                        owner.volume,
+                    ))
+                    .map_err(catalog)?;
+                }
                 reservation::verify_holder_without_ua_retry(
                     &active.device,
                     active.claim.reservation(),
@@ -704,7 +714,7 @@ impl Worker {
                 }
                 return Ok(proof.index);
             }
-            let checked = Guard::new(&tracked, || {
+            let checked = Guard::new_bracketed_read(&tracked, || {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原边界写带命令失败，等待故障隔离与核验"));
                 }
@@ -715,17 +725,14 @@ impl Worker {
                     id,
                 ))
                 .map_err(catalog)?;
-                reservation::verify_holder(&active.device, key)
+                reservation::verify_holder_without_ua_retry(&active.device, key)
             });
-            // The forced checkpoint above settled deferred obligations.
-            // Verify the actual final tail and exact construct before the
-            // original unload transaction can record its admission.
-            let mut volume = LtfsVolume::mount(&checked)?;
-            volume.set_reservation_guard(Some(key));
-            let index = ActiveIndexIdentity::from(volume.verified_committed_index_construct()?);
-            if index.volume_uuid != id {
-                return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
-            }
+            let index = control
+                .catalog
+                .observed_active_volume_index(&control.serial, id)
+                .await
+                .map_err(catalog)?;
+            self.verify_unload_pair(&checked, index)?;
             checked.verify_proof()?;
             Ok::<_, TapeError>(index)
         }
@@ -1064,11 +1071,12 @@ impl Worker {
                 if tracked.write_fault().is_some() {
                     return Err(unavailable("原索引写带命令失败，等待故障隔离与核验"));
                 }
-                futures_executor::block_on(control.catalog.require_volume_writer(
+                futures_executor::block_on(control.catalog.require_maintenance_writer(
                     &control.serial,
                     control.route,
                     epoch,
                     owner.volume,
+                    key,
                 ))
                 .map_err(catalog)
             };
@@ -2806,6 +2814,14 @@ async fn assert_paged_publication(
 
 #[cfg(all(test, feature = "fdb"))]
 #[derive(Clone, Copy, PartialEq)]
+pub(crate) enum HomeReturnCase {
+    FinalAttention,
+    Confirmed,
+    LostHandoff,
+}
+
+#[cfg(all(test, feature = "fdb"))]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum AutomaticPaged {
     Ready(u8),
     Scale(u8),
@@ -2837,7 +2853,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     sg_epoch: bool,
     read_hop: Option<ReadHopFixture>,
     ip_catchup_fault: bool,
-    lost_handoff: bool,
+    home: Option<HomeReturnCase>,
     automatic: Option<AutomaticPaged>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
@@ -4700,7 +4716,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
             "stored IP plan must use cold physical recovery"
         );
     } else if paged && shared_group && range_group {
-        if lost_handoff {
+        if let Some(home) = home {
             use crate::managed_catalog::{
                 ManagementRequest, MoveLocation, MoveLocationKind, MovePlan,
             };
@@ -4754,6 +4770,73 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .await
                 .unwrap();
             let moves = library.move_commands();
+            assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+            if home == HomeReturnCase::FinalAttention {
+                use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                let inject = faults.clone();
+                active.before_unload_dispatch = Some(Box::new(move || {
+                    inject.lock().unwrap().push(Fault {
+                        opcode: opcode::PERSISTENT_RESERVE_IN,
+                        after: 0,
+                        remaining: 1,
+                        action: FaultAction::CheckCondition {
+                            sense_key: 6,
+                            asc: 0x28,
+                            ascq: 0,
+                        },
+                    });
+                }));
+                trace.lock().unwrap().clear();
+                assert!(worker.unload_for_move(&mut active, &permit).await.is_err());
+                assert!(active.before_unload_dispatch.is_none());
+                assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                assert!(!trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+                assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                let pending = catalog
+                    .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pending.request.operation(), request.operation());
+                assert!(!pending.settled && pending.unload_command.is_some());
+                // An observation of a parked cartridge after the failed PR
+                // must not certify a command the actor never submitted.
+                faults.lock().unwrap().push(Fault {
+                    opcode: opcode::TEST_UNIT_READY,
+                    after: 0,
+                    remaining: 1,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 2,
+                        asc: 4,
+                        ascq: 2,
+                    },
+                });
+                assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                assert!(!trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+                assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                let (_, scoped) = catalog
+                    .reader_unload_boundary(&serial, owner.volume)
+                    .await
+                    .unwrap();
+                assert!(!scoped);
+                return;
+            }
+            if home == HomeReturnCase::Confirmed {
+                assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                let pending = catalog
+                    .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(pending.settled);
+                assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
+                assert_eq!(
+                    catalog.fixture_confirmed_unload(owner.volume).await,
+                    Some(request.operation())
+                );
+                assert_eq!(moves, library.move_commands());
+                return;
+            }
             let handoff = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
             let mark = handoff.clone();
             let log = trace.clone();
@@ -4791,6 +4874,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .unwrap();
             assert_eq!(pending.request.operation(), request.operation());
             assert!(!pending.settled && pending.unload_command.is_none());
+            assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
             return;
         }
         // Actual unload preflight on the freshly settled heterogeneous prefix.

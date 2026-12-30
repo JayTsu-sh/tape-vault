@@ -73,6 +73,8 @@ mod cutover;
 mod device_claim;
 pub(crate) use device_claim::DeviceClaim;
 mod drive_ownership;
+mod unload;
+pub(crate) use unload::UnloadEvidence;
 mod volume_write_binding;
 mod write_isolation;
 pub(crate) use control::management::handoff::drive::{

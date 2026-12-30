@@ -1,7 +1,7 @@
 //! Only the leased target drive reads or formats the original import medium.
 use super::*;
 use crate::daemon::executor::{ReadError, intake, operation_guard::Guard};
-use crate::managed_catalog::TapeImportLoadPhase;
+use crate::managed_catalog::{TapeImportLoadPhase, UnloadEvidence};
 
 impl Worker {
     pub(super) async fn evict_for_intake(
@@ -19,7 +19,6 @@ impl Worker {
             .await
             .map_err(super::catalog)?
         else {
-            active.intake_unload = None;
             if let Some(volume) = active.owner.as_ref().map(|owner| owner.volume)
                 && catalog
                     .in_place_refresh_pending(serial, route, &self.drive, volume)
@@ -59,12 +58,10 @@ impl Worker {
             return Ok(true);
         }
         let _activity = permit.begin_device_activity(claim.round)?;
-        reservation::verify_holder(&active.device, claim.reservation())?;
-        let local = active
-            .intake_unload
-            .filter(|(operation, _)| *operation == work.operation)
-            .map(|(_, command)| command);
-        if let Some(command) = work.command.filter(|command| Some(*command) != local) {
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+        // Only the admission call that observed the medium may submit.
+        // An intent left by an earlier poll is recovery work, even locally.
+        if let Some(command) = work.command {
             if observed_media_unthreaded(&TapeDrive::new(&active.device))? {
                 catalog
                     .confirm_intake_unload(
@@ -74,6 +71,7 @@ impl Worker {
                         claim,
                         work.operation,
                         command,
+                        UnloadEvidence::Observed,
                     )
                     .await
                     .map_err(super::catalog)?;
@@ -85,14 +83,10 @@ impl Worker {
             .await
             .map_err(super::catalog)?;
         verify_identity(&active.device, mount)?;
-        let index = if work.command.is_none() {
-            self.verify_unload_source(active, permit, work.volume, work.writer, mount)
-                .await?
-        } else {
-            None
-        };
-        let command = local.unwrap_or_else(uuid::Uuid::new_v4);
-        active.intake_unload = Some((work.operation, command));
+        let index = self
+            .verify_unload_source(active, permit, work.volume, work.writer, mount)
+            .await?;
+        let command = uuid::Uuid::new_v4();
         if !catalog
             .start_intake_unload(
                 serial,
@@ -106,7 +100,6 @@ impl Worker {
             .await
             .map_err(super::catalog)?
         {
-            active.intake_unload = None;
             return Ok(true);
         }
         active.owner = None;
@@ -114,12 +107,19 @@ impl Worker {
         active.read_session = None;
         active.recalled_at = None;
         active.yielded = active.writer.take().map(|epoch| (epoch, work.volume));
-        reservation::verify_holder(&active.device, claim.reservation())?;
+        reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         verify_identity(&active.device, mount)?;
-        active.intake_unload = None;
         TapeDrive::new(&active.device).set_threaded_once(false)?;
         catalog
-            .confirm_intake_unload(serial, route, &self.drive, claim, work.operation, command)
+            .confirm_intake_unload(
+                serial,
+                route,
+                &self.drive,
+                claim,
+                work.operation,
+                command,
+                UnloadEvidence::CommandGood,
+            )
             .await
             .map_err(super::catalog)?;
         Ok(true)

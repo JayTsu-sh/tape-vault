@@ -440,6 +440,80 @@ impl ManagedCatalog {
         tr.commit().await.unwrap();
     }
 
+    pub(in crate::managed_catalog::control::management) async fn offline_export_fixture(
+        &self,
+        tr: &foundationdb::Transaction,
+        serial: &str,
+        ns: Uuid,
+        pool: Uuid,
+        volume: Uuid,
+        barcode: &str,
+    ) {
+        use crate::managed_catalog::control::*;
+        self.fixture_release_index(
+            serial,
+            crate::ltfs::volume::CommittedIndexConstruct {
+                volume_uuid: volume,
+                generation: 1,
+                location: crate::ltfs::index::IndexLocation {
+                    partition: 'b',
+                    start_block: 5,
+                },
+                sha256: [7; 32],
+                incremental: false,
+            },
+        )
+        .await;
+        let record = PoolRecord {
+            id: pool,
+            library_serial: serial.into(),
+            name: "export-checkpoint".into(),
+            file_limit: 1,
+            created_at_millis: 1,
+            policy: PoolPolicy::default(),
+            revision: 1,
+        };
+        assert!(matches!(
+            active_pools::create_pool_at(tr, ns, None, false, false, &record)
+                .await
+                .unwrap(),
+            ActivePoolCreation::Created(_)
+        ));
+        Self::install_recall_target(tr, serial, ns, pool, volume, barcode);
+        tr.set(
+            &assignment_key(serial, barcode),
+            &encode_assignment_state(ns, pool, Some(volume), 1, false, false),
+        );
+        // This import supplies a DP identity, not an IP proof.
+        let operation = Uuid::new_v4();
+        assert!(matches!(
+            unload::prepare_at(tr, serial, volume, operation, None).await,
+            Err(CatalogError::Incomplete)
+        ));
+        assert!(matches!(
+            unload::require_export_at(tr, ns, serial, volume).await,
+            Err(CatalogError::Incomplete)
+        ));
+        let (_, index) = active_volume::observed_at(tr, serial, volume)
+            .await
+            .unwrap();
+        unload::prepare_at(tr, serial, volume, operation, Some(index))
+            .await
+            .unwrap();
+        unload::confirm_at(tr, volume, Uuid::new_v4(), UnloadEvidence::CommandGood)
+            .await
+            .unwrap();
+        assert_eq!(unload::fixture_confirmed(tr, volume).await, None);
+        assert!(matches!(
+            unload::require_export_at(tr, ns, serial, volume).await,
+            Err(CatalogError::PoolBusy)
+        ));
+        unload::confirm_at(tr, volume, operation, UnloadEvidence::CommandGood)
+            .await
+            .unwrap();
+        assert_eq!(unload::fixture_confirmed(tr, volume).await, Some(operation));
+    }
+
     fn install_recall_target(
         tr: &foundationdb::Transaction,
         serial: &str,

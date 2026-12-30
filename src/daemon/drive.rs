@@ -48,7 +48,9 @@ mod validate;
 mod checkpoint_read;
 mod writing;
 #[cfg(all(test, feature = "fdb"))]
-pub(crate) use writing::{AfterDp, AutomaticPaged, ReadHopFixture, fixture_paged_worker_cohort};
+pub(crate) use writing::{
+    AfterDp, AutomaticPaged, HomeReturnCase, ReadHopFixture, fixture_paged_worker_cohort,
+};
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
     if [library, drive].iter().any(|id| {
@@ -270,6 +272,8 @@ impl ActiveDrive {
 struct ActiveDrive {
     #[cfg(all(test, feature = "fdb"))]
     before_unload_capture: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(all(test, feature = "fdb"))]
+    before_unload_dispatch: Option<Box<dyn FnOnce() + Send>>,
     suspended: Option<SuspendedMount>,
     unsent_recall: Option<crate::managed_catalog::DriveRecall>,
     rejection_check: Instant,
@@ -309,9 +313,7 @@ struct ActiveDrive {
     refused_unload: Option<(uuid::Uuid, uuid::Uuid)>,
     validation_command: Option<(uuid::Uuid, uuid::Uuid)>,
     validation_proof: Option<(uuid::Uuid, validate::ValidationProof)>,
-    unassign_command: Option<(uuid::Uuid, uuid::Uuid)>,
     assign_command: Option<(uuid::Uuid, crate::managed_catalog::AssignPhase, uuid::Uuid)>,
-    intake_unload: Option<(uuid::Uuid, uuid::Uuid)>,
     reclaim_due: Instant,
     reclaim_loan: Option<Arc<AtomicBool>>,
     tape_poll: monitor::TapePoll,
@@ -675,6 +677,8 @@ impl Worker {
         ActiveDrive {
             #[cfg(all(test, feature = "fdb"))]
             before_unload_capture: None,
+            #[cfg(all(test, feature = "fdb"))]
+            before_unload_dispatch: None,
             suspended: None,
             unsent_recall: None,
             rejection_check: Instant::now(),
@@ -711,12 +715,10 @@ impl Worker {
             refused_unload: None,
             rejected_unload: None,
             assign_command: None,
-            intake_unload: None,
             reclaim_due: Instant::now(),
             reclaim_loan: None,
             validation_command: None,
             validation_proof: None,
-            unassign_command: None,
             tape_poll: monitor::TapePoll::new(),
             onboarding_confirmed: false,
             onboard_proof: None,
@@ -1325,9 +1327,11 @@ impl Worker {
                 {
                     // Admission may have retried after losing a commit reply.
                     // Only this caller can prove the command has not been sent.
-                    if let Err(error) =
-                        reservation::verify_holder(&active.device, active.claim.reservation())
-                            .and_then(|()| verify_identity(&active.device, mount))
+                    if let Err(error) = reservation::verify_holder_without_ua_retry(
+                        &active.device,
+                        active.claim.reservation(),
+                    )
+                    .and_then(|()| verify_identity(&active.device, mount))
                     {
                         active.unsent_recall = Some(intent);
                         self.suspend_mount(active, mount).await;
@@ -1354,12 +1358,11 @@ impl Worker {
                     }
                     control
                         .catalog
-                        .advance_drive_recall(
+                        .record_recall_unload_good(
                             &control.serial,
                             control.route,
                             active.claim,
                             &intent,
-                            &RecallPhase::Unthreaded { plan: plan.clone() },
                         )
                         .await
                         .map_err(catalog)?;

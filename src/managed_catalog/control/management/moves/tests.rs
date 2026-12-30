@@ -205,6 +205,66 @@ async fn observe(
     at
 }
 #[tokio::test]
+#[ignore = "隔离 FDB，库存槽直接出库的准入和发令均不得绕过待结清计划"]
+async fn storage_export_rechecks_ip_before_move() {
+    let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+    let _network = unsafe { foundationdb::boot() };
+    let c = ManagedCatalog::open(Some(&cluster)).unwrap();
+    let ns = Uuid::new_v4();
+    let serial = format!("MOVE-{ns}");
+    let route = c.init_test_whole_library_route(&serial, ns).await.unwrap();
+    let owner = route.initial_owner_epoch;
+    let pool = Uuid::new_v4();
+    let volume = Uuid::new_v4();
+    let plan = plan();
+    let tr = c.db.create_trx().unwrap();
+    c.offline_export_fixture(&tr, &serial, ns, pool, volume, &plan.barcode)
+        .await;
+    tr.commit().await.unwrap();
+    let request = ManagementRequest::parse(json!({"version":1,"library":serial,
+        "namespace":ns,"epoch":1,"operation":Uuid::new_v4(),"change":{"kind":"media-move",
+        "pool":pool,"volume":volume,"revision":1,"barcode":plan.barcode,"destination":"ieslot"}}))
+    .unwrap();
+    c.admit_management(&serial, route, owner, &request)
+        .await
+        .unwrap();
+    c.prepare_media_move(&serial, route, owner, &request, &plan)
+        .await
+        .unwrap();
+    // A prior unload must not mask later work on this same cartridge.
+    let prior = unload::fixture_confirmed(&c.db.create_trx().unwrap(), volume)
+        .await
+        .unwrap();
+    let pending = active_volume::deferred_maintenance_key(volume);
+    let tr = c.db.create_trx().unwrap();
+    tr.set(&pending, b"unconfirmed checkpoint");
+    tr.commit().await.unwrap();
+    let issued = c
+        .stage_media_move(&serial, route, owner, &request, MovePhase::Moving)
+        .await;
+    assert!(
+        matches!(&issued, Err(e) if matches!(e.domain(),CatalogError::PoolBusy)),
+        "storage export crossed an open IP checkpoint: {issued:?}"
+    );
+    let tr = c.db.create_trx().unwrap();
+    assert_eq!(unload::fixture_confirmed(&tr, volume).await, Some(prior));
+    tr.clear(&pending);
+    tr.commit().await.unwrap();
+    let invalidated = c.db.create_trx().unwrap();
+    unload::invalidate(&invalidated, volume);
+    assert!(matches!(
+        unload::require_export_at(&invalidated, ns, &serial, volume).await,
+        Err(CatalogError::Incomplete)
+    ));
+    drop(invalidated);
+    let moved = c
+        .stage_media_move(&serial, route, owner, &request, MovePhase::Moving)
+        .await
+        .unwrap();
+    assert_eq!(moved["execution"]["phase"], "moving");
+}
+
+#[tokio::test]
 #[ignore = "需要显式隔离FDB_TEST_CLUSTER；验证机械意图/检查点/gate/home/原回执，不访问设备"]
 async fn media_move_journal_keeps_original_plan_and_gate_until_confirmed() {
     let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
