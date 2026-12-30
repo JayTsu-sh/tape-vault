@@ -352,12 +352,14 @@ v9 首组预约、登记、原子可见和物理检查点结清现维护同一�
 
 受信任管理员在隔离或已授权现场完成实带验收后，保留报告原件，独立复核实际身份、命令、原组、回读、共同 DP/IP 和恢复证据，再运行 `drive-write-qualification --cluster-file <明确集群文件> record --evidence <JSON文件>`。JSON 包含 `scope` 对象（`library_serial`、`drive_serial`、`vendor`、`product`、`firmware`、`volume_uuid`、`format_time`、`profile`）以及各自可空的 `paged_fixed`、`shared_records` 对象（`report_sha256`、`ltfs_report_sha256`；分页的第二项允许空，共享必填）。该操作需要直接 FDB 写权限，仅登记已经审查的报告摘要。`show <library> <drive> <volume>` 查询，`revoke <library> <drive> <volume>` 撤销后续资格；需要即时撤销时先排空并交还当前写者，确保已经缓存的资格不能继续被使用。未来扩大到同代介质或其他固件须有相应的实际物理验收，当前实现不扩大范围。
 
+两种登记命令只读取不超过 64 KiB 的普通 JSON 文件，拒绝符号链接。已有分页资格时，使用 `drive-write-qualification --cluster-file <明确集群文件> extend-shared --evidence <完整JSON文件>` 追加共享证据。先用 `show` 核对原范围和分页报告，再只补入 `shared_records`。同一 FDB 事务按登记编码逐字节比对原分页记录并写入完整记录。原记录缺失、范围或任一分页报告变化、已存在其他共享证据时均拒绝，结果未知只允许用相同内容复核重试。若撤销后又重新登记完全相同的分页记录，按当前内容判断。普通 `record` 仍为管理员全量写入，不应用于有条件地追加共享证据。登记操作不修改当前写者的缓存或路由资格。
+
 可在明确授权的真实测试设备上用 `hardware-fault-tests` 构建，设置 `TAPE_RS_PHYSICAL_WRITE_VALIDATION_SCOPE` 为包含同样 `scope` 与 `paged_fixed`、`shared_records` 两个布尔值的 JSON，限定真实验收范围。该入口使用正常正文、所有权、PR、物理证据和恢复路径，仍须匹配真实 INQUIRY、VPD 和标签。普通发行构建不含此入口。
 
 - 尚无物理资格时，首次验收可以省略尚未获取的 `format_time`。精确身份和标签几何匹配后捕获实际时间，生产登记仍强制要求实际时间。
 - 已登记分页资格且缺少共享验收证据时，先用 `show` 读取原资格，使用完整相同的 `scope`（含 `format_time`），将两个布尔值都设为 `true`。新写者核验时才允许在该范围试验共享记录。省略格式时间或范围不符时不得借用原分页资格开启共享试验。已有资格记录损坏、身份矛盾或协议未知时，禁止按首次验收放行。
 - 试验配置仅用于申请额外能力。其他带库、驱动器或卷的配置、未知协议、无效能力组合及无法解析的 JSON 均不得使已登记的分页资格失效，也不能授予共享资格。原分页资格仍须通过当前写者、设备和卷标核验。
-- 试验不修改 FDB 物理资格。保留原分页资格，待实带共享记录和独立 LTFS 互读报告都经审查后再用 `record` 登记完整资格。
+- 试验不修改 FDB 物理资格。保留原分页资格，待实带共享记录和独立 LTFS 互读报告都经审查后再用 `extend-shared` 基于原分页资格追加共享证据。
 
 ### 已资格确认驱动器的固定正文自动组
 
