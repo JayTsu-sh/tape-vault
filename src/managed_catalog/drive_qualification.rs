@@ -81,6 +81,10 @@ impl PhysicalWriteScope {
 }
 
 impl DriveWriteQualification {
+    fn encoded(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| CatalogError::Invalid("物理写入资格编码失败"))
+    }
+
     fn validate(&self) -> Result<()> {
         self.scope.validate()?;
         let digest = |value: &str| {
@@ -126,8 +130,7 @@ impl ManagedCatalog {
             &record.scope.drive_serial,
             record.scope.volume_uuid,
         );
-        let value = serde_json::to_vec(record)
-            .map_err(|_| CatalogError::Invalid("物理写入资格编码失败"))?;
+        let value = record.encoded()?;
         self.db
             .run(|tr, _| {
                 let k = k.clone();
@@ -139,6 +142,47 @@ impl ManagedCatalog {
             })
             .await?;
         Ok(())
+    }
+
+    /// Add shared-record evidence only to the exact reviewed paged record.
+    /// An identical retry is safe after an unknown commit result.
+    pub async fn extend_shared_write_qualification(
+        &self,
+        record: &DriveWriteQualification,
+    ) -> Result<()> {
+        record.validate()?;
+        if record.paged_fixed.is_none() || record.shared_records.is_none() {
+            return Err(CatalogError::Invalid("须同时提供原分页资格和共享验收证据"));
+        }
+        let key = qualification_key(
+            &record.scope.library_serial,
+            &record.scope.drive_serial,
+            record.scope.volume_uuid,
+        );
+        let mut paged = record.clone();
+        paged.shared_records = None;
+        let expected = paged.encoded()?;
+        let extended = record.encoded()?;
+        self.db
+            .run(|tr, _| {
+                let (key, expected, extended) = (&key, &expected, &extended);
+                async move {
+                    // A concurrent change or revocation must conflict with this read.
+                    let current = tr.get(key, false).await?;
+                    let raw = current.as_ref().map(|v| v.as_ref());
+                    if raw == Some(extended.as_slice()) {
+                        return Ok(Ok(()));
+                    }
+                    if raw != Some(expected.as_slice()) {
+                        return Ok(Err(CatalogError::Invalid(
+                            "原分页资格已撤销、发生变化或已有其他共享证据，请重新核验",
+                        )));
+                    }
+                    tr.set(key, extended);
+                    Ok(Ok(()))
+                }
+            })
+            .await?
     }
 
     pub async fn drive_write_qualification(
