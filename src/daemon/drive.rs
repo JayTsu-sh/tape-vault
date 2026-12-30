@@ -3972,7 +3972,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
             let head = request("HEAD", key);
             let get = request("GET", key);
             let mut expected = vec![byte; size];
-            if shared_deferred_published && key == "shared-1" {
+            if key == "shared-1" {
                 expected[100 << 10..].fill(0x44);
             }
             async move {
@@ -4002,11 +4002,7 @@ pub(crate) async fn fixture_http_deferred_singleton(
             assert_eq!(response.status(), 206);
             assert_eq!(
                 axum::body::to_bytes(response.into_body(), 2).await.unwrap(),
-                if shared_deferred_published {
-                    &[0x22, 0x44][..]
-                } else {
-                    &[0x22, 0x22][..]
-                }
+                &[0x22, 0x44][..]
             );
         };
         expect_file("shared-0", (512 - 100) << 10, 0x11).await;

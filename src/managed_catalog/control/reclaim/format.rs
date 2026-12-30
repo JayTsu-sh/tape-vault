@@ -463,9 +463,7 @@ async fn gates_after_parent_at(
     let coverage = source::require_complete_coverage_at(tr, reservation, owner).await?;
     let coverage = copy_groups::require_format_audit_at(tr, reservation, coverage).await?;
     let volume = reservation.spec().volume();
-    let mut prefix = super::super::key(b'V');
-    prefix.extend_from_slice(volume.as_bytes());
-    if requests::prefix_has_rows(tr, &prefix).await? {
+    if obsolete_copies::retained_at(tr, reservation).await? {
         return Err(CatalogError::Invalid(
             "源卷仍有其他版本、扫描或命名空间的保留引用，不能格式化",
         ));

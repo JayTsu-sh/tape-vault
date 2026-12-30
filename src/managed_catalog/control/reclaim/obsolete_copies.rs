@@ -32,6 +32,13 @@ fn volume_prefix(parent: &ReclaimReservation) -> Vec<u8> {
     prefix.extend_from_slice(parent.spec().volume().as_bytes());
     prefix
 }
+
+/// The entire source volume, across scans and namespaces. A completed sweep
+/// cannot substitute for this non-snapshot read in the admission transaction.
+pub(super) async fn retained_at(tr: &Transaction, parent: &ReclaimReservation) -> Result<bool> {
+    requests::prefix_has_rows(tr, &volume_prefix(parent)).await
+}
+
 async fn obsolete_at(
     tr: &Transaction,
     parent: &ReclaimReservation,
@@ -226,6 +233,74 @@ async fn obsolete_at(
     )))
 }
 
+// The caller holds the original parent, coverage, walk and idle checks in
+// this transaction. Page progress is never authority to initialize a volume.
+async fn sweep_page_at(
+    tr: &Transaction,
+    parent: &ReclaimReservation,
+) -> Result<ReclaimObsoleteProgress> {
+    let key = key(parent);
+    let prefix = volume_prefix(parent);
+    let mut progress = if let Some(raw) = tr.get(&key, false).await? {
+        let value: ReclaimObsoleteProgress = serde_json::from_value(decode(&raw)?)
+            .map_err(|_| CatalogError::Corrupt("旧版本回收游标结构"))?;
+        if value.version != 1
+            || value.parent != parent.fingerprint()
+            || value
+                .after
+                .as_ref()
+                .is_some_and(|k| !k.starts_with(&prefix))
+            || value.complete != value.after.is_none()
+            || value.compacted > value.scanned
+        {
+            return Err(CatalogError::Corrupt("旧版本回收游标身份或计数不符"));
+        }
+        value
+    } else {
+        ReclaimObsoleteProgress {
+            version: 1,
+            parent: parent.fingerprint(),
+            after: None,
+            complete: false,
+            scanned: 0,
+            compacted: 0,
+        }
+    };
+    let page = read_page(tr, &prefix, progress.after.as_deref(), 16, false).await?;
+    let mut mutations = Vec::new();
+    for (reverse, raw) in &page.items {
+        if let Some((copy, marker, receipt)) = obsolete_at(tr, parent, reverse, raw).await? {
+            let mut receipt_key = key.clone();
+            receipt_key.push(b'r');
+            receipt_key.extend_from_slice(&reverse[prefix.len()..]);
+            if tr.get(&receipt_key, false).await?.is_some() {
+                return Err(CatalogError::Corrupt("旧版本已有回收回执却仍保留 V"));
+            }
+            mutations.push((reverse, copy, marker, receipt_key, receipt));
+        }
+    }
+    progress.scanned = progress
+        .scanned
+        .checked_add(page.items.len() as u64)
+        .ok_or(CatalogError::Incomplete)?;
+    progress.compacted = progress
+        .compacted
+        .checked_add(mutations.len() as u64)
+        .ok_or(CatalogError::Incomplete)?;
+    progress.complete = page.next.is_none();
+    progress.after = page.next;
+    let raw = serde_json::to_value(&progress)
+        .map_err(|_| CatalogError::Corrupt("旧版本回收游标编码"))?
+        .to_string();
+    for (reverse, copy, marker, receipt_key, receipt) in mutations {
+        tr.set(&copy, &marker);
+        tr.clear(reverse);
+        tr.set(&receipt_key, &receipt);
+    }
+    tr.set(&key, raw.as_bytes());
+    Ok(progress)
+}
+
 impl ManagedCatalog {
     /// None means the full physical coverage/walk is not yet finished. A full
     /// sweep is not format authority: the independent global zero-V gate still
@@ -266,75 +341,7 @@ impl ManagedCatalog {
                                 parent.spec().volume(),
                             )
                             .await?;
-                            let key = key(parent);
-                            let prefix = volume_prefix(parent);
-                            let mut progress = if let Some(raw) = tr.get(&key, false).await? {
-                                let value: ReclaimObsoleteProgress =
-                                    serde_json::from_value(decode(&raw)?)
-                                        .map_err(|_| CatalogError::Corrupt("旧版本回收游标结构"))?;
-                                if value.version != 1
-                                    || value.parent != parent.fingerprint()
-                                    || value
-                                        .after
-                                        .as_ref()
-                                        .is_some_and(|k| !k.starts_with(&prefix))
-                                    || value.complete != value.after.is_none()
-                                    || value.compacted > value.scanned
-                                {
-                                    return Err(CatalogError::Corrupt(
-                                        "旧版本回收游标身份或计数不符",
-                                    ));
-                                }
-                                value
-                            } else {
-                                ReclaimObsoleteProgress {
-                                    version: 1,
-                                    parent: parent.fingerprint(),
-                                    after: None,
-                                    complete: false,
-                                    scanned: 0,
-                                    compacted: 0,
-                                }
-                            };
-                            let page =
-                                read_page(&tr, &prefix, progress.after.as_deref(), 16, false)
-                                    .await?;
-                            let mut mutations = Vec::new();
-                            for (reverse, raw) in &page.items {
-                                if let Some((copy, marker, receipt)) =
-                                    obsolete_at(&tr, parent, reverse, raw).await?
-                                {
-                                    let mut receipt_key = key.clone();
-                                    receipt_key.push(b'r');
-                                    receipt_key.extend_from_slice(&reverse[prefix.len()..]);
-                                    if tr.get(&receipt_key, false).await?.is_some() {
-                                        return Err(CatalogError::Corrupt(
-                                            "旧版本已有回收回执却仍保留 V",
-                                        ));
-                                    }
-                                    mutations.push((reverse, copy, marker, receipt_key, receipt));
-                                }
-                            }
-                            progress.scanned = progress
-                                .scanned
-                                .checked_add(page.items.len() as u64)
-                                .ok_or(CatalogError::Incomplete)?;
-                            progress.compacted = progress
-                                .compacted
-                                .checked_add(mutations.len() as u64)
-                                .ok_or(CatalogError::Incomplete)?;
-                            progress.complete = page.next.is_none();
-                            progress.after = page.next;
-                            let raw = serde_json::to_value(&progress)
-                                .map_err(|_| CatalogError::Corrupt("旧版本回收游标编码"))?
-                                .to_string();
-                            for (reverse, copy, marker, receipt_key, receipt) in mutations {
-                                tr.set(&copy, &marker);
-                                tr.clear(reverse);
-                                tr.set(&receipt_key, &receipt);
-                            }
-                            tr.set(&key, raw.as_bytes());
-                            Ok(Some(progress))
+                            sweep_page_at(&tr, parent).await.map(Some)
                         }
                         .await
                         .map_err(notifications::atomic_error),
