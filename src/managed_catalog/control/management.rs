@@ -548,7 +548,17 @@ pub(super) async fn enqueue_at(
     serial: &str,
     request: &ManagementRequest,
 ) -> Result<Value> {
-    let value = enqueue_task_at(tr, serial, request).await?;
+    let queued = queued_page_at(tr, request.namespace(), serial).await?;
+    enqueue_visible_task_at(tr, serial, request, queued.items.len()).await
+}
+
+async fn enqueue_visible_task_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    queued_count: usize,
+) -> Result<Value> {
+    let value = write_queued_task_at(tr, serial, request, queued_count).await?;
     tr.set(
         &identity_key(
             request.namespace(),
@@ -567,18 +577,35 @@ async fn enqueue_task_at(
     serial: &str,
     request: &ManagementRequest,
 ) -> Result<Value> {
-    let ns = request.namespace();
-    let queued = read_page(
+    let queued = queued_page_at(tr, request.namespace(), serial).await?;
+    write_queued_task_at(tr, serial, request, queued.items.len()).await
+}
+
+async fn queued_page_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+) -> Result<Page<(Vec<u8>, Vec<u8>)>> {
+    Ok(read_page(
         tr,
         &library_prefix(ns, serial, b'q'),
         None,
         MAX_QUEUED,
         false,
     )
-    .await?;
-    if queued.items.len() >= MAX_QUEUED {
+    .await?)
+}
+
+async fn write_queued_task_at(
+    tr: &Transaction,
+    serial: &str,
+    request: &ManagementRequest,
+    queued_count: usize,
+) -> Result<Value> {
+    if queued_count >= MAX_QUEUED {
         return Err(CatalogError::ManagementQueueFull);
     }
+    let ns = request.namespace();
     let mut value = json!({"version":1,"library_serial":serial,"namespace":ns.to_string(),
         "operation":request.operation().to_string(),"epoch":request.epoch(),"request":request.value(),
         "fingerprint":request.fingerprint(),"status":"queued","created_at_millis":now(),
@@ -896,6 +923,127 @@ mod tests {
         append_component(&mut out, serial.as_bytes());
         out.push(b'h');
         out
+    }
+
+    #[tokio::test]
+    #[ignore = "需要隔离 FDB_TEST_CLUSTER；使用合成机械手声明，不访问设备"]
+    async fn rescan_admission_checks_capacity_and_inflight_in_a_mixed_queue() {
+        use crate::managed_catalog::{DeviceClaim, InitialRegistrationUpdate, RescanAdmission};
+        use crate::scsi::reservation::PrStatus;
+
+        let cluster = std::env::var("FDB_TEST_CLUSTER").unwrap();
+        let _network = unsafe { foundationdb::boot() };
+        let catalog = ManagedCatalog::open(Some(&cluster)).unwrap();
+        let ns = Uuid::new_v4();
+        let serial = format!("MIXED-{ns}");
+        let route = catalog
+            .init_test_whole_library_route(&serial, ns)
+            .await
+            .unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        let mut active = routing::encode_active(route);
+        active[0] = routing::DRIVE_ROUTE_VERSION;
+        tr.set(&routing::active_key(&serial), &active);
+        tr.commit().await.unwrap();
+        let claim = DeviceClaim {
+            node: 1,
+            round: 100,
+        };
+        let pr = PrStatus {
+            generation: 0,
+            keys: Vec::new(),
+            holder: None,
+        };
+        catalog
+            .begin_recall_changer(&serial, route, claim, &pr)
+            .await
+            .unwrap();
+        let issue = Uuid::new_v4();
+        for update in [
+            InitialRegistrationUpdate::Issue,
+            InitialRegistrationUpdate::Confirm,
+        ] {
+            catalog
+                .update_initial_registration(&serial, route, &serial, claim, issue, update)
+                .await
+                .unwrap();
+        }
+        catalog
+            .confirm_recall_changer(&serial, route, claim)
+            .await
+            .unwrap();
+
+        let tr = catalog.db.create_trx().unwrap();
+        let mut last_move = None;
+        for index in 0..MAX_QUEUED {
+            let intent = request(
+                ns,
+                &serial,
+                Uuid::from_u128(index as u128 + 1),
+                json!({"kind":"media-move","pool":null,"volume":null,
+                    "revision":null,"barcode":"TEST01L8","destination":"ieslot"}),
+            );
+            let task = enqueue_visible_task_at(&tr, &serial, &intent, index)
+                .await
+                .unwrap();
+            last_move = Some((intent, task));
+        }
+        tr.commit().await.unwrap();
+        let first = request(
+            ns,
+            &serial,
+            Uuid::from_u128(10_001),
+            json!({"kind":"library-rescan"}),
+        );
+        let second = request(
+            ns,
+            &serial,
+            Uuid::from_u128(10_002),
+            json!({"kind":"library-rescan"}),
+        );
+        let started = std::time::Instant::now();
+        match catalog.admit_changer_rescan(&serial, route, &first).await {
+            Err(error) => assert!(
+                matches!(error.domain(), CatalogError::ManagementQueueFull),
+                "{error:?}"
+            ),
+            Ok(_) => panic!("满队列受理了扫描"),
+        }
+        eprintln!("满队列拒绝耗时 {:?}", started.elapsed());
+
+        let (intent, task) = last_move.unwrap();
+        let tr = catalog.db.create_trx().unwrap();
+        cancel_queued_at(&tr, &serial, claim.round, &intent, task)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        let started = std::time::Instant::now();
+        let (one, two) = tokio::join!(
+            catalog.admit_changer_rescan(&serial, route, &first),
+            catalog.admit_changer_rescan(&serial, route, &second),
+        );
+        let (admitted, existing) = match (one.unwrap(), two.unwrap()) {
+            (RescanAdmission::Accepted(admitted), RescanAdmission::InProgress(existing))
+            | (RescanAdmission::InProgress(existing), RescanAdmission::Accepted(admitted)) => {
+                (admitted, existing)
+            }
+            _ => panic!("同库并发扫描应只受理一次"),
+        };
+        assert_eq!(admitted, existing);
+        eprintln!("99 条其他任务时并发受理耗时 {:?}", started.elapsed());
+
+        let third = request(
+            ns,
+            &serial,
+            Uuid::from_u128(10_003),
+            json!({"kind":"library-rescan"}),
+        );
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            catalog.admit_changer_rescan(&serial, route, &third).await.unwrap(),
+            RescanAdmission::InProgress(existing) if existing == admitted
+        ));
+        eprintln!("队尾扫描冲突耗时 {:?}", started.elapsed());
     }
 
     #[tokio::test]

@@ -717,7 +717,9 @@ impl FdbClient {
             ManagementIntent::Native { .. } => {
                 return Err(invalid("原生变更请使用prepare_control固定请求"));
             }
-            ManagementIntent::LibraryRescan => {}
+            ManagementIntent::LibraryRescan => {
+                return Err(invalid("带库扫描仅支持提交新扫描，请使用 rescan_library"));
+            }
             ManagementIntent::TapeAssign {
                 barcode,
                 pool_selector,
@@ -771,9 +773,7 @@ impl FdbClient {
                 }
                 json!({"version":1,"library":library,"namespace":namespace,"epoch":context["window"]["accepting"],"operation":Uuid::new_v4().to_string(),"change":{"kind":"media-assign","barcode":barcode,"pool":pool["pool"]["id"],"volume":Uuid::new_v4().to_string(),"confirm_format":confirm_format,"force_format":force_format}})
             }
-            ManagementIntent::LibraryRescan => {
-                json!({"version":1,"library":library,"namespace":namespace,"epoch":context["window"]["accepting"],"operation":Uuid::new_v4().to_string(),"change":{"kind":"library-rescan"}})
-            }
+            ManagementIntent::LibraryRescan => unreachable!("扫描请求在联网前拒绝"),
             ManagementIntent::TapeMove {
                 barcode,
                 destination,
@@ -845,6 +845,9 @@ impl FdbClient {
     /// Requires the exact checkpoint saved before the first mutation request.
     pub fn submit_management(&self, checkpoint: &Path) -> Result<Value> {
         let p = ManagementRequestFile::load(checkpoint)?;
+        if p.request["change"]["kind"] == "library-rescan" {
+            return Err(invalid("带库扫描仅支持提交新扫描，请使用 rescan_library"));
+        }
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW)
@@ -872,11 +875,7 @@ impl FdbClient {
                 ),
                 vec![202],
             ),
-            ManagementIntent::LibraryRescan => (
-                "POST",
-                format!("{}/library/rescan", base(&p.library)?),
-                vec![202],
-            ),
+            ManagementIntent::LibraryRescan => unreachable!("扫描请求在提交前拒绝"),
             ManagementIntent::TapeMove { barcode, .. } => (
                 "POST",
                 format!("{}/tapes/{}/move", base(&p.library)?, encode_query(barcode)),
@@ -1070,7 +1069,45 @@ fn check_task(task: &Value, p: &ManagementRequestFile) -> Result<()> {
     requests::verify_task_for_request(&p.request, task)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LibraryRescanSubmission {
+    Accepted(crate::management_task_id::ManagementTaskId),
+    InProgress(crate::management_task_id::ManagementTaskId),
+}
+
 impl FdbClient {
+    /// Submit a fresh scan unless the library already has a queued or running scan.
+    pub fn rescan_library(&self, library: &str) -> Result<LibraryRescanSubmission> {
+        use crate::management_task_id::ManagementTaskId;
+
+        let route = format!("{}/library/rescan", base(library)?);
+        let response = self.writer_request("POST", &route, None, &[])?;
+        let successful_status = (200..300).contains(&response.status);
+        let in_progress =
+            response.status == 409 && response.json()["error"] == "rescan_in_progress";
+        let id = parsed(response, &[if in_progress { 409 } else { 202 }])
+            .and_then(|receipt| {
+                receipt["task_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<ManagementTaskId>().ok())
+                    .filter(|id| id.library == library)
+                    .ok_or_else(|| ClientError::Verification("扫描回执任务号无效或带库不符".into()))
+            })
+            .map_err(|error| match error {
+                ClientError::Verification(reason) if successful_status => {
+                    ClientError::Indeterminate(format!(
+                        "带库 {library} 的扫描可能已受理，回执无法核验：{reason}。请使用 task list -l {library} 核对"
+                    ))
+                }
+                other => other,
+            })?;
+        Ok(if in_progress {
+            LibraryRescanSubmission::InProgress(id)
+        } else {
+            LibraryRescanSubmission::Accepted(id)
+        })
+    }
+
     pub fn management_task_by_id(
         &self,
         id: &crate::management_task_id::ManagementTaskId,
@@ -1226,73 +1263,276 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn rescan_reuses_the_durable_management_protocol_and_rejects_bad_receipts() {
+    fn rescan_preserves_definite_queue_rejection_without_resubmitting() {
         use super::super::tests::{response, server};
-        let mut p = prepared();
-        p.input = ManagementIntent::LibraryRescan;
-        p.request = json!({"version":1,"library":p.library,"namespace":p.namespace,"epoch":1,"operation":Uuid::new_v4().to_string(),"change":{"kind":"library-rescan"}});
-        p.fingerprint = p.digest();
-        let dir = dir();
-        let path = dir.join("rescan.json");
-        p.save_new(&path).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let receipt = queued(&p);
-        let (address, worker) = server(response(202, &receipt.to_string()), Duration::ZERO);
-        let task = FdbClient::new([address])
-            .unwrap()
-            .submit_management(&path)
-            .unwrap();
-        assert_eq!(task, receipt);
-        assert!(
-            String::from_utf8(worker.join().unwrap())
+
+        for (body, rejected) in [
+            (r#"{"error":"queue_full","detail":"队列已满"}"#, true),
+            (r#"{"error":"rate_limit"}"#, false),
+        ] {
+            let (address, worker) = server(response(429, body), Duration::ZERO);
+            let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fallback.set_nonblocking(true).unwrap();
+            let client = FdbClient::new([address, fallback.local_addr().unwrap().to_string()])
                 .unwrap()
-                .starts_with("POST /libraries/LIB%20%E4%B8%AD%E6%96%87/admin/library/rescan ")
-        );
-        // Losing a POST response must lead to a GET of the same operation.
-        for failure in [Vec::new(), response(503, "{}")] {
-            let (a, first) = server(failure, Duration::ZERO);
-            let (b, second) = server(response(200, &receipt.to_string()), Duration::ZERO);
-            let recovered = FdbClient::new([a, b])
-                .unwrap()
-                .with_timeouts(Duration::from_secs(1), Duration::from_secs(2))
-                .submit_management(&path)
-                .unwrap();
-            assert_eq!(recovered, receipt);
-            assert!(first.join().unwrap().starts_with(b"POST "));
-            let get = String::from_utf8(second.join().unwrap()).unwrap();
+                .with_timeouts(Duration::from_secs(2), Duration::from_millis(500));
+            let error = client.rescan_library("LIB").unwrap_err();
+            if rejected {
+                assert!(
+                    matches!(error, ClientError::Rejected { status: 429, body: actual }
+                    if serde_json::from_str::<Value>(&actual).unwrap()["error"] == "queue_full")
+                );
+            } else {
+                assert!(matches!(error, ClientError::Indeterminate(_)));
+            }
             assert!(
-                get.starts_with("GET ") && get.contains(p.request["operation"].as_str().unwrap())
+                worker
+                    .join()
+                    .unwrap()
+                    .starts_with(b"POST /libraries/LIB/admin/library/rescan ")
+            );
+            assert_eq!(
+                fallback.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
             );
         }
-        let mut malformed = vec!["null".to_owned(), json!({"status":"succeeded"}).to_string()];
-        for (field, bad) in [
-            ("fingerprint", json!("0".repeat(64))),
-            ("created_at_millis", json!(0)),
-            ("owner_epoch", json!(5)),
-            ("result", json!({})),
-            ("extra", json!(true)),
-            ("execution", json!({"phase":"confirmed"})),
-        ] {
-            let mut value = receipt.clone();
-            value[field] = bad;
-            malformed.push(value.to_string());
-        }
-        for body in malformed {
-            let (address, worker) = server(response(202, &body), Duration::ZERO);
-            assert!(matches!(
-                FdbClient::new([address]).unwrap().submit_management(&path),
-                Err(ClientError::Indeterminate(_))
-            ));
-            worker.join().unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-        let loaded = ManagementRequestFile::load(&path).unwrap();
-        assert!(loaded.matches(&p.library, &ManagementIntent::LibraryRescan));
-        p.request["change"]["force"] = json!(true);
-        p.fingerprint = p.digest();
-        assert!(p.validate().is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn rescan_skips_metadata_only_endpoints_without_waiting_for_retry_budget() {
+        use super::super::tests::{response, server};
+
+        let readonly =
+            r#"{"error":"writer_route_unavailable","dispatched":false,"reason":"metadata_only"}"#;
+        let (first, first_request) = server(response(503, readonly), Duration::ZERO);
+        let (second, second_request) = server(response(503, readonly), Duration::ZERO);
+        let client = FdbClient::new([first, second])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(4), Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        assert!(matches!(client.rescan_library("LIB"),
+            Err(ClientError::Rejected { status: 503, body })
+                if serde_json::from_str::<Value>(&body).unwrap()["reason"] == "metadata_only"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let route = b"POST /libraries/LIB/admin/library/rescan ";
+        assert!(first_request.join().unwrap().starts_with(route));
+        assert!(second_request.join().unwrap().starts_with(route));
+    }
+
+    #[tokio::test]
+    async fn rescan_retries_busy_owner_without_revisiting_metadata_only_endpoint() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let id = format!("{}:LIB:1:{}", Uuid::new_v4(), Uuid::new_v4());
+        let mut endpoints = Vec::new();
+        let mut counts = Vec::new();
+        let mut servers = Vec::new();
+        for metadata_only in [true, false] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let requests = count.clone();
+            let task_id = id.clone();
+            let app = Router::new().route(
+                "/libraries/LIB/admin/library/rescan",
+                post(move || async move {
+                    let attempt = requests.fetch_add(1, Ordering::Relaxed);
+                    if metadata_only || attempt == 0 {
+                        let mut body =
+                            json!({"error":"writer_route_unavailable","dispatched":false});
+                        if metadata_only {
+                            body["reason"] = json!("metadata_only");
+                        }
+                        (StatusCode::SERVICE_UNAVAILABLE, body.to_string())
+                    } else {
+                        (StatusCode::ACCEPTED, json!({"task_id":task_id}).to_string())
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoints.push(listener.local_addr().unwrap().to_string());
+            counts.push(count);
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+        }
+        endpoints.insert(1, endpoints[0].clone());
+        let result = tokio::task::spawn_blocking(move || {
+            FdbClient::new(endpoints)
+                .unwrap()
+                .with_timeouts(Duration::from_secs(4), Duration::from_secs(1))
+                .rescan_library("LIB")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            result,
+            LibraryRescanSubmission::Accepted(id.parse().unwrap())
+        );
+        assert_eq!(counts[0].load(Ordering::Relaxed), 1);
+        assert_eq!(counts[1].load(Ordering::Relaxed), 2);
+        for server in servers {
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn rescan_reports_connection_failure_when_only_some_endpoints_are_metadata_only() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/libraries/LIB/admin/library/rescan",
+            post(move || async move {
+                requests.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"error":"writer_route_unavailable","dispatched":false,"reason":"metadata_only"}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Keep this address reserved without listening so connect is refused.
+        let unused = tokio::net::TcpSocket::new_v4().unwrap();
+        unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let unreachable = unused.local_addr().unwrap().to_string();
+        for retry in [Duration::ZERO, Duration::from_millis(400)] {
+            for readonly_first in [true, false] {
+                let before = attempts.load(Ordering::Relaxed);
+                let mut endpoints = [address.clone(), unreachable.clone()];
+                if !readonly_first {
+                    endpoints.reverse();
+                }
+                let result = tokio::task::spawn_blocking(move || {
+                    FdbClient::new(endpoints)
+                        .unwrap()
+                        .with_timeouts(retry, Duration::from_secs(1))
+                        .rescan_library("LIB")
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(result, Err(ClientError::NoLeader(_))),
+                    "{result:?}"
+                );
+                assert_eq!(attempts.load(Ordering::Relaxed), before + 1);
+            }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn rescan_does_not_retry_a_catalog_unavailable_response_without_dispatch_proof() {
+        use super::super::tests::{response, server};
+
+        let (address, worker) = server(
+            response(503, r#"{"error":"catalog_unavailable","retryable":true}"#),
+            Duration::ZERO,
+        );
+        let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        fallback.set_nonblocking(true).unwrap();
+        let result = FdbClient::new([address, fallback.local_addr().unwrap().to_string()])
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(1))
+            .rescan_library("LIB");
+        assert!(
+            matches!(result, Err(ClientError::Indeterminate(_))),
+            "{result:?}"
+        );
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .starts_with(b"POST /libraries/LIB/admin/library/rescan ")
+        );
+        assert_eq!(
+            fallback.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn rescan_treats_unverifiable_success_as_indeterminate_without_resubmitting() {
+        use super::super::tests::{response, server};
+
+        let other = json!({
+            "task_id": format!("{}:OTHER:1:{}", Uuid::new_v4(), Uuid::new_v4())
+        })
+        .to_string();
+        for (status, body, expected_reason) in [
+            (202, "{}", "任务号无效"),
+            (202, "{", "不是JSON对象"),
+            (202, other.as_str(), "带库不符"),
+            (200, "{}", "成功状态200与协议不符"),
+        ] {
+            let (address, worker) = server(response(status, body), Duration::ZERO);
+            let fallback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fallback.set_nonblocking(true).unwrap();
+            let client = FdbClient::new([address, fallback.local_addr().unwrap().to_string()])
+                .unwrap()
+                .with_timeouts(Duration::from_secs(2), Duration::from_millis(500));
+            let error = client.rescan_library("LIB").unwrap_err();
+            assert!(matches!(error, ClientError::Indeterminate(reason)
+                if reason.contains(expected_reason) && reason.contains("task list -l LIB")));
+            assert!(
+                worker
+                    .join()
+                    .unwrap()
+                    .starts_with(b"POST /libraries/LIB/admin/library/rescan ")
+            );
+            assert_eq!(
+                fallback.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn rescan_saved_requests_are_rejected_before_contacting_a_server() {
+        let mut p = prepared();
+        let change = json!({"kind":"library-rescan"});
+        p.request = json!({"version":1,"library":p.library,"namespace":p.namespace,"epoch":1,
+            "operation":Uuid::new_v4().to_string(),"change":change});
+        let root = dir();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = FdbClient::new([listener.local_addr().unwrap().to_string()])
+            .unwrap()
+            .with_timeouts(Duration::ZERO, Duration::from_millis(200));
+        for (index, intent) in [
+            ManagementIntent::LibraryRescan,
+            ManagementIntent::Native { change },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.input = intent;
+            p.fingerprint = p.digest();
+            let path = root.join(format!("rescan-{index}.json"));
+            p.save_new(&path).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let error = client.submit_management_saved(&path).unwrap_err();
+            assert!(error.to_string().contains("仅支持提交新扫描"), "{error:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn move_checkpoint_pins_assignment_and_never_re_resolves_during_replay() {
         use super::super::tests::{response, server};

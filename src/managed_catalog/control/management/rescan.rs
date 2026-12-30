@@ -4,6 +4,11 @@ use super::*;
 use crate::managed_catalog::drive_ownership::recall::{ready_changer_at, require_changer};
 use crate::managed_catalog::{ChangerRescanSample, DeviceClaim};
 
+pub(crate) enum RescanAdmission {
+    Accepted(Value),
+    InProgress(Value),
+}
+
 fn rescan_request(
     serial: &str,
     route: ActiveLibraryRoute,
@@ -215,13 +220,57 @@ pub(in crate::managed_catalog) async fn queued_changer_task_at(
     Ok(None)
 }
 
+async fn queued_rescan_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    page: &Page<(Vec<u8>, Vec<u8>)>,
+) -> Result<Option<Value>> {
+    if page.next.is_some() {
+        return Err(CatalogError::Corrupt("管理队列超过上限"));
+    }
+    let prefix = library_prefix(ns, serial, b'q');
+    let window = window(tr, ns).await?;
+    // The non-snapshot queue range protects membership and capacity. A task's
+    // request is immutable while queued or running, so unrelated status writes
+    // do not need to conflict with rescan admission.
+    for batch in page.items.chunks(16) {
+        let mut reads = Vec::with_capacity(batch.len());
+        for (key, raw) in batch {
+            if key.len() != prefix.len() + 24 || !raw.is_empty() {
+                return Err(CatalogError::Corrupt("管理队列索引编码"));
+            }
+            let epoch = read_u64(&key[prefix.len()..prefix.len() + 8]);
+            let operation = uuid_from(&key[prefix.len() + 8..])?;
+            require_retained(window, epoch, operation)?;
+            // FDB starts the point read when get() is called.
+            let receipt = tr.get(&identity_key(ns, serial, b'o', epoch, operation), true);
+            reads.push((epoch, operation, receipt));
+        }
+        for (epoch, operation, receipt) in reads {
+            let raw = receipt
+                .await?
+                .ok_or(CatalogError::Corrupt("管理队列存在孤立请求"))?;
+            let value = task(&raw, serial, ns, epoch, operation)?;
+            if !matches!(value["status"].as_str(), Some("queued" | "running")) {
+                return Err(CatalogError::Corrupt("管理回执与排队索引不符"));
+            }
+            if value["request"]["change"]["kind"] == "library-rescan" {
+                let (_, verified) = task_for_identity(tr, serial, ns, epoch, operation).await?;
+                return Ok(Some(verified));
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl ManagedCatalog {
     pub(crate) async fn admit_changer_rescan(
         &self,
         serial: &str,
         route: ActiveLibraryRoute,
         request: &ManagementRequest,
-    ) -> Result<Value> {
+    ) -> Result<RescanAdmission> {
         rescan_request(serial, route, request)?;
         self.db
             .run(|tr, _| async move {
@@ -248,7 +297,13 @@ impl ManagedCatalog {
                             if saved["fingerprint"] != request.fingerprint() {
                                 return Err(CatalogError::Invalid("管理请求身份已由不同参数使用"));
                             }
-                            return Ok(saved);
+                            return Ok(RescanAdmission::Accepted(saved));
+                        }
+                        // The queue entry survives the transition to running and
+                        // is cleared atomically on completion or cancellation.
+                        let queued = queued_page_at(&tr, ns, serial).await?;
+                        if let Some(task) = queued_rescan_at(&tr, ns, serial, &queued).await? {
+                            return Ok(RescanAdmission::InProgress(task));
                         }
                         handoff::drive::require_admitting(&tr, ns, serial).await?;
                         if ready_changer_at(&tr, ns, serial).await?.is_none() {
@@ -257,8 +312,9 @@ impl ManagedCatalog {
                         if request.epoch() != window(&tr, ns).await?.accepting {
                             return Err(CatalogError::Invalid("管理请求代次已关闭"));
                         }
-                        enqueue_at(&tr, serial, request)
+                        enqueue_visible_task_at(&tr, serial, request, queued.items.len())
                             .await
+                            .map(RescanAdmission::Accepted)
                             .map_err(notifications::atomic_error)
                     }
                     .await,

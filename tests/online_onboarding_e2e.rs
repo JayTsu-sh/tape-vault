@@ -925,20 +925,22 @@ async fn submit_and_wait_rescan(
     addr: SocketAddr,
     prefix: &str,
     headers: &[(&str, &str)],
-    rescan: &Value,
-) -> String {
-    let epoch = rescan["epoch"].as_u64().unwrap();
-    let operation = rescan["operation"].as_str().unwrap();
+) -> tape_rs::management_task_id::ManagementTaskId {
     let (status, body) = http_request(
         addr,
         "POST",
         &format!("{prefix}/library/rescan"),
         headers,
-        Some(rescan),
+        None,
     )
     .await;
     assert_eq!(status, 202, "{body}");
-    let task = format!("tasks/{epoch}/{operation}");
+    let id: tape_rs::management_task_id::ManagementTaskId = body["task_id"]
+        .as_str()
+        .expect("扫描回执任务号")
+        .parse()
+        .unwrap();
+    let task = format!("tasks/{}/{}", id.epoch, id.operation);
     wait_for_admin_task(
         addr,
         &format!("{prefix}/{task}"),
@@ -946,7 +948,7 @@ async fn submit_and_wait_rescan(
         Duration::from_secs(20),
     )
     .await;
-    task
+    id
 }
 
 async fn wait_for_admin_task(
@@ -1050,17 +1052,18 @@ async fn hot_onboard_second_library_with_fc_multipath_without_disrupting_first()
         .insert_cartridge(SimCartridge::blank("R15AL8", 1 << 30), 0)
         .unwrap();
 
-    let (status, context) = http_request(addr, "GET", &format!("{admin}/context"), &[], None).await;
-    assert_eq!(status, 200, "{context}");
-    submit_and_wait_rescan(
+    let (status, receipt) =
+        http_request(addr, "POST", &format!("{admin}/library/rescan"), &[], None).await;
+    assert_eq!(status, 202, "{receipt}");
+    let id: tape_rs::management_task_id::ManagementTaskId =
+        receipt["task_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(id.library, lib_a_serial);
+    assert_eq!(id.namespace, ns_a);
+    wait_for_admin_task(
         addr,
-        &admin,
+        &format!("{admin}/tasks/{}/{}", id.epoch, id.operation),
         &headers,
-        &json!({
-            "version": 1, "library": lib_a_serial, "namespace": ns_a,
-            "epoch":context["window"]["accepting"], "operation":Uuid::new_v4(),
-            "change":{"kind":"library-rescan"}
-        }),
+        Duration::from_secs(20),
     )
     .await;
     let pool = Uuid::new_v4();
@@ -3516,30 +3519,27 @@ async fn partial_owner_scenario(committed: bool) {
     if !committed {
         let endpoints = [partial.addr.to_string(), peer.addr.to_string()];
         let library = serial_b.clone();
-        let ns = Uuid::parse_str(namespace).unwrap();
-        tokio::task::spawn_blocking(move || {
-            use tape_rs::client::fdb::{FdbClient, management::ManagementIntent};
-            let peer = FdbClient::new([endpoints[1].clone()]).unwrap();
+        let first_task = tokio::task::spawn_blocking(move || {
+            use tape_rs::client::fdb::{FdbClient, LibraryRescanSubmission};
             let reader = FdbClient::new(endpoints).unwrap();
-            let prepare = reader.prepare_control(&library, ns, json!({"kind":"library-rescan"}));
-            let file = std::env::temp_dir().join(format!("rescan-{}", Uuid::new_v4()));
-            peer.prepare_management(&library, ManagementIntent::LibraryRescan)
-                .unwrap()
-                .save_new(&file)
-                .unwrap();
-            let first = reader.submit_management(&file).unwrap();
-            let replay = reader.submit_management(&file);
-            std::fs::remove_file(file).unwrap();
-            assert!(
-                prepare.is_ok() && replay.is_ok(),
-                "prepare {:?}, replay {replay:?}",
-                prepare.err()
-            );
-            assert!(first["operation"].is_string(), "{first}");
-            assert_eq!(first["operation"], replay.unwrap()["operation"]);
+            let LibraryRescanSubmission::Accepted(id) = reader.rescan_library(&library).unwrap()
+            else {
+                panic!("空队列应受理扫描");
+            };
+            id
         })
         .await
         .unwrap();
+        wait_for_admin_task(
+            peer.addr,
+            &format!(
+                "{prefix}/tasks/{}/{}",
+                first_task.epoch, first_task.operation
+            ),
+            &correct,
+            Duration::from_secs(20),
+        )
+        .await;
     }
     // Submit on the mounted peer and read back the same identities on the partial owner.
     let logical_path = format!("{prefix}/logical-libraries");
@@ -3780,13 +3780,8 @@ async fn partial_owner_scenario(committed: bool) {
     library_b
         .insert_cartridge(SimCartridge::blank(selected_barcode, 1 << 30), 1)
         .unwrap();
-    let operation = Uuid::new_v4();
-    let epoch = context["window"]["accepting"].as_u64().unwrap();
-    let rescan = json!({
-        "version": 1, "library": serial_b, "namespace": namespace,
-        "epoch": epoch, "operation": operation, "change": {"kind": "library-rescan"}
-    });
-    let task = submit_and_wait_rescan(peer.addr, &prefix, &correct, &rescan).await;
+    let id = submit_and_wait_rescan(peer.addr, &prefix, &correct).await;
+    let task = format!("tasks/{}/{}", id.epoch, id.operation);
     let preview =
         json!({"version":1,"name":"selected","file_limit":1000,"tapes":[selected_barcode]});
     let (status, body) = http_request(
@@ -3804,7 +3799,7 @@ async fn partial_owner_scenario(committed: bool) {
         "POST",
         &format!("{prefix}/library/rescan"),
         &correct,
-        Some(&rescan),
+        None,
     )
     .await;
     assert_eq!(status, 503, "{body}");
@@ -3846,7 +3841,7 @@ async fn partial_owner_scenario(committed: bool) {
         if resource == receipt {
             assert_eq!(body["id"], selection.to_string());
         } else if resource == task {
-            assert_eq!(body["operation"], operation.to_string());
+            assert_eq!(body["operation"], id.operation.to_string());
         } else if resource == show {
             assert_eq!(body["pool"]["id"], pool_id.to_string());
         } else {
@@ -6126,12 +6121,19 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
                                 })
                         })
                 });
-                if recovered && holder != Some(original_holder) {
+                let changer_ready = restarted.nodes.iter().any(|node| {
+                    node.attached_statuses
+                        .lock()
+                        .unwrap()
+                        .get(&serial)
+                        .is_some_and(|status| status.lock().unwrap().executor_ready)
+                });
+                if recovered && holder != Some(original_holder) && changer_ready {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "已装带驱动器恢复超时，当前 PR：{holder:?}"
+                    "驱动器或机械手恢复超时，驱动器 PR：{holder:?}，机械手就绪：{changer_ready}"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -6157,10 +6159,7 @@ async fn onboarding_preserves_tapes_in_drives_and_storage_slots() {
             let namespace = context["namespace"].as_str().unwrap();
             let headers = [("x-tapers-catalog-namespace", namespace)];
             let epoch = context["window"]["accepting"].as_u64().unwrap();
-            submit_and_wait_rescan(addr, &admin, &headers, &json!({
-                "version":1,"library":serial,"namespace":namespace,"epoch":epoch,"operation":Uuid::new_v4(),
-                "change":{"kind":"library-rescan"}
-            })).await;
+            submit_and_wait_rescan(addr, &admin, &headers).await;
             let before = topology.command_log().len();
             let operation = Uuid::new_v4();
             let (status, queued) = http_request(

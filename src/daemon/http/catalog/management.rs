@@ -53,6 +53,9 @@ pub(super) async fn prepare(
         Ok(request) => request,
         Err(r) => return r,
     };
+    if request.value()["change"]["kind"] == "library-rescan" {
+        return invalid("带库扫描仅支持专用空正文提交入口");
+    }
     if let Err(error) = ManagementRequest::parse(request.value().clone()) {
         return catalog_error(error);
     }
@@ -90,18 +93,13 @@ pub(super) async fn admit(
         Err(response) => return response,
     };
     let kind = intent.value()["change"]["kind"].as_str();
+    if kind == Some("library-rescan") {
+        return invalid("带库扫描仅支持专用空正文提交入口");
+    }
     if ctx.upload_budget.is_none()
         && !matches!(
             kind,
-            Some(
-                "pool"
-                    | "pool-delete"
-                    | "tape"
-                    | "drive"
-                    | "library-rescan"
-                    | "media-assign"
-                    | "media-move"
-            )
+            Some("pool" | "pool-delete" | "tape" | "drive" | "media-assign" | "media-move")
         )
     {
         return reply(
@@ -145,11 +143,7 @@ pub(super) async fn admit(
                 .admit_changer_move(&serial, route, &intent)
                 .await
         }
-        _ => {
-            ctx.catalog
-                .admit_changer_rescan(&serial, route, &intent)
-                .await
-        }
+        _ => return invalid("不支持的管理变更"),
     };
     match result {
         Ok(task) => reply(

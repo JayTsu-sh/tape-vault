@@ -3,26 +3,24 @@
 `library rescan` 是持久异步管理任务，刷新设备库存和巡检结果。它使用当前带库 owner 的受管设备线程，不调用 EE，不搬带、不装卸、不格式化，也不导入 LTFS 文件索引。`library list/show` 和 `tape list/show` 查询扫描缓存；文件索引导入由 `tape import` 负责。
 
 ```bash
-ltfsctl -e NODE:7411 --library SERIAL library rescan --request rescan.json
-ltfsctl -e NODE:7411 --library SERIAL task show --request rescan.json
-ltfsctl -e NODE:7411 --library SERIAL task cancel --request rescan.json
+ltfsctl -e NODE:7411 library rescan -l SERIAL
+ltfsctl -e NODE:7411 task show TASK_ID
+ltfsctl -e WRITER:7411 task cancel TASK_ID
 ```
 
-必须显式指定带库，不接受全局 `--pool`。首次提交前以独占创建、0600、文件和父目录 fsync 保存原请求。重试执行同一命令并使用同一文件，不要删除文件、换 operation 或重新生成 epoch。文件只保存请求身份，任务状态以 FDB 为准；池管理共用这一套检查点机制。
+省略 `-l` 会逐库提交所有已配置带库。多库扫描时，每个库一旦返回新任务或在途任务的号码，CLI 立即将该库的状态和任务号写到 stderr，最后在 stdout 输出汇总 JSON。同一库发生冲突时继续提交其他库。只要有库未确认创建新任务，命令最终以非零状态退出。
 
-返回 queued 或 HTTP 202 只代表接收任务。用 `task show` 查询至 succeeded、failed 或 cancelled。queued 可以取消；running 不接受取消，不能把正在执行的设备命令当作已停止。返回 failed 时保留原设备错误和巡检时间，旧完整库存与 last_success 保留。
+HTTP 客户端可直接发送空正文的 `POST /libraries/SERIAL/admin/library/rescan`。服务端在 FDB 登记任务后返回 `202 Accepted` 和 `{"task_id":"NAMESPACE:SERIAL:EPOCH:OPERATION"}`，设备扫描随后执行。已有排队或运行中的扫描时返回 `409 Conflict` 和 `{"error":"rescan_in_progress","task_id":"…"}`，其中任务号指向现有任务。同一事务检查在途扫描并登记新任务。当前任务到达终态后，可再次提交新扫描。Rust SDK 的 `FdbClient::rescan_library` 使用同一入口。
 
-专用 `POST /libraries/SERIAL/admin/library/rescan` 对同一请求的终态重放仍返回 HTTP 202，正文返回原任务和原回执，不重新扫描。判断结果须读取正文的 `status` 或查询原任务，不能把 202 等同于 queued，也不能要求终态重放必须返回 200。
+`task show` 查询至 `succeeded`、`failed` 或 `cancelled`。HTTP 查询用 `GET /libraries/SERIAL/admin/tasks/EPOCH/OPERATION`。`owner-readonly` 端点可以提交和查询扫描。取消排队任务须使用挂载该库的 `owner-writable` 端点，向同一路径加 `/cancel` 发送 POST。查询和取消均通过 `x-tapers-catalog-namespace` 请求头携带任务号中的 namespace。已经运行的扫描须等待原回执。
 
-HTTP：先 GET `/libraries/SERIAL/admin/context` 获取 namespace 和管理窗口 accepting，再 POST `/libraries/SERIAL/admin/library/rescan`。POST 必须有且只有一个 `x-tapers-catalog-namespace` 头，正文严格为：
+提交响应丢失或成功回执无法核验时，可用 `task list -l SERIAL` 核对受理结果。再次发送空正文是一次新提交，仍受同库在途检查约束。
 
-```json
-{"version":1,"library":"SERIAL","namespace":"NAMESPACE_UUID","epoch":1,"operation":"OPERATION_UUID","change":{"kind":"library-rescan"}}
-```
+扫描提交只接受空正文。HTTP 通用管理请求及其准备接口会拒绝 `library-rescan` 请求体。Rust SDK 通过 `rescan_library(serial)` 提交新扫描，保存文件的提交接口会拒绝扫描请求。`ltfsctl library rescan` 已移除 `--request`，旧脚本应改为 `library rescan -l SERIAL`，并用返回的任务号查询状态。
 
-UUID 使用规范非零值，epoch 使用原 accepting；未知或重复字段拒绝。查询 GET `/libraries/SERIAL/admin/tasks/EPOCH/OPERATION`，取消 POST 同路径加 `/cancel`。非 owner 管理入口最多转发一次；元数据只读模式拒绝提交。HTTP 接收线程不访问设备。
+所有扫描受理节点升级后，同库单任务限制才对集群所有入口生效。升级前已登记的扫描任务沿原队列执行。元数据只读入口允许查询任务，提交由 owner 服务受理。元数据只读端点返回 HTTP 503、`error: "writer_route_unavailable"`、`dispatched: false` 和 `reason: "metadata_only"`。SDK 在本次提交中跳过已确认只读的端点，继续尝试其他端点。所有端点都明确只读时立即返回拒绝。扫描提交在查询带库路由或读取管理窗口时若遇到临时 FDB 故障，服务端同样返回 `dispatched: false`，SDK 可以尝试其他端点。开始入队后，结果不确定的请求须先核对任务记录。
 
-执行顺序：持久 running 回执确认 → 新的完整库存采样 → 原样本库存确认 → 原样本巡检确认 → 根据已发布事实写任务终态。成功结果包含 captured_at、node、round、库存计数和语义指纹。周期采集与显式扫描共用一个发布器：先结清旧 pending，终态回执未知时暂停新采样，保留原时间和正文。
+执行时先持久化 `running`，再采样完整库存。成功时在同一个 FDB 事务中提交库存、巡检和任务终态。失败时保留设备诊断及尝试时间，沿用上一次完整库存和 `last_success`。当前 owner 提交回执未确认时保留原样本，优先确认原提交。
 
 执行需要同一库、路由、冻结点和 owner 轮次，实际 Serving 多数派许可及同源设备守护。FDB 超时、失权或回执未知不等于未提交；保留原意图，按原身份核对。元数据等待预算为5秒并每25毫秒复核资格，失败退避并加入抖动。持久损坏停止当前轮次，保留诊断，不自动修复。
 
@@ -30,7 +28,7 @@ UUID 使用规范非零值，epoch 使用原 accepting；未知或重复字段�
 
 EE 命令文档说明 rescan 刷新带库资源，show 读取缓存。本实现复用现有完整 READ ELEMENT STATUS 采集，不声称复制 EE 内部尚未观测的完整 SCSI 调用序列。
 
-## 真实 B 库验收（2026-11-06）
+## 真实 B 库验收（2026-11-06，旧版请求协议）
 
 实际部署源码 `4e2e63431fd2591c8d7362c3f262ded961159e16`，三节点使用原 B-only 配置、新三节点 FDB 和既有 namespace。非 owner 208 入口的 CLI 与 HTTP 均完成异步扫描，得到提交后的 8 盘磁带、2 个驱动器新观测；三节点查询和原请求重放返回相同终态。完整新增事件范围为六条任务状态事件，没有新增库存或巡检事件。负 namespace、未知字段及错误任务种类在 208 入口被拒绝。
 
