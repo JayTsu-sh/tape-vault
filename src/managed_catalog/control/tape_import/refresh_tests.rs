@@ -2446,6 +2446,12 @@ fn shared_record_reclaim_pair_migrates_live_split_member() {
 }
 
 #[test]
+#[ignore = "隔离 FDB 与双驱模拟库，分页共享组结清后回收并核对原 PUT 回执"]
+fn shared_record_reclaim_pair_migrates_paged_split_member() {
+    run_body_fixture(BodyCase::PagedSharedReclaim);
+}
+
+#[test]
 #[ignore = "隔离 FDB；共享原组 DP Full 独立结清"]
 fn deferred_shared_record_dp_full_retains_original_ip() {
     run_body_fixture(BodyCase::SharedDeferredCheckpoint(9));
@@ -3432,6 +3438,7 @@ enum BodyCase {
     SharedDeferredReclaim,
     SharedReclaimPair,
     SharedReclaimAllLive,
+    PagedSharedReclaim,
     SharedDeferredFault(u8),
     SharedPublish,
     SharedLifecycle,
@@ -3869,6 +3876,30 @@ async fn assert_original_shared_receipt(
     assert_eq!(receipt.receipt, *original);
 }
 
+// The old UUID has already been replaced. A retained original must still
+// depend on the exact DP checkpoint. Discard this transaction without committing.
+async fn assert_reclaimed_paged_receipt_requires_checkpoint(
+    catalog: &ManagedCatalog,
+    route: ActiveLibraryRoute,
+    intent: &ActiveFileIntent,
+    original: &crate::managed_catalog::CommitReceipt,
+) {
+    let tr = catalog.db.create_trx().unwrap();
+    let request = intent.request();
+    let read = || ManagedCatalog::original_result_at(&tr, &request, route, None);
+    let expected = Some(PublishOutcome::AlreadyApplied(1));
+    assert_eq!(read().await.unwrap().0, expected);
+    let key = active_volume::generation_key(original.volume_id, original.volume_generation);
+    let history = tr.get(&key, false).await.unwrap().unwrap();
+    tr.clear(&key);
+    assert!(
+        matches!(read().await, Err(CatalogError::Corrupt(_))),
+        "缺少原 DP 历史时应报告证据损坏"
+    );
+    tr.set(&key, &history);
+    assert_eq!(read().await.unwrap().0, expected);
+}
+
 async fn assert_migrated_shared_versions(
     c: &ManagedCatalog,
     route: ActiveLibraryRoute,
@@ -3908,7 +3939,8 @@ async fn assert_migrated_shared_versions(
 }
 
 async fn run_body_execution(case: BodyCase) {
-    let all_live = case == BodyCase::SharedReclaimAllLive;
+    let paged_reclaim = case == BodyCase::PagedSharedReclaim;
+    let all_live = paged_reclaim || case == BodyCase::SharedReclaimAllLive;
     let pair = all_live || case == BodyCase::SharedReclaimPair;
     let reclaim_after_checkpoint = pair || case == BodyCase::SharedDeferredReclaim;
     let case = if reclaim_after_checkpoint {
@@ -5919,7 +5951,8 @@ async fn run_body_execution(case: BodyCase) {
                     std::fs::remove_dir_all(root).unwrap();
                     return;
                 }
-                let paged_first = matches!(case, BodyCase::SharedDeferredFault(17..=20));
+                let paged_first =
+                    paged_reclaim || matches!(case, BodyCase::SharedDeferredFault(17..=20));
                 if paged_first {
                     let (_start, _lane) = volume.first_deferred_body_start().unwrap();
                     let guard = volume.deferred_shared_issue_guard().unwrap();
@@ -7003,9 +7036,20 @@ async fn run_body_execution(case: BodyCase) {
                             vec![PublishOutcome::Applied(1); intents.len()]
                         );
                         let publication_trace = device.command_log();
-                        assert!(
-                            matches!(c.pending_writer_body(&serial, route, epoch, volume_id, reservation).await.unwrap(), crate::managed_catalog::PendingWriterBody::DeferredShared(value) if value.group == packed.plan().group() && !value.mixed && value.phase == crate::managed_catalog::shared_records::SharedBodyPhase::Published)
-                        );
+                        use crate::managed_catalog::PendingWriterBody;
+                        let pending = c
+                            .pending_writer_body(&serial, route, epoch, volume_id, reservation)
+                            .await
+                            .unwrap();
+                        if paged_reclaim {
+                            assert!(
+                                matches!(pending, PendingWriterBody::Deferred(leader) if leader == intents[0])
+                            );
+                        } else {
+                            assert!(matches!(pending, PendingWriterBody::DeferredShared(value)
+                                if value.group == packed.plan().group() && !value.mixed
+                                    && value.phase == crate::managed_catalog::shared_records::SharedBodyPhase::Published));
+                        }
                         assert_eq!(device.command_log(), publication_trace);
                         let normal_members: Vec<_> = packed
                             .plan()
@@ -7156,11 +7200,40 @@ async fn run_body_execution(case: BodyCase) {
                                 data[0] ^= 1;
                             }));
                         }
-                        let first = if dp_only {
-                            Box::pin(c.checkpoint_deferred_shared_dp_only(
-                                &packed, route, next, key, &device,
-                            ))
-                            .await
+                        // After takeover and on replay, use the checkpoint for the
+                        // original reservation. Only the standalone full path injects faults here.
+                        let checkpoint = async |writer, reservation| {
+                            if paged_reclaim {
+                                c.checkpoint_published_deferred_body(
+                                    &intents[0],
+                                    route,
+                                    writer,
+                                    reservation,
+                                    &device,
+                                )
+                                .await
+                            } else if dp_only {
+                                c.checkpoint_deferred_shared_dp_only(
+                                    &packed,
+                                    route,
+                                    writer,
+                                    reservation,
+                                    &device,
+                                )
+                                .await
+                            } else {
+                                c.checkpoint_deferred_shared_group(
+                                    &packed,
+                                    route,
+                                    writer,
+                                    reservation,
+                                    &device,
+                                )
+                                .await
+                            }
+                        };
+                        let first = if paged_reclaim || dp_only {
+                            Box::pin(checkpoint(next, key)).await
                         } else {
                             Box::pin(c.fixture_checkpoint_deferred_shared_after_issue(
                                 &packed,
@@ -7323,40 +7396,12 @@ async fn run_body_execution(case: BodyCase) {
                             next = c.bind_volume_writer(&serial, route, &owner).await.unwrap();
                             assert_ne!(next, stale_epoch);
                             let commands = device.command_log();
-                            let stale = if dp_only {
-                                Box::pin(c.checkpoint_deferred_shared_dp_only(
-                                    &packed,
-                                    route,
-                                    stale_epoch,
-                                    stale_key,
-                                    &device,
-                                ))
-                                .await
-                            } else {
-                                Box::pin(c.checkpoint_deferred_shared_group(
-                                    &packed,
-                                    route,
-                                    stale_epoch,
-                                    stale_key,
-                                    &device,
-                                ))
-                                .await
-                            };
+                            let stale = Box::pin(checkpoint(stale_epoch, stale_key)).await;
                             assert!(stale.is_err());
                             assert_eq!(commands, device.command_log());
                         }
                         let retry_start = device.command_log().len();
-                        let result = if dp_only {
-                            Box::pin(c.checkpoint_deferred_shared_dp_only(
-                                &packed, route, next, key, &device,
-                            ))
-                            .await
-                        } else {
-                            Box::pin(c.checkpoint_deferred_shared_group(
-                                &packed, route, next, key, &device,
-                            ))
-                            .await
-                        };
+                        let result = Box::pin(checkpoint(next, key)).await;
                         if fault == 2 || fault == 4 {
                             assert!(result.is_err());
                             let trace = device.command_log();
@@ -7408,17 +7453,7 @@ async fn run_body_execution(case: BodyCase) {
                             );
                         }
                         let after = device.command_log().len();
-                        let replay = if dp_only {
-                            Box::pin(c.checkpoint_deferred_shared_dp_only(
-                                &packed, route, next, key, &device,
-                            ))
-                            .await
-                        } else {
-                            Box::pin(c.checkpoint_deferred_shared_group(
-                                &packed, route, next, key, &device,
-                            ))
-                            .await
-                        };
+                        let replay = Box::pin(checkpoint(next, key)).await;
                         assert_eq!(replay.unwrap(), index);
                         assert!(!device.command_log()[after..].iter().any(|&op| matches!(
                             op,
@@ -7951,6 +7986,15 @@ async fn run_body_execution(case: BodyCase) {
                                     &originals,
                                     barcode,
                                     alternate_barcode,
+                                ))
+                                .await;
+                            }
+                            if paged_reclaim {
+                                Box::pin(assert_reclaimed_paged_receipt_requires_checkpoint(
+                                    &c,
+                                    route,
+                                    &intents[1],
+                                    &originals[1],
                                 ))
                                 .await;
                             }

@@ -497,15 +497,16 @@ impl ManagedCatalog {
         let request = intent.request();
         let ns = intent.namespace;
         let volume = intent.volume_id;
-        let terminal = tr
-            .get(
-                &op_key(ns, intent.request_epoch, intent.operation_id),
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let read = || upload_receipts::retained_at(&tr, &request, &terminal, 1, None);
+        let key = op_key(ns, intent.request_epoch, intent.operation_id);
+        let terminal = tr.get(&key, false).await.unwrap().unwrap();
+        target_reference::require_legacy_result(&key, &terminal).unwrap();
+        let PublishOutcome::AlreadyApplied(version) =
+            requests::reservation_terminal_result(&terminal, &request.fingerprint()).unwrap()
+        else {
+            panic!("共享 PUT 原请求终态不匹配");
+        };
+        assert_eq!(version, 1);
+        let read = || upload_receipts::retained_at(&tr, &request, &terminal, version, None);
         let (_, original) = read().await.unwrap();
         let scan_key = scan_key(volume, intent.volume_scan_id);
         let (scan, serial, state) =
