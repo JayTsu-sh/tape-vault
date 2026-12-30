@@ -3694,6 +3694,128 @@ async fn reject_damaged_group_receipt(
     tr.commit().await.unwrap();
 }
 
+// Capture the complete physical directory independently of PUT receipts and
+// of the open writer's in-memory index. This exercises the media leg only.
+fn assert_shared_volume_migration(
+    device: &dyn crate::scsi::transport::ScsiTransport,
+    label: &crate::ltfs::label::LtfsLabel,
+    reservation: crate::scsi::reservation::ReservationKey,
+    bodies: &[Vec<u8>],
+) {
+    use crate::ltfs::{
+        index::IndexEntry,
+        mkltfs::{MkltfsOptions, mkltfs},
+        recovery::{CapturedIndexSource, RecoveryBudget, capture_complete_index_source},
+        volume::LtfsVolume,
+    };
+    use crate::scsi::{
+        onboarding_test_fixture::{SimCartridge, SimLibrary},
+        reservation::fence,
+    };
+    use crate::tape::commands::TapeDrive;
+    let capture = |device: &dyn crate::scsi::transport::ScsiTransport,
+                   label: &crate::ltfs::label::LtfsLabel| {
+        capture_complete_index_source(&TapeDrive::new(device), label, &RecoveryBudget::default())
+            .unwrap()
+    };
+    let assert_inventory = |captured: &CapturedIndexSource| {
+        let inventory =
+            crate::managed_catalog::ReclaimSourceInventory::from_captured(captured).unwrap();
+        assert_eq!(
+            (
+                inventory.objects(),
+                inventory.directories(),
+                inventory.files(),
+                inventory.data_bytes()
+            ),
+            (5, 1, 4, 575_587)
+        );
+    };
+    let source = capture(device, label);
+    assert_inventory(&source);
+    let expected = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| (format!("/shared-{i}"), body.as_slice()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut files = Vec::new();
+    source
+        .for_each_entry(|entry| {
+            if let IndexEntry::File { path, node } = entry {
+                files.push((format!("/{path}"), node));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(files.iter().map(|(path, _)| path).eq(expected.keys()));
+    // The reclaim media reader must handle adjacent byte ranges
+    // within the same record, including repositioning to the
+    // previous member's final record. Copy to an independent
+    // destination with the raw reclaim append protocol.
+    let destination = SimLibrary::new(1, 2, 1);
+    destination
+        .insert_cartridge(SimCartridge::blank("COPY01L8", 8 << 30), 0)
+        .unwrap();
+    destination.load_into_drive("COPY01L8", 0).unwrap();
+    let target = destination.drive(0);
+    mkltfs(&target, &MkltfsOptions::default()).unwrap();
+    fence(&target, reservation).unwrap();
+    let mut target_volume = LtfsVolume::mount(&target).unwrap();
+    target_volume.set_reservation_guard(Some(reservation));
+    for (path, node) in files {
+        let expected = expected.get(&path).unwrap();
+        let mut copy = Vec::new();
+        crate::ltfs::volume::read_extent_plan_sequential_to_writer(
+            device,
+            label,
+            &path,
+            node.length,
+            node.extents.iter().cloned().map(Ok),
+            &mut copy,
+        )
+        .unwrap();
+        assert_eq!(copy.as_slice(), *expected);
+        let target_start = target_volume.body_append_start().unwrap();
+        let md5 = node
+            .xattrs
+            .iter()
+            .any(|attr| attr.key == crate::ltfs::index::XATTR_MD5)
+            .then(|| md5::Md5::digest(&copy).into());
+        let node = FileNode::reclaimed_body(
+            &path,
+            target_volume.index().highest_file_uid + 1,
+            &IndexEntry::File {
+                path: path.trim_start_matches('/').into(),
+                node,
+            },
+            crate::ltfs::index::IndexLocation {
+                partition: target_start.partition,
+                start_block: target_start.block,
+            },
+            Sha256::digest(&copy).into(),
+            md5,
+        )
+        .unwrap_or_else(|err| panic!("reclaim {path}: {err:?}"));
+        target_volume
+            .append_reclaimed_body(&path, &node, &mut copy.as_slice())
+            .unwrap();
+        target_volume.sync_batch().unwrap();
+    }
+    drop(target_volume);
+    let target_volume = LtfsVolume::mount(&target).unwrap();
+    let target_proof = capture(&target, target_volume.label());
+    assert_ne!(
+        source.header().volume_uuid,
+        target_proof.header().volume_uuid
+    );
+    assert_inventory(&target_proof);
+    for (path, expected) in expected {
+        let mut read = Vec::new();
+        target_volume.read_file_to_writer(&path, &mut read).unwrap();
+        assert_eq!(read, expected);
+    }
+}
+
 async fn run_body_execution(case: BodyCase) {
     let reclaim_after_checkpoint = case == BodyCase::SharedDeferredReclaim;
     let case = if reclaim_after_checkpoint {
@@ -5523,7 +5645,12 @@ async fn run_body_execution(case: BodyCase) {
             };
             let start = volume.body_append_start().unwrap();
             let mut bodies = vec![vec![0x11; (512 - 100) << 10], vec![0x22; 150 << 10]];
-            if case == BodyCase::SharedDeferredPublish {
+            if reclaim_after_checkpoint
+                || matches!(
+                    case,
+                    BodyCase::SharedDeferredPublish | BodyCase::SharedLifecycle
+                )
+            {
                 bodies[1][100 << 10..].fill(0x44);
             }
             if matches!(
@@ -7703,6 +7830,12 @@ async fn run_body_execution(case: BodyCase) {
                             )
                             .await
                             .unwrap();
+                            assert_shared_volume_migration(
+                                &device,
+                                mounted.label(),
+                                reservation,
+                                &bodies,
+                            );
                             drop(mounted);
                             Box::pin(c.assert_shared_reclaim(
                                 route, barcode, &intents, owner, next, library, &root,
@@ -8782,7 +8915,7 @@ async fn run_body_execution(case: BodyCase) {
                     };
                     assert!(
                         matches!(&cartridge.partitions[1].objects[start.block as usize + 1],
-                        LogicalObject::Record(record) if record.len() == bytes && record[..50 << 10].iter().all(|&byte| byte == 0x22) && record[50 << 10..].iter().all(|&byte| byte == if case == BodyCase::SharedLifecycle { 0x33 } else { 0 }))
+                        LogicalObject::Record(record) if record.len() == bytes && record[..50 << 10] == bodies[1][100 << 10..] && record[50 << 10..].iter().all(|&byte| byte == if case == BodyCase::SharedLifecycle { 0x33 } else { 0 }))
                     );
                     for (intent, body) in intents.iter().zip(&bodies) {
                         let path = intent.ltfs_path().unwrap();
@@ -8891,62 +9024,12 @@ async fn run_body_execution(case: BodyCase) {
                             .is_none()
                     );
                     if case == BodyCase::SharedLifecycle {
-                        // The reclaim media reader must handle adjacent byte ranges
-                        // within the same record, including repositioning to the
-                        // previous member's final record. Copy to an independent
-                        // destination with the raw reclaim append protocol.
-                        let destination = SimLibrary::new(1, 2, 1);
-                        destination
-                            .insert_cartridge(SimCartridge::blank("COPY01L8", 8 << 30), 0)
-                            .unwrap();
-                        destination.load_into_drive("COPY01L8", 0).unwrap();
-                        let target = destination.drive(0);
-                        mkltfs(&target, &MkltfsOptions::default()).unwrap();
-                        fence(&target, reservation).unwrap();
-                        let mut target_volume = LtfsVolume::mount(&target).unwrap();
-                        target_volume.set_reservation_guard(Some(reservation));
-                        for (intent, expected) in intents.iter().zip(&bodies) {
-                            let path = intent.ltfs_path().unwrap();
-                            let mut node =
-                                committed.volume().index().find_file(&path).unwrap().clone();
-                            let mut copy = Vec::new();
-                            crate::ltfs::volume::read_extent_plan_sequential_to_writer(
-                                &device,
-                                committed.volume().label(),
-                                &path,
-                                node.length,
-                                node.extents.iter().cloned().map(Ok),
-                                &mut copy,
-                            )
-                            .unwrap();
-                            assert_eq!(&copy, expected);
-                            let target_start = target_volume.body_append_start().unwrap();
-                            node.meta.file_uid = target_volume.index().highest_file_uid + 1;
-                            node.extents = if node.length == 0 {
-                                Vec::new()
-                            } else {
-                                vec![crate::ltfs::index::Extent {
-                                    partition: target_start.partition,
-                                    start_block: target_start.block,
-                                    byte_offset: 0,
-                                    file_offset: 0,
-                                    byte_count: node.length,
-                                }]
-                            };
-                            target_volume
-                                .append_reclaimed_body(&path, &node, &mut copy.as_slice())
-                                .unwrap();
-                            target_volume.sync_batch().unwrap();
-                        }
-                        drop(target_volume);
-                        let target_volume = LtfsVolume::mount(&target).unwrap();
-                        for (intent, expected) in intents.iter().zip(&bodies) {
-                            let mut read = Vec::new();
-                            target_volume
-                                .read_file_to_writer(&intent.ltfs_path().unwrap(), &mut read)
-                                .unwrap();
-                            assert_eq!(&read, expected);
-                        }
+                        assert_shared_volume_migration(
+                            &device,
+                            committed.volume().label(),
+                            reservation,
+                            &bodies,
+                        );
                         drop(committed);
                         Box::pin(c.assert_shared_reclaim(
                             route, barcode, &intents, owner, epoch, library, &root,

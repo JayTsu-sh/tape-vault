@@ -1,5 +1,12 @@
 use super::*;
 
+struct RetiredMember {
+    copy: Vec<u8>,
+    reverse: Vec<u8>,
+    original: Vec<u8>,
+    receipt: Vec<u8>,
+}
+
 impl ManagedCatalog {
     pub(in crate::managed_catalog) async fn assert_shared_reclaim(
         &self,
@@ -13,6 +20,7 @@ impl ManagedCatalog {
     ) {
         let first = &intents[0];
         let serial = &first.library_serial;
+        let media = library.drive_as(0, u32::from(owner.claim.node));
         Box::pin(crate::daemon::drive::fixture_http_deferred_singleton(
             crate::daemon::executor::DeviceCatalog {
                 catalog: std::sync::Arc::new(self.clone()),
@@ -62,6 +70,13 @@ impl ManagedCatalog {
             .unwrap()
             .unwrap();
         let tr = self.db.create_trx().unwrap();
+        // The changer reservation alone cannot bypass paired drive ownership.
+        let fenced = self
+            .step_reclaim_obsolete_copies(&parent, claim.round)
+            .await
+            .unwrap_err();
+        assert!(matches!(fenced.domain(), CatalogError::OwnerFenced));
+        assert!(tr.get(&key(&parent), false).await.unwrap().is_none());
         let mut eligible = Vec::new();
         let mut retired = Vec::new();
         for intent in intents {
@@ -75,14 +90,16 @@ impl ManagedCatalog {
             );
             let raw = tr.get(&reverse, false).await.unwrap().unwrap();
             let decision = obsolete_at(&tr, &parent, &reverse, &raw).await.unwrap();
-            if decision.is_some() {
-                let original = copy_records::decode_copy(
-                    &tr.get(&copy_key(intent.namespace, intent.file_id, copy), false)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                )
-                .unwrap();
+            if let Some((_, _, receipt)) = &decision {
+                let copy = copy_key(intent.namespace, intent.file_id, copy);
+                let original = tr.get(&copy, false).await.unwrap().unwrap().to_vec();
+                retired.push(RetiredMember {
+                    copy,
+                    reverse: reverse.clone(),
+                    original: original.clone(),
+                    receipt: receipt.clone(),
+                });
+                let original = copy_records::decode_copy(&original).unwrap();
                 if matches!(original.origin, CopyOrigin::DeferredBody { .. }) {
                     let mut forged = raw.to_vec();
                     forged[8] ^= 1;
@@ -92,8 +109,7 @@ impl ManagedCatalog {
                     ));
                 }
             }
-            eligible.push(decision.map(|(key, marker, receipt)| {
-                retired.push((key, marker, reverse));
+            eligible.push(decision.map(|(_, _, receipt)| {
                 let proof: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
                 proof["authority"]["kind"].clone()
             }));
@@ -128,9 +144,9 @@ impl ManagedCatalog {
                     isolated.clear(&key);
                 }
             }
-            assert!(requests::prefix_has_rows(&isolated, &prefix).await.unwrap());
+            assert!(retained_at(&isolated, &parent).await.unwrap());
             isolated.clear(&keep);
-            assert!(!requests::prefix_has_rows(&isolated, &prefix).await.unwrap());
+            assert!(!retained_at(&isolated, &parent).await.unwrap());
         }
         // Remove only the current version's checkpoint in this discarded
         // transaction. Neither the newer head nor its receipt suffices alone.
@@ -201,14 +217,11 @@ impl ManagedCatalog {
         ));
         assert!(obsolete_at(&tr, &parent, &reverse, &raw).await.is_err());
         drop(tr);
-        // Project only the selected C/V pairs into this disposable FDB to
-        // test the real catalog consumer. No sweep progress or erase authority.
-        let applied = self.db.create_trx().unwrap();
-        for (key, marker, reverse) in retired {
-            applied.set(&key, &marker);
-            applied.clear(&reverse);
-        }
-        applied.commit().await.unwrap();
+        // Exercise the real page transaction in the isolated catalog, below
+        // the copy-coverage gates. Never create a format goal or issue FORMAT.
+        self.assert_shared_sweep(&parent, retired).await;
+        self.assert_unsealed_source_rejected(&parent, claim.round, &media)
+            .await;
         for (ordinal, intent) in intents.iter().enumerate() {
             let copy = reservation::receipt_stub(intent).copy_id;
             assert_eq!(
@@ -223,6 +236,176 @@ impl ManagedCatalog {
             self.physical_copy(ns, file, head.copy_id).await.unwrap(),
             Some(primary)
         );
+    }
+
+    // Re-read the post-overwrite medium. Even a genuine matching physical
+    // capture plus a complete sweep cannot replace the sealed migration ledger.
+    async fn assert_unsealed_source_rejected(
+        &self,
+        parent: &ReclaimReservation,
+        owner: u64,
+        media: &crate::scsi::onboarding_test_fixture::SimTransport,
+    ) {
+        use crate::ltfs::{
+            mam::Mam,
+            recovery::{RecoveryBudget, capture_complete_index_source},
+            volume::read_label_pair,
+        };
+        use crate::tape::commands::TapeDrive;
+        let label = read_label_pair(media).unwrap();
+        let proof = {
+            let source = capture_complete_index_source(
+                &TapeDrive::new(media),
+                &label,
+                &RecoveryBudget::default(),
+            )
+            .unwrap();
+            let medium = Mam::new(media).read_medium_identity().unwrap();
+            ReclaimFormatSourceEvidence::from_read(parent, owner, &source, medium, &label).unwrap()
+        };
+        let trace = media.fixture_command_log_handle();
+        let count = trace.lock().unwrap().len();
+        let err = self
+            .prepare_reclaim_format(parent, owner, Uuid::new_v4(), &proof)
+            .await
+            .unwrap_err();
+        assert!(matches!(err.domain(), CatalogError::Incomplete), "{err:?}");
+        assert_eq!(trace.lock().unwrap().len(), count);
+        let tr = self.db.create_trx().unwrap();
+        assert!(
+            tr.get(&source::own_format_key(parent), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn assert_shared_sweep(
+        &self,
+        parent: &ReclaimReservation,
+        mut retired: Vec<RetiredMember>,
+    ) {
+        let prefix = volume_prefix(parent);
+        let cursor = key(parent);
+        // Foreign references sort before the real scan. A full page of them
+        // must survive the sweep and cannot be mistaken for end of scan.
+        let before = self.db.create_trx().unwrap();
+        let mut foreign = Vec::new();
+        for _ in 0..16 {
+            let reverse = volume_key(
+                parent.spec().volume(),
+                Uuid::from_u128(1),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+            );
+            before.set(&reverse, &[1; 40]);
+            foreign.push(reverse);
+        }
+        let all = read_page(&before, &prefix, None, 32, false).await.unwrap();
+        assert!(all.next.is_none());
+        let page = sweep_page_at(&before, parent).await.unwrap();
+        assert!(!page.complete());
+        assert_eq!((page.scanned, page.compacted()), (16, 0));
+        before.commit().await.unwrap();
+        // An existing retirement receipt with a live reverse row must reject
+        // the entire next page, including any earlier eligible member.
+        let receipt_key =
+            |reverse: &[u8]| [cursor.as_slice(), b"r", &reverse[prefix.len()..]].concat();
+        let collision = self.db.create_trx().unwrap();
+        retired.sort_by(|a, b| a.reverse.cmp(&b.reverse));
+        let last = retired.last().unwrap();
+        collision.set(&receipt_key(&last.reverse), &last.receipt);
+        assert!(matches!(
+            sweep_page_at(&collision, parent).await,
+            Err(CatalogError::Corrupt("旧版本已有回收回执却仍保留 V"))
+        ));
+        let previous = collision.get(&cursor, false).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ReclaimObsoleteProgress>(&previous).unwrap(),
+            page
+        );
+        assert_eq!(
+            read_page(&collision, &prefix, None, 32, false)
+                .await
+                .unwrap()
+                .items,
+            all.items
+        );
+        for member in &retired {
+            assert_eq!(
+                collision.get(&member.copy, false).await.unwrap().as_deref(),
+                Some(member.original.as_slice())
+            );
+            assert_eq!(
+                collision
+                    .get(&receipt_key(&member.reverse), false)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                (member.reverse == last.reverse).then_some(member.receipt.as_slice())
+            );
+        }
+        drop(collision);
+        let resume = self.db.create_trx().unwrap();
+        let committed = sweep_page_at(&resume, parent).await.unwrap();
+        assert!(committed.complete());
+        assert_eq!(committed.compacted(), 2);
+        resume.commit().await.unwrap();
+
+        let check = self.db.create_trx().unwrap();
+        let saved = check.get(&cursor, false).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ReclaimObsoleteProgress>(&saved).unwrap(),
+            committed
+        );
+        let remaining = read_page(&check, &prefix, None, 32, false).await.unwrap();
+        assert!(remaining.next.is_none());
+        let expected: Vec<_> = all
+            .items
+            .into_iter()
+            .filter(|(reverse, _)| !retired.iter().any(|m| m.reverse == *reverse))
+            .collect();
+        assert_eq!(remaining.items, expected);
+        for member in retired {
+            let original = copy_records::decode_copy(&member.original).unwrap();
+            let raw = check.get(&member.copy, false).await.unwrap().unwrap();
+            assert!(matches!(
+                copy_records::decode_stored_copy(&raw).unwrap(),
+                copy_records::StoredCopy::Reclaimed {version,origin} if version == original.version && origin == original.origin
+            ));
+            assert_eq!(
+                check
+                    .get(&receipt_key(&member.reverse), false)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(member.receipt.as_slice())
+            );
+        }
+        // Project only the foreign references in a disposable view. Even
+        // after local migration they must keep the format gate closed.
+        for (reverse, _) in remaining.items {
+            if !foreign.contains(&reverse) {
+                check.clear(&reverse);
+            }
+        }
+        assert!(retained_at(&check, parent).await.unwrap());
+        for reverse in foreign {
+            assert_eq!(
+                check.get(&reverse, false).await.unwrap().as_deref(),
+                Some([1u8; 40].as_slice())
+            );
+        }
+        assert!(matches!(
+            native_device::require_volume_unreferenced_at(
+                &check,
+                parent.namespace(),
+                parent.spec().volume()
+            )
+            .await,
+            Err(CatalogError::Invalid(_))
+        ));
     }
 }
 

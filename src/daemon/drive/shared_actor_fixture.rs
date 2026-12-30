@@ -287,13 +287,29 @@ pub(crate) async fn fixture_queued_shared_actor(
                 let record = |approval: &_| {
                     runtime.block_on(catalog.record_drive_write_qualification(approval))
                 };
-                let before = qualification_trace.lock().unwrap().len();
-                assert_eq!(claim(&mut active).unwrap(), epoch);
-                assert!(!qualification_trace.lock().unwrap()[before..].contains(&opcode::INQUIRY));
-                assert!(
-                    !qualification_trace.lock().unwrap()[before..].contains(&opcode::LOCATE_16)
-                );
-                assert!(!active.paged_continuation_qualified && !active.shared_records_qualified);
+                // Shared evidence alone cannot authorize either layout.
+                let mut shared_only = qualification.clone();
+                shared_only.paged_fixed = None;
+                for approval in [None, Some(&shared_only)] {
+                    if let Some(approval) = approval {
+                        record(approval).unwrap();
+                        active.clear_write_qualification();
+                    }
+                    let before = qualification_trace.lock().unwrap().len();
+                    assert_eq!(claim(&mut active).unwrap(), epoch);
+                    assert!(
+                        !active.paged_continuation_qualified && !active.shared_records_qualified
+                    );
+                    let trace = qualification_trace.lock().unwrap();
+                    let issued = &trace[before..];
+                    assert!(
+                        !issued.iter().any(|op| matches!(
+                            *op,
+                            opcode::INQUIRY | opcode::LOCATE_16 | opcode::READ_6
+                        )),
+                        "unqualified writer probed the mount: {issued:x?}"
+                    );
+                }
                 for stale in [
                     {
                         let mut r = qualification.clone();

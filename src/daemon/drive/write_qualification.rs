@@ -331,7 +331,9 @@ impl Worker {
         } else {
             (paged, shared, record)
         };
-        let mut record = record;
+        // Neither layout can be admitted without paged continuation. Keep
+        // partial evidence in FDB, but do not probe a non-candidate mount.
+        let mut record = record.filter(|_| paged);
         let mut initial = None;
         let mut pinned_scope = None;
         if let Some(qualification) = &mut record {

@@ -394,9 +394,7 @@ impl ManagedCatalog {
             return Err(CatalogError::OwnerFenced);
         }
         source_state_at(&tr, reservation).await?;
-        let mut prefix = super::super::key(b'V');
-        prefix.extend_from_slice(reservation.spec().volume().as_bytes());
-        requests::prefix_has_rows(&tr, &prefix).await
+        obsolete_copies::retained_at(&tr, reservation).await
     }
 
     /// Query only the original retained readback. Absence is not permission to
