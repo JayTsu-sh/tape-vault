@@ -26,14 +26,10 @@ impl Permission {
     ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let Some(g) = state.as_mut().filter(|g| {
-            g.round == round
-                && !g.closed
-                && g.phase == Phase::Serving
-                && g.deadline > now
-                && deadline > now
-                && g.commands.as_slice() == [(deadline, true)]
-        }) else {
+        let Some(g) = state
+            .as_mut()
+            .filter(|g| g.round == round && g.sole_move(now) == Some(deadline))
+        else {
             return;
         };
         g.closed = true;
@@ -91,6 +87,14 @@ impl Permission {
 }
 
 impl GuardedTransport {
+    pub(super) fn matches_move(cdb: &[u8], intent: ChangerMoveIntent) -> bool {
+        let [_, _, hi, lo, ..] = cdb else {
+            return false;
+        };
+        let transport = u16::from_be_bytes([*hi, *lo]);
+        cdb == crate::scsi::cdb::move_medium(transport, intent.source, intent.destination)
+    }
+
     pub(in crate::daemon) fn with_move_intent(
         &self,
         intent: ChangerMoveIntent,
@@ -111,8 +115,7 @@ impl GuardedTransport {
         let Some(intent) = self.move_intent.take() else {
             return;
         };
-        let transport = u16::from_be_bytes([cdb[2], cdb[3]]);
-        if cdb != crate::scsi::cdb::move_medium(transport, intent.source, intent.destination) {
+        if !Self::matches_move(cdb, intent) {
             return;
         }
         let mut slot = self

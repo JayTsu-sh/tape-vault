@@ -2022,7 +2022,13 @@ pub fn run_with_library_hook(
                         },
                         cfg.cooldown,
                     );
-                    scheduler.set_scope(id.clone(), config.uses_changer_runtime(id));
+                    // A dynamic leader can coordinate the physical library
+                    // before its local actor has been attached.
+                    scheduler.set_scope(
+                        id.clone(),
+                        config.uses_changer_runtime(id)
+                            || (cfg!(feature = "fdb") && !id.starts_with('@')),
+                    );
                     scheduler
                 });
                 scheduler.observe(control, true);

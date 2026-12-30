@@ -310,6 +310,16 @@ impl std::fmt::Display for ReadError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecEvent {
     #[cfg(feature = "fdb")]
+    ChangerPeerDeferred {
+        activity: super::permission::DeviceActivityState,
+        until: Instant,
+    },
+    #[cfg(feature = "fdb")]
+    ChangerMoveProgress {
+        round: u64,
+        deadline: Instant,
+    },
+    #[cfg(feature = "fdb")]
     ChangerOnline {
         round: u64,
     },

@@ -156,24 +156,47 @@ fn matching_checkpoint(
     intent: crate::managed_catalog::ChangerMoveIntent,
     command: Uuid,
 ) -> Result<bool> {
+    Ok(intent.command == Some(command) && moving_intent(task, prior)? == Some(intent))
+}
+
+pub(in crate::managed_catalog) async fn pending_probe_intent(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    prior: DeviceClaim,
+) -> Result<Option<crate::managed_catalog::ChangerMoveIntent>> {
+    match pending_at(tr, ns, serial).await? {
+        Some(task) => moving_intent(&task, prior),
+        None => Ok(None),
+    }
+}
+
+fn moving_intent(
+    task: &Value,
+    prior: DeviceClaim,
+) -> Result<Option<crate::managed_catalog::ChangerMoveIntent>> {
     if task["request"]["change"]["kind"] != "media-move"
         || task["owner_epoch"] != prior.round
         || task["status"] != "running"
     {
-        return Ok(false);
+        return Ok(None);
     }
     let request = ManagementRequest::parse(task["request"].clone())?;
     let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
-    Ok(request.operation() == intent.operation
-        && intent.command == Some(command)
-        && (execution.plan.source.kind != MoveLocationKind::Drive || execution.unload_settled())
-        && execution.phase == MovePhase::Moving
-        && execution.command == Some(command)
-        && execution.unissued_move.is_none()
-        && !execution.cancel_requested
-        && execution.error.is_none()
-        && execution.plan.source.address == intent.source
-        && execution.plan.destination.address == intent.destination)
+    Ok(
+        ((execution.plan.source.kind != MoveLocationKind::Drive || execution.unload_settled())
+            && execution.phase == MovePhase::Moving
+            && execution.command.is_some()
+            && execution.unissued_move.is_none()
+            && !execution.cancel_requested
+            && execution.error.is_none())
+        .then_some(crate::managed_catalog::ChangerMoveIntent {
+            operation: request.operation(),
+            command: execution.command,
+            source: execution.plan.source.address,
+            destination: execution.plan.destination.address,
+        }),
+    )
 }
 
 pub(in crate::managed_catalog::control) async fn pending_at(

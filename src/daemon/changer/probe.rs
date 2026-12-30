@@ -1,10 +1,13 @@
-//! Classify the exact failed FC inquiry on this open. No extra SCSI calls,
-//! cached nexus, or change to the error returned to the caller.
+//! Defer only the periodic ports-page fallback during a managed MOVE.
+//! An incomplete path is never returned as an FC reservation nexus.
 use super::*;
+use crate::daemon::permission::DeviceActivityState;
 use crate::error::TapeError;
 use crate::scsi::device::ScsiResult;
 use crate::scsi::reservation::FcPrNexus;
 use std::cell::Cell;
+
+type Window = (DeviceClaim, ChangerMoveIntent, Instant);
 
 pub(super) type Open = dyn Fn(&PortProbe) -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync;
 
@@ -13,14 +16,35 @@ pub(in crate::daemon) struct PortProbe<'a> {
     permission: Option<&'a Permission>,
     timeout_during_move: Cell<Option<(u64, Instant, Instant)>>,
     port_timeout: Cell<bool>,
+    deferred: Cell<Option<ExecEvent>>,
+    expected_target: Cell<Option<u64>>,
+    recovering: bool,
+    control: Option<&'a DeviceCatalog>,
+    window: Cell<Option<Window>>,
     verified_path: Cell<Option<FcPrNexus>>,
 }
 
 impl PortProbe<'_> {
+    pub(in crate::daemon) fn matches_port(
+        &self,
+        device: &dyn ScsiTransport,
+        port: &str,
+    ) -> Result<bool> {
+        let target = device.pr_target_port().map(|port| port.wwpn);
+        if target.is_none_or(|id| port != format!("0x{id:016x}")) {
+            return Ok(false);
+        }
+        self.expected_target.set(target);
+        Ok(self
+            .nexus(device)?
+            .is_some_and(|n| Some(n.target) == target))
+    }
+
     pub(in crate::daemon) fn nexus(&self, device: &dyn ScsiTransport) -> Result<Option<FcPrNexus>> {
         let path = FcPrNexus::try_read(&Inquiry {
             device,
             probe: self,
+            initiator: device.pr_initiator_port(),
         })?;
         self.verified_path.set(path);
         Ok(path)
@@ -30,6 +54,90 @@ impl PortProbe<'_> {
 struct Inquiry<'a> {
     device: &'a dyn ScsiTransport,
     probe: &'a PortProbe<'a>,
+    initiator: Option<u64>,
+}
+
+impl Inquiry<'_> {
+    fn path_unchanged(&self) -> bool {
+        self.initiator
+            .is_some_and(|id| id != 0 && self.device.pr_initiator_port() == Some(id))
+            && self.probe.expected_target.get().is_some_and(|target| {
+                target != 0
+                    && self
+                        .device
+                        .pr_target_port()
+                        .is_some_and(|p| p.wwpn == target)
+                    && self.device.opened_fc_target().is_none_or(|id| id == target)
+            })
+    }
+
+    fn defer(&self, started: Instant) -> Option<ExecEvent> {
+        if self.probe.recovering || !self.path_unchanged() {
+            return None;
+        }
+        // FC metadata reads can block. Charge them to the same budget as FDB.
+        let budget = started + Duration::from_millis(250);
+        let now = Instant::now();
+        if now >= budget {
+            return None;
+        }
+        let permit = self.probe.permission?;
+        if let Some((round, deadline, initiator, target)) = permit.probing_move(now) {
+            return (self.initiator == Some(initiator)
+                && self.probe.expected_target.get() == Some(target))
+            .then_some(ExecEvent::ChangerMoveProgress { round, deadline });
+        }
+        let control = self.probe.control?;
+        let (mut activity, mut until) = peer_claim(permit, now)?;
+        let owner = DeviceClaim {
+            node: activity.node.try_into().ok()?,
+            round: activity.round,
+        };
+        let read_intent = || {
+            futures_executor::block_on(control.catalog.changer_probe_intent(
+                &control.serial,
+                control.route,
+                owner,
+                budget.checked_duration_since(Instant::now())?,
+            ))
+            .ok()
+            .flatten()
+        };
+        let intent = read_intent()?;
+        let (current, fresh_until) = peer_claim(permit, Instant::now())?;
+        if current != activity {
+            // One busy refresh can race the read. Re-prove exactly the same
+            // command within the original budget, never trust a new activity.
+            if current.node != activity.node
+                || current.instance != activity.instance
+                || current.round != activity.round
+                || activity.sequence.checked_add(1) != Some(current.sequence)
+                || read_intent()? != intent
+            {
+                return None;
+            }
+            activity = current;
+            until = fresh_until;
+        }
+        let deadline = match self.probe.window.get() {
+            Some((prior, previous, end)) if prior == owner && previous == intent => end,
+            _ => {
+                let end = now + Duration::from_secs(300);
+                self.probe.window.set(Some((owner, intent, end)));
+                end
+            }
+        };
+        let until = until.min(deadline);
+        if !self.path_unchanged() {
+            return None;
+        }
+        let checked = Instant::now();
+        (checked < budget
+            && checked < until
+            && peer_claim(permit, checked)?.0 == activity
+            && permit.active_move(checked).is_none())
+        .then_some(ExecEvent::ChangerPeerDeferred { activity, until })
+    }
 }
 
 impl ScsiTransport for Inquiry<'_> {
@@ -42,6 +150,10 @@ impl ScsiTransport for Inquiry<'_> {
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<ScsiResult> {
         let port = matches!(cdb, [0x12, 1, 0x88, _, _, 0]);
         let round = if port {
+            if let Some(event) = self.defer(Instant::now()) {
+                self.probe.deferred.set(Some(event));
+                return Err(unavailable("搬带期间延后周期端口查询"));
+            }
             let started = Instant::now();
             self.probe
                 .permission
@@ -67,11 +179,21 @@ impl ScsiTransport for Inquiry<'_> {
     }
 }
 
-/// One probe thread per changer. The extra FDB check only runs after the
-/// failed owner has already reported loss and a full independent open succeeds.
+fn peer_claim(permit: &Permission, now: Instant) -> Option<(DeviceActivityState, Instant)> {
+    permit
+        .busy_changer_peer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|(_, until)| now < *until)
+}
+
+/// One probe thread per changer. A repeated FDB intent never restarts
+/// the local bound, including after a transient read failure.
 #[derive(Default)]
 pub(super) struct Recheck {
     prior: Option<DeviceClaim>,
+    window: Option<Window>,
     reported_block: bool,
     expedited: bool,
     pub(super) confirm_now: bool,
@@ -85,20 +207,28 @@ impl Recheck {
         node: u8,
         control: &DeviceCatalog,
     ) -> ExecEvent {
-        self.sample(open, permission, node, &control.serial, |prior| {
-            let intent = permission
-                .and_then(Permission::stopped_move)
-                .filter(|(round, ..)| *round == prior.round)
-                .map(|(_, _, _, intent)| intent);
-            futures_executor::block_on(control.catalog.changer_reentry_after_move(
-                &control.serial,
-                control.route,
-                prior,
-                intent,
-            ))
-        })
+        self.inspect(
+            open,
+            permission,
+            node,
+            &control.serial,
+            Some(control),
+            |prior| {
+                let intent = permission
+                    .and_then(Permission::stopped_move)
+                    .filter(|(round, ..)| *round == prior.round)
+                    .map(|(_, _, _, intent)| intent);
+                futures_executor::block_on(control.catalog.changer_reentry_after_move(
+                    &control.serial,
+                    control.route,
+                    prior,
+                    intent,
+                ))
+            },
+        )
     }
 
+    #[cfg(test)]
     fn sample(
         &mut self,
         open: &Open,
@@ -107,11 +237,31 @@ impl Recheck {
         serial: &str,
         blocked: impl FnOnce(DeviceClaim) -> std::result::Result<bool, CatalogError>,
     ) -> ExecEvent {
+        self.inspect(open, permission, node, serial, None, blocked)
+    }
+
+    fn inspect(
+        &mut self,
+        open: &Open,
+        permission: Option<&Permission>,
+        node: u8,
+        serial: &str,
+        control: Option<&DeviceCatalog>,
+        blocked: impl FnOnce(DeviceClaim) -> std::result::Result<bool, CatalogError>,
+    ) -> ExecEvent {
         let probe = PortProbe {
             permission,
+            recovering: self.prior.is_some(),
+            control,
+            window: Cell::new(self.window),
             ..Default::default()
         };
         let result = open(&probe);
+        self.window = probe.window.get();
+        if let Some(event) = probe.deferred.take() {
+            self.confirm_now = false;
+            return event;
+        }
         let visible = result.is_ok();
         let timed_out = match result {
             Err(TapeError::ScsiHost(3)) => probe.timeout_during_move.get(),
@@ -257,6 +407,90 @@ mod tests {
             drives: usize::from(visible),
             eligible,
         }
+    }
+
+    #[test]
+    fn serving_move_keeps_light_checks_without_issuing_ports_query() {
+        let permit = Arc::new(Permission::default());
+        assert!(permit.renew(42, Phase::Serving, Instant::now() + Duration::from_secs(5)));
+        let current = permit.clone();
+        let issue = move || {
+            // A slow path lookup may consume the entire probe budget.
+            let probe = PortProbe {
+                permission: Some(&current),
+                expected_target: Cell::new(Some(0x5000_e111_7018_605c)),
+                ..Default::default()
+            };
+            let path = TestPath {
+                issue: None,
+                fail: (0x88, 3),
+            };
+            let inquiry = Inquiry {
+                device: &path,
+                probe: &probe,
+                initiator: Some(1),
+            };
+            assert!(
+                inquiry
+                    .defer(Instant::now() - Duration::from_millis(251))
+                    .is_none()
+            );
+            let mut check = Recheck::default();
+            let open = |probe: &PortProbe| -> Result<Box<dyn ScsiTransport + Send>> {
+                probe.matches_port(
+                    &TestPath {
+                        issue: None,
+                        fail: (0x88, 3),
+                    },
+                    "0x5000e1117018605c",
+                )?;
+                unreachable!()
+            };
+            let event = check.sample(&open, Some(&current), 1, "A", |_| unreachable!());
+            assert!(current.allows(42, Phase::Serving), "{event:?}");
+            assert!(matches!(
+                event,
+                ExecEvent::ChangerMoveProgress { round: 42, .. }
+            ));
+            let failed = |probe: &PortProbe| -> Result<Box<dyn ScsiTransport + Send>> {
+                probe.nexus(&TestPath {
+                    issue: None,
+                    fail: (0x83, 3),
+                })?;
+                unreachable!()
+            };
+            assert_eq!(
+                check.sample(&failed, Some(&current), 1, "A", |_| unreachable!()),
+                capability(false, false)
+            );
+        };
+        let mut robot = GuardedTransport::new(
+            Box::new(TestPath {
+                issue: Some(Box::new(issue)),
+                fail: (0x88, 3),
+            }),
+            permit.clone(),
+            42,
+        );
+        robot.fence_nexus = Some(FcPrNexus {
+            initiator: 1,
+            target: 0x5000_e111_7018_605c,
+            relative_target: 1,
+        });
+        let intent = ChangerMoveIntent {
+            operation: uuid::Uuid::new_v4(),
+            command: Some(uuid::Uuid::new_v4()),
+            source: 1,
+            destination: 1004,
+        };
+        robot
+            .with_move_intent(intent, || {
+                robot
+                    .execute_no_data(&cdb::move_medium(0, 1, 1004), 300_000)
+                    .map(|_| ())
+            })
+            .unwrap();
+        assert_eq!(permit.active_move(Instant::now()), None);
     }
 
     fn fail_during(command: &[u8], fail: (u8, u16)) -> Recheck {

@@ -74,6 +74,24 @@ impl ActivityRegistry {
         state.round == round && state.depth != 0
     }
 
+    /// Only repeat a committed busy report while the sole guard is
+    /// executing. Never advance the sequence underneath another waiter.
+    #[cfg(feature = "fdb")]
+    pub(super) fn repeat_busy(&self, round: u64) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.closed
+            && s.round == round
+            && s.depth == 1
+            && s.acknowledged
+                .as_ref()
+                .is_some_and(|a| a.busy && a.sequence == s.sequence)
+            && let Some(next) = s.sequence.checked_add(1)
+        {
+            s.sequence = next;
+            s.enqueue(true);
+        }
+    }
+
     pub(super) fn recovering(&self, round: u64) -> DeviceActivityGuard<'_> {
         DeviceActivityGuard {
             registry: self,
@@ -303,6 +321,40 @@ mod tests {
         assert_eq!((update.sequence, update.busy), (3, false));
         assert!(registry.next().is_none());
     }
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn move_progress_cannot_skip_dispatch_ack_or_outlive_the_busy_guard() {
+        let registry = ActivityRegistry::default();
+        registry.enable(1, 11);
+        registry.serving(3);
+        assert!(!next(&registry).busy);
+        std::thread::scope(|scope| {
+            let guard = scope.spawn(|| {
+                registry
+                    .begin(3, Instant::now() + Duration::from_secs(2), || true)
+                    .unwrap()
+            });
+            assert_eq!(next(&registry).sequence, 2);
+            registry.repeat_busy(3);
+            assert!(registry.next().is_none());
+            registry.observe(Some(&proof(2, true)));
+            let guard = guard.join().unwrap();
+            registry.repeat_busy(4);
+            assert!(registry.next().is_none());
+            registry.repeat_busy(3);
+            registry.repeat_busy(3);
+            let update = next(&registry);
+            assert_eq!((update.sequence, update.busy), (3, true));
+            assert!(registry.next().is_none());
+            drop(guard);
+            registry.observe(Some(&proof(3, true)));
+            registry.repeat_busy(3);
+            let last = next(&registry);
+            assert_eq!((last.sequence, last.busy), (4, false));
+            assert!(registry.next().is_none());
+        });
+    }
+
     #[test]
     fn pending_activity_coalesces_wakes_and_rearms_after_drain() {
         let registry = ActivityRegistry::default();
