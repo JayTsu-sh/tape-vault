@@ -2606,6 +2606,22 @@ fn paged_home_return_final_attention_cannot_resume_dispatch() {
 }
 
 #[test]
+#[ignore = "隔离 FDB，等待驱动器时原机械手丢失 PR"]
+fn paged_home_return_stops_on_lost_changer_reservation() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::LostChangerPr,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，退带结清后源驱动器换卷，禁止原 MOVE"]
+fn paged_home_return_checks_source_again_after_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::ChangedSource,
+    ));
+}
+
+#[test]
 #[ignore = "隔离 FDB，原任务实退带后才登记该卷回执"]
 fn paged_home_return_records_confirmed_unload() {
     run_body_fixture(BodyCase::HomeReturn(
@@ -4245,15 +4261,18 @@ async fn run_body_execution(case: BodyCase) {
         };
         let library = if routing_alternate {
             SimLibrary::with_serials(&serial, vec![drive.clone(), alternate_drive.clone()], 2, 1)
-        } else if matches!(
-            automatic,
-            Some(AutomaticPaged::NativeShort | AutomaticPaged::S3ShortRetry)
-        ) || matches!(
-            case,
-            BodyCase::CapacitySwap(..)
-                | BodyCase::PagedDirectoryColdRecall
-                | BodyCase::WorkerSharedPacked(..)
-        ) {
+        } else if home.is_some()
+            || matches!(
+                automatic,
+                Some(AutomaticPaged::NativeShort | AutomaticPaged::S3ShortRetry)
+            )
+            || matches!(
+                case,
+                BodyCase::CapacitySwap(..)
+                    | BodyCase::PagedDirectoryColdRecall
+                    | BodyCase::WorkerSharedPacked(..)
+            )
+        {
             SimLibrary::with_serials(&serial, vec![drive.clone()], 2, 1)
         } else {
             SimLibrary::new(1, 2, 1)

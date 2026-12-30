@@ -210,14 +210,13 @@ struct Active {
     assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
-/// Run the actual changer state machine for a pending simulated cold read.
 #[cfg(all(test, feature = "fdb"))]
-pub(crate) async fn fixture_cold_recall(
+fn fixture_worker(
     control: DeviceCatalog,
     drive: String,
     claim: DeviceClaim,
     raw: crate::scsi::onboarding_test_fixture::SimTransport,
-) -> Result<()> {
+) -> (Worker, Active, Arc<Permission>) {
     let permit = Arc::new(Permission::default());
     let deadline = Instant::now() + Duration::from_secs(120);
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
@@ -228,7 +227,7 @@ pub(crate) async fn fixture_cold_recall(
     active.onboarding_confirmed = true;
     let worker = Worker {
         control,
-        drives: vec![drive.clone()],
+        drives: vec![drive],
         node: claim.node,
         events: mpsc::channel().0,
         writable: false,
@@ -236,6 +235,32 @@ pub(crate) async fn fixture_cold_recall(
         local_placement: true,
         drive_statuses: Vec::new(),
     };
+    (worker, active, permit)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_home_poll(
+    control: DeviceCatalog,
+    drive: String,
+    claim: DeviceClaim,
+    raw: crate::scsi::onboarding_test_fixture::SimTransport,
+) -> Result<Vec<u8>> {
+    let log = raw.fixture_command_log_handle();
+    let (worker, mut active, permit) = fixture_worker(control, drive, claim, raw);
+    assert!(worker.poll_move(&mut active, &permit).await?);
+    Ok(log.lock().unwrap().clone())
+}
+
+/// Run the actual changer state machine for a pending simulated cold read.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_cold_recall(
+    control: DeviceCatalog,
+    drive: String,
+    claim: DeviceClaim,
+    raw: crate::scsi::onboarding_test_fixture::SimTransport,
+) -> Result<()> {
+    let (worker, mut active, permit) = fixture_worker(control, drive.clone(), claim, raw);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if worker
             .control

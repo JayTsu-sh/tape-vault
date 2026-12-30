@@ -33,6 +33,78 @@ fn plan() -> MovePlan {
     }
 }
 #[test]
+fn only_pending_drive_home_can_wait_without_inventory() {
+    let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
+    let mut home = plan();
+    home.destination = home.source.clone();
+    home.source = MoveLocation {
+        address: 1,
+        kind: MoveLocationKind::Drive,
+        drive_serial: Some("SIMDRV0000".into()),
+    };
+    let mut job = ChangerMove {
+        request,
+        waiting_for_home: false,
+        adopting: false,
+        recall_mount: None,
+        drive_return: None,
+        execution: None,
+        home: None,
+        onboard_home: None,
+        resources: None,
+        shared_ie_addresses: vec![],
+    };
+    assert!(
+        !job.drive_preflight()
+            .is_some_and(|check| check.nominated.is_none()),
+        "initial plan needs inventory"
+    );
+    let mut execution = json!({"version":1,"plan":home,"phase":"prepared","error":null});
+    job.execution = Some(MoveExecution::parse(execution.clone(), &job.request).unwrap());
+    job.adopting = true;
+    assert!(
+        !job.drive_preflight()
+            .is_some_and(|check| check.nominated.is_none()),
+        "a successor must sample before adopting"
+    );
+    job.adopting = false;
+    let mut wait = |value: &Value| {
+        job.execution = Some(MoveExecution::parse(value.clone(), &job.request).unwrap());
+        job.drive_preflight()
+            .is_some_and(|check| check.nominated.is_none())
+    };
+    assert!(wait(&execution), "drive is closing its indexes");
+    execution["cancel_requested"] = json!(true);
+    assert!(!wait(&execution), "cancellation must follow preflight exit");
+    execution
+        .as_object_mut()
+        .unwrap()
+        .remove("cancel_requested");
+    execution["error"] = json!("source_unavailable");
+    assert!(
+        !wait(&execution),
+        "a prior conflict needs a physical observation"
+    );
+    execution["error"] = Value::Null;
+    let id = Uuid::new_v4();
+    execution["unload_check"] = json!({"command":id,"verified_by":null});
+    assert!(
+        !wait(&execution),
+        "nominated preflight needs a fresh sample"
+    );
+    execution.as_object_mut().unwrap().remove("unload_check");
+    execution["phase"] = json!("unloading");
+    execution["unload"] = json!({"claim":{"node":2,"round":17},"command":id,
+        "volume":null,"writer_epoch":null,"settled":false});
+    assert!(wait(&execution), "the drive has not confirmed UNLOAD");
+    execution["unload"]["settled"] = json!(true);
+    assert!(!wait(&execution), "never use pre-UNLOAD inventory for MOVE");
+    execution["phase"] = json!("moving");
+    execution["command"] = json!(Uuid::new_v4());
+    assert!(!wait(&execution), "reconciliation needs inventory");
+}
+
+#[test]
 fn interrupted_home_requires_matching_move_and_completed_unload() {
     let request = request(Uuid::new_v4(), "SIMLIB0001", "homeslot");
     let mut home = plan();

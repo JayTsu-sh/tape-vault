@@ -2816,6 +2816,8 @@ async fn assert_paged_publication(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum HomeReturnCase {
     FinalAttention,
+    LostChangerPr,
+    ChangedSource,
     Confirmed,
     LostHandoff,
 }
@@ -4821,7 +4823,44 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 assert!(!scoped);
                 return;
             }
-            if home == HomeReturnCase::Confirmed {
+            if matches!(
+                home,
+                HomeReturnCase::Confirmed
+                    | HomeReturnCase::ChangedSource
+                    | HomeReturnCase::LostChangerPr
+            ) {
+                library.enable_changer_pr();
+                let robot = || library.changer_as(u32::from(changer.node));
+                crate::scsi::reservation::fence(&robot(), changer.reservation()).unwrap();
+                let poll = || {
+                    crate::daemon::changer::fixture_home_poll(
+                        worker.control.clone(),
+                        owner.drive.clone(),
+                        changer,
+                        robot(),
+                    )
+                };
+                let waiting = Box::pin(poll()).await.unwrap();
+                assert!(waiting.contains(&opcode::PERSISTENT_RESERVE_IN));
+                assert!(
+                    !waiting.contains(&opcode::READ_ELEMENT_STATUS),
+                    "inventory before UNLOAD cannot authorize MOVE"
+                );
+                assert!(!waiting.contains(&opcode::MOVE_MEDIUM));
+                if home == HomeReturnCase::LostChangerPr {
+                    crate::scsi::reservation::release_and_unregister(
+                        &robot(),
+                        changer.reservation(),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        Box::pin(poll()).await,
+                        Err(crate::error::TapeError::OwnershipLost { .. })
+                    ));
+                    assert_eq!(moves, library.move_commands());
+                    assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                    return;
+                }
                 assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
                 let pending = catalog
                     .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
@@ -4834,7 +4873,52 @@ pub(crate) async fn fixture_paged_worker_cohort(
                     catalog.fixture_confirmed_unload(owner.volume).await,
                     Some(request.operation())
                 );
-                assert_eq!(moves, library.move_commands());
+                // A new occupant after the wait invalidates the original
+                // destination. Polling must sample again and withhold MOVE.
+                library
+                    .insert_cartridge(
+                        crate::scsi::onboarding_test_fixture::SimCartridge::blank(
+                            "NEW001L8",
+                            8 << 30,
+                        ),
+                        0,
+                    )
+                    .unwrap();
+                if home == HomeReturnCase::ChangedSource {
+                    // Another actor put the original in a different slot
+                    // and loaded NEW001L8, leaving the home slot vacant.
+                    let raw = robot();
+                    let mut other = crate::changer::commands::MediumChanger::new(&raw);
+                    other.load_address_map().unwrap();
+                    other
+                        .move_medium(plan.source.address, plan.map.storage_start + 1)
+                        .unwrap();
+                    // The replacement is unthreaded and accessible.
+                    // Neither Access=0 nor an occupied slot may mask a
+                    // missing source barcode check.
+                    library.set_quirks(crate::scsi::onboarding_test_fixture::SimQuirks {
+                        changer_leaves_drive_unthreaded: true,
+                        ..Default::default()
+                    });
+                    other
+                        .move_medium(plan.destination.address, plan.source.address)
+                        .unwrap();
+                    let inventory = other.read_all_status().unwrap();
+                    assert!(inventory.iter().any(|e| e.address == plan.source.address
+                        && e.accessible == Some(true)
+                        && e.volume_tag.as_deref() == Some("NEW001L8")));
+                    assert!(
+                        inventory
+                            .iter()
+                            .any(|e| e.address == plan.destination.address && !e.full)
+                    );
+                    assert_eq!(library.move_commands(), moves + 2);
+                }
+                let before_poll = library.move_commands();
+                let settled = Box::pin(poll()).await.unwrap();
+                assert!(settled.contains(&opcode::READ_ELEMENT_STATUS));
+                assert!(!settled.contains(&opcode::MOVE_MEDIUM));
+                assert_eq!(before_poll, library.move_commands());
                 return;
             }
             let handoff = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
