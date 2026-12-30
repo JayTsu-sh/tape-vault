@@ -4,7 +4,9 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::managed_catalog) enum BindingLocation {
     Ordinary,
-
+    // Always resolves the original global binding. There is no fallback
+    // to a scoped backfill or a newly discovered layout for a deferred copy.
+    RetainedDeferred(RetainedLedgerAuthority),
     Paged(target_reference::PagedTargetReference),
     Retained {
         snapshot: Arc<CopyReadSnapshot>,
@@ -14,8 +16,11 @@ pub(in crate::managed_catalog) enum BindingLocation {
 }
 impl BindingLocation {
     pub(super) fn key(&self, binding: &CopyLayoutBinding) -> Result<Vec<u8>> {
+        self.require_deferred_selection(binding)?;
         Ok(match self {
-            Self::Ordinary => binding_key(binding.namespace, binding.file, binding.copy),
+            Self::Ordinary | Self::RetainedDeferred(_) => {
+                binding_key(binding.namespace, binding.file, binding.copy)
+            }
 
             Self::Paged(_) => {
                 return Err(CatalogError::Invalid("分页正文布局位置不允许现行键写入"));
@@ -53,6 +58,9 @@ impl BindingLocation {
                 .ok_or(CatalogError::Incomplete)?;
             return Ok(());
         }
+        if let Self::RetainedDeferred(authority) = self {
+            return authority.require_at(tr, authority.owner()).await;
+        }
         if let Self::Retained {
             snapshot,
             authority,
@@ -66,8 +74,17 @@ impl BindingLocation {
         Ok(())
     }
     pub(super) fn retained(&self) -> bool {
-        matches!(self, Self::Retained { .. })
+        matches!(self, Self::Retained { .. } | Self::RetainedDeferred(_))
     }
+    fn require_deferred_selection(&self, binding: &CopyLayoutBinding) -> Result<()> {
+        if let Self::RetainedDeferred(authority) = self
+            && authority.deferred().map(|original| &original.binding) != Some(binding)
+        {
+            return Err(CatalogError::Corrupt("延迟回收读取与封存布局不同"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn selected_binding_at(
         &self,
         tr: &Transaction,
@@ -76,11 +93,14 @@ impl BindingLocation {
         if let Some(member) = self.paged_member_at(tr, binding).await? {
             return Ok(Some(member.binding));
         }
+        self.require_deferred_selection(binding)?;
         // A corrupt or required-but-missing ordinary value cannot be hidden by
         // a scoped reference. Ordinary lookup never searches this scope space.
         let ordinary = binding_at(tr, binding.namespace, binding.file, binding.copy).await?;
         match self {
-            Self::Ordinary | Self::Retained { scoped: false, .. } => Ok(ordinary),
+            Self::Ordinary | Self::RetainedDeferred(_) | Self::Retained { scoped: false, .. } => {
+                Ok(ordinary)
+            }
 
             Self::Paged(_) => unreachable!("typed selection handled above"),
             Self::Retained {

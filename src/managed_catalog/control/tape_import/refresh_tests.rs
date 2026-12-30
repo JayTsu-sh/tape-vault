@@ -2434,6 +2434,12 @@ fn deferred_shared_record_reclaim_after_cold_checkpoint() {
 }
 
 #[test]
+#[ignore = "隔离 FDB 与双驱模拟库，共享记录迁移及残留引用保护"]
+fn shared_record_reclaim_pair_respects_retained_reference() {
+    run_body_fixture(BodyCase::SharedReclaimPair);
+}
+
+#[test]
 #[ignore = "隔离 FDB；共享原组 DP Full 独立结清"]
 fn deferred_shared_record_dp_full_retains_original_ip() {
     run_body_fixture(BodyCase::SharedDeferredCheckpoint(9));
@@ -3418,6 +3424,7 @@ enum BodyCase {
     SharedDeferredPublish,
     SharedDeferredCheckpoint(u8),
     SharedDeferredReclaim,
+    SharedReclaimPair,
     SharedDeferredFault(u8),
     SharedPublish,
     SharedLifecycle,
@@ -3817,7 +3824,8 @@ fn assert_shared_volume_migration(
 }
 
 async fn run_body_execution(case: BodyCase) {
-    let reclaim_after_checkpoint = case == BodyCase::SharedDeferredReclaim;
+    let pair = case == BodyCase::SharedReclaimPair;
+    let reclaim_after_checkpoint = pair || case == BodyCase::SharedDeferredReclaim;
     let case = if reclaim_after_checkpoint {
         BodyCase::SharedDeferredCheckpoint(0)
     } else {
@@ -4052,13 +4060,16 @@ async fn run_body_execution(case: BodyCase) {
             continue;
         }
         let file_limit_swap = matches!(case, BodyCase::CapacitySwap(_, true));
-        let (serial, route, pool) =
-            super::tests::fixture_with_file_limit(&c, if file_limit_swap { 1 } else { 200_000 })
-                .await;
+        let routing_alternate =
+            pair || case == BodyCase::PagedWorkerCohort(true, false, false, false, 0, false, false);
+        let (serial, route, pool) = super::tests::fixture_with_drives(
+            &c,
+            if file_limit_swap { 1 } else { 200_000 },
+            routing_alternate,
+        )
+        .await;
         let namespace = route.route.namespace;
         let drive = format!("DRV-{namespace}");
-        let routing_alternate =
-            case == BodyCase::PagedWorkerCohort(true, false, false, false, 0, false, false);
         let alternate_drive = format!("DRV-ALT-{namespace}");
         let alternate_claim = DeviceClaim {
             node: 1,
@@ -4137,7 +4148,7 @@ async fn run_body_execution(case: BodyCase) {
         library
             .insert_cartridge(SimCartridge::blank(barcode, 8 << 30), 0)
             .unwrap();
-        if matches!(case, BodyCase::CapacitySwap(..)) {
+        if pair || matches!(case, BodyCase::CapacitySwap(..)) {
             let robot_transport = library.changer();
             let mut robot = crate::changer::commands::MediumChanger::new(&robot_transport);
             let map = robot.load_address_map().unwrap().clone();
@@ -7838,7 +7849,14 @@ async fn run_body_execution(case: BodyCase) {
                             );
                             drop(mounted);
                             Box::pin(c.assert_shared_reclaim(
-                                route, barcode, &intents, owner, next, library, &root,
+                                route,
+                                barcode,
+                                &intents,
+                                owner,
+                                next,
+                                library,
+                                &root,
+                                pair.then_some((alternate_barcode, alternate_drive)),
                             ))
                             .await;
                             std::fs::remove_dir_all(root).unwrap();
@@ -9032,7 +9050,7 @@ async fn run_body_execution(case: BodyCase) {
                         );
                         drop(committed);
                         Box::pin(c.assert_shared_reclaim(
-                            route, barcode, &intents, owner, epoch, library, &root,
+                            route, barcode, &intents, owner, epoch, library, &root, None,
                         ))
                         .await;
                         std::fs::remove_dir_all(root).unwrap();

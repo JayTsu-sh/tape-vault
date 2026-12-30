@@ -1,7 +1,6 @@
 //! Unversioned historical-copy GC under the original reclaim parent. Each
 //! transaction proves its complete page before retiring any exact C/V pair.
 use super::*;
-use crate::managed_catalog::body_layouts;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,21 +165,7 @@ async fn obsolete_at(
         if matches!(primary.origin, CopyOrigin::DeferredBody { .. }) {
             let (_, source, _) =
                 lookup::deferred_serving_source_at(tr, ns, file, head.copy_id, &primary).await?;
-            // An immutable publication does not prove that the replacement
-            // still has its canonical GET layout and is safe to serve.
-            let binding = body_layouts::deferred_layout_at(
-                tr,
-                &source,
-                body_layouts::DeferredLayoutAction::Require,
-            )
-            .await?;
-            body_layouts::require_copy_not_quarantined_at(tr, &binding).await?;
-            // A rename or attribute update has its own version-bound Range
-            // pages. The settled group's proof covers only the original ones.
-            if source.inherited_copy.is_some() {
-                body_layouts::load_deferred_digests_at(tr, &binding).await?;
-            }
-            Box::pin(source.require_reclaim_checkpoint_at(tr)).await?;
+            require_deferred_layout_at(tr, &source).await?;
         } else {
             active_volume::history_at(
                 tr,

@@ -2340,8 +2340,24 @@ async fn read_source_core_at(
     }
     #[cfg(feature = "fdb")]
     if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
-        if ledger.is_some() {
-            return Err(CatalogError::Invalid("延迟正文欠账尚不支持保留账本读取"));
+        if let Some(authority) = ledger {
+            let original = authority.deferred().ok_or(CatalogError::Incomplete)?;
+            if !authority.matches_selection(placement.namespace, id, head, copy)
+                || original.placement != *placement
+            {
+                return Err(CatalogError::Corrupt("延迟正文保留读取与原 child 选择不同"));
+            }
+            return Ok(ActiveReadSource {
+                resolved,
+                path: path.to_vec(),
+                layout: Some(original.binding.clone()),
+                marker_upgrade: false,
+                snapshot: None,
+                source: original.source,
+                baseline: original.baseline.clone(),
+                location: body_layouts::BindingLocation::RetainedDeferred(authority.clone()),
+                ledger: Some(authority),
+            });
         }
         let source = deferred_serving_source_with_scan_at(
             tr,

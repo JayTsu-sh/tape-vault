@@ -191,8 +191,30 @@ impl<'a> ReadTarget<'a> {
             )
         }) {
             #[cfg(feature = "fdb")]
-            let allowed = matches!(self, Self::LoadedDrive(..) | Self::Replica(_, Some(_)))
-                && source.layout_binding().is_some();
+            let allowed = source.layout_binding().is_some()
+                && match (self, reader.reclaim) {
+                    (Self::LoadedDrive(..) | Self::Replica(_, Some(_)), _) => true,
+                    // Reclaim reads a sealed source under the paired drive fence.
+                    // Never fall back to discovering a deferred layout on tape.
+                    (Self::ReclaimSource(parent, ..) | Self::Reclaim(parent, _), Some(drive))
+                        if !source.needs_marker_upgrade()
+                            && drive.claim.reservation() == reader.key
+                            && source.copy().volume_id == parent.spec().volume() =>
+                    {
+                        reader
+                            .catalog
+                            .require_reclaim_source_drive_claim(
+                                parent,
+                                drive.epoch,
+                                drive.serial,
+                                drive.claim,
+                            )
+                            .await
+                            .map_err(|e| TapeError::Catalog(e.to_string()))?;
+                        true
+                    }
+                    _ => false,
+                };
             #[cfg(not(feature = "fdb"))]
             let allowed = false;
             if !allowed {
