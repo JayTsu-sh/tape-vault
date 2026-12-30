@@ -268,6 +268,8 @@ impl ActiveDrive {
 }
 
 struct ActiveDrive {
+    #[cfg(all(test, feature = "fdb"))]
+    before_unload_capture: Option<Box<dyn FnOnce() + Send>>,
     suspended: Option<SuspendedMount>,
     unsent_recall: Option<crate::managed_catalog::DriveRecall>,
     rejection_check: Instant,
@@ -671,6 +673,8 @@ impl Worker {
         device: GuardedTransport,
     ) -> ActiveDrive {
         ActiveDrive {
+            #[cfg(all(test, feature = "fdb"))]
+            before_unload_capture: None,
             suspended: None,
             unsent_recall: None,
             rejection_check: Instant::now(),

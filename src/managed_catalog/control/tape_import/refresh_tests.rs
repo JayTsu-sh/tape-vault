@@ -2584,6 +2584,12 @@ fn qualified_paged_worker_routes_published_original() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；结清后、归槽接收凭证前另一句柄发令，原任务必须停止"]
+fn paged_home_return_rejects_lost_checkpoint_handoff() {
+    run_body_fixture(BodyCase::PagedSharedRangeLostHandoff);
+}
+
+#[test]
 #[ignore = "isolated FDB and guarded worker; typed17, shared3, eight Range lanes and aligned ordinary on one drive"]
 fn paged_shared_range_ordinary_worker_retains_common_prefix() {
     run_body_fixture(BodyCase::PagedSharedRange);
@@ -3497,6 +3503,7 @@ enum BodyCase {
     PagedWorkerCohort(bool, bool, bool, bool, usize, bool, bool),
     PagedSharedFault,
     PagedSharedRange,
+    PagedSharedRangeLostHandoff,
     PagedSharedIpCatchupFault,
     PagedSharedAfterIpDebt,
     PagedSharedAfterIpDebtSg,
@@ -3977,6 +3984,7 @@ async fn run_body_execution(case: BodyCase) {
     let shared_group = matches!(
         case,
         BodyCase::PagedSharedFault
+            | BodyCase::PagedSharedRangeLostHandoff
             | BodyCase::PagedSharedRange
             | BodyCase::PagedSharedIpCatchupFault
             | BodyCase::PagedSharedAfterIpDebt
@@ -3997,6 +4005,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedSharedPending | BodyCase::PagedSharedRecoveryAfterIpDebt
     );
     let route_qualified = matches!(case, BodyCase::PagedQualifiedRoute);
+    let lost_handoff = matches!(case, BodyCase::PagedSharedRangeLostHandoff);
     let ip_catchup_fault = matches!(case, BodyCase::PagedSharedIpCatchupFault);
     let automatic = match case {
         BodyCase::PagedAutomatic(scenario) => Some(scenario),
@@ -4018,6 +4027,7 @@ async fn run_body_execution(case: BodyCase) {
             BodyCase::PagedWorkerCohort(true, true, true, false, 0, true, false)
         }
         BodyCase::PagedSharedIpCatchupFault
+        | BodyCase::PagedSharedRangeLostHandoff
         | BodyCase::PagedSharedRange
         | BodyCase::PagedSharedAfterIpDebt
         | BodyCase::PagedSharedAfterIpDebtSg
@@ -5691,6 +5701,7 @@ async fn run_body_execution(case: BodyCase) {
                 sg_epoch,
                 read_hop,
                 ip_catchup_fault,
+                lost_handoff,
                 automatic,
                 crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                 library,
@@ -12200,21 +12211,22 @@ async fn run_body_execution(case: BodyCase) {
                         }
                         if !force {
                             device.start_timing(std::time::Instant::now());
-                            assert_eq!(
-                                Box::pin(c.checkpoint_deferred_ip_maintenance(
-                                    &serial,
-                                    route,
-                                    epoch,
-                                    volume_id,
-                                    reservation,
-                                    &device
-                                ))
-                                .await
-                                .unwrap(),
-                                Some(settled)
-                            );
+                            let done = Box::pin(c.checkpoint_ip_for_unload(
+                                &serial,
+                                route,
+                                epoch,
+                                volume_id,
+                                reservation,
+                                &device,
+                                || true,
+                            ))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                            assert_eq!(done.index, settled);
                             let trace = device.finish_timing();
                             if stale_ip_seal || bad_ip {
+                                assert!(done.unload_end.is_none(), "recovery exported an end");
                                 assert_eq!(
                                     trace
                                         .iter()
@@ -12289,6 +12301,45 @@ async fn run_body_execution(case: BodyCase) {
                                         .count(),
                                     1
                                 );
+                                let end = done.unload_end.expect("fresh SG DP end");
+                                let start = device.command_log().len();
+                                assert_eq!(
+                                    end.confirm_unload_position(&device, reservation).unwrap(),
+                                    dp.len() as u64,
+                                );
+                                use crate::scsi::cdb::opcode;
+                                assert_eq!(
+                                    &device.command_log()[start..],
+                                    &[opcode::READ_POSITION, opcode::READ_ATTRIBUTE]
+                                );
+                                // Another handle moves the tape without changing
+                                // this SG session or the medium's VCR.
+                                let other = library.drive(0);
+                                let drive = crate::tape::commands::TapeDrive::new(&other);
+                                drive.deferred_locate(1, Some(2)).unwrap();
+                                let before = device.command_log().len();
+                                assert!(end.confirm_unload_position(&device, reservation).is_err());
+                                assert_eq!(
+                                    &device.command_log()[before..],
+                                    &[opcode::READ_POSITION]
+                                );
+                                drive.deferred_locate(1, None).unwrap();
+                                // Same position and local epoch, changed media elsewhere.
+                                let vcr = library.cartridge(barcode).unwrap().vcr;
+                                assert!(library.with_cartridge_mut(barcode, |tape| tape.vcr += 1));
+                                assert!(matches!(
+                                    end.confirm_unload_position(&device, reservation),
+                                    Err(crate::error::TapeError::ReadIntegrity(
+                                        "归槽前 DP 卷尾 VCR 改变"
+                                    ))
+                                ));
+                                assert!(library.with_cartridge_mut(barcode, |tape| tape.vcr = vcr));
+                                crate::tape::commands::TapeDrive::new(&device)
+                                    .deferred_locate(1, None)
+                                    .unwrap();
+                                let before = device.command_log().len();
+                                assert!(end.confirm_unload_position(&device, reservation).is_err());
+                                assert_eq!(device.command_log().len(), before);
                             }
                         }
                         assert_eq!(

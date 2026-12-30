@@ -65,6 +65,7 @@ fn observe_original_reservations(seen: &mut [bool], observed: Vec<bool>) -> Resu
 /// this drive turn. It is never retained across a later I/O or a restart.
 #[cfg(feature = "fdb")]
 struct CompletedCheckpointBoundary {
+    unload_end: Option<crate::ltfs::volume::VerifiedUnloadEnd>,
     index: ActiveIndexIdentity,
     claim: DeviceClaim,
     writer: u64,
@@ -81,6 +82,7 @@ impl CompletedCheckpointBoundary {
             return None;
         }
         Some(Self {
+            unload_end: None,
             index,
             claim: active.claim,
             writer,
@@ -89,6 +91,22 @@ impl CompletedCheckpointBoundary {
             execution: active.device.execution_guard()?,
             lane: active.device.guarded_handle_id()?,
         })
+    }
+
+    // The strict checkpoint lane has been released before the catalog's
+    // final debt query. Losing it here must never turn a verified end into
+    // an absent one and authorize a new positioning attempt.
+    fn require_continuity(
+        active: &ActiveDrive,
+        index: ActiveIndexIdentity,
+        writer: u64,
+        resolved: bool,
+    ) -> Result<Self> {
+        if !resolved {
+            return Err(unavailable("归槽检查点命令结果未确认"));
+        }
+        Self::capture(active, index, writer)
+            .ok_or_else(|| unavailable("归槽检查点交接期间设备连续性已失效"))
     }
 
     fn matches(&self, active: &ActiveDrive, writer: u64, volume: uuid::Uuid, session: u64) -> bool {
@@ -594,14 +612,27 @@ impl Worker {
         permit: &Permission,
         epoch: u64,
         id: uuid::Uuid,
+        ordinary_home: bool,
     ) -> Result<ActiveIndexIdentity> {
         #[cfg(feature = "fdb")]
-        let boundary =
-            Box::pin(self.checkpoint_ip_maintenance_boundary(active, permit, true, || true))
-                .await?
-                .filter(|proof| proof.matches(active, epoch, id, proof.session));
+        let boundary = Box::pin(self.checkpoint_ip_maintenance_boundary(
+            active,
+            permit,
+            true,
+            || true,
+            ordinary_home,
+        ))
+        .await?;
+        #[cfg(feature = "fdb")]
+        let boundary = match boundary {
+            Some(proof) if proof.matches(active, epoch, id, proof.session) => Some(proof),
+            Some(proof) if ordinary_home && proof.unload_end.is_some() => {
+                return Err(unavailable("原归槽检查点的设备连续性已失效"));
+            }
+            _ => None,
+        };
         #[cfg(not(feature = "fdb"))]
-        let _ = permit;
+        let _ = (permit, ordinary_home);
         active.session = None;
         active.read_session = None;
         active.recalled_label = None;
@@ -640,14 +671,22 @@ impl Worker {
                 if !proof.matches(active, epoch, id, proof.session) {
                     return Err(unavailable("归槽前原检查点执行通道已改变"));
                 }
-                let drive = TapeDrive::new(&checked);
-                drive.deferred_locate(1, None)?;
-                let session = proof
-                    .session
-                    .checked_add(1)
-                    .ok_or_else(|| unavailable("归槽前设备会话代次溢出"))?;
-                let eod = drive.read_known_position()?.block_number;
-                drive.deferred_position(1, eod)?;
+                let (session, eod) =
+                    if let Some(end) = proof.unload_end.as_ref().filter(|_| ordinary_home) {
+                        // Confirm the live position against the just-located DP
+                        // end. A disagreement must not be hidden by a new LOCATE.
+                        (proof.session, end.confirm_unload_position(&checked, key)?)
+                    } else {
+                        let drive = TapeDrive::new(&checked);
+                        drive.deferred_locate(1, None)?;
+                        let session = proof
+                            .session
+                            .checked_add(1)
+                            .ok_or_else(|| unavailable("归槽前设备会话代次溢出"))?;
+                        let eod = drive.read_known_position()?.block_number;
+                        drive.deferred_position(1, eod)?;
+                        (session, eod)
+                    };
                 control
                     .catalog
                     .verify_settled_writer_boundary(
@@ -953,7 +992,7 @@ impl Worker {
         force: bool,
         admit: impl FnMut() -> bool,
     ) -> Result<()> {
-        self.checkpoint_ip_maintenance_boundary(active, permit, force, admit)
+        self.checkpoint_ip_maintenance_boundary(active, permit, force, admit, false)
             .await
             .map(|_| ())
     }
@@ -965,6 +1004,7 @@ impl Worker {
         permit: &Permission,
         force: bool,
         mut admit: impl FnMut() -> bool,
+        ordinary_home: bool,
     ) -> Result<Option<CompletedCheckpointBoundary>> {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(None);
@@ -1061,21 +1101,19 @@ impl Worker {
                     },
                 ))
                 .await
+                .map(|done| done.map(|index| (index, None)))
             } else {
-                Box::pin(
-                    control
-                        .catalog
-                        .checkpoint_deferred_ip_maintenance_with_admission(
-                            &control.serial,
-                            control.route,
-                            epoch,
-                            owner.volume,
-                            key,
-                            &checked,
-                            admit,
-                        ),
-                )
+                Box::pin(control.catalog.checkpoint_ip_for_unload(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                    key,
+                    &checked,
+                    admit,
+                ))
                 .await
+                .map(|done| done.map(|completion| (completion.index, completion.unload_end)))
             };
             if !deferred_before_mount {
                 // Mount/preparation may have moved the tape or changed its mode.
@@ -1099,9 +1137,22 @@ impl Worker {
                 }
             })?;
             let mut boundary = None;
-            if let Some(index) = outcome {
+            if let Some((index, unload_end)) = outcome {
                 checked.verify_proof()?;
-                if force && checked.commands_resolved() {
+                if force && ordinary_home && unload_end.is_some() {
+                    #[cfg(test)]
+                    if let Some(interrupt) = active.before_unload_capture.take() {
+                        interrupt();
+                    }
+                    let mut proof = CompletedCheckpointBoundary::require_continuity(
+                        active,
+                        index,
+                        epoch,
+                        checked.commands_resolved(),
+                    )?;
+                    proof.unload_end = unload_end;
+                    boundary = Some(proof);
+                } else if force && checked.commands_resolved() {
                     boundary = CompletedCheckpointBoundary::capture(active, index, epoch);
                 }
                 self.note_tape_io(&owner, permit, &active.device, &tracked, Some(index))
@@ -2786,6 +2837,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
     sg_epoch: bool,
     read_hop: Option<ReadHopFixture>,
     ip_catchup_fault: bool,
+    lost_handoff: bool,
     automatic: Option<AutomaticPaged>,
     files: Arc<FileService>,
     library: crate::scsi::onboarding_test_fixture::SimLibrary,
@@ -4648,10 +4700,110 @@ pub(crate) async fn fixture_paged_worker_cohort(
             "stored IP plan must use cold physical recovery"
         );
     } else if paged && shared_group && range_group {
+        if lost_handoff {
+            use crate::managed_catalog::{
+                ManagementRequest, MoveLocation, MoveLocationKind, MovePlan,
+            };
+            use serde_json::json;
+            let changer = DeviceClaim {
+                node: 2,
+                round: 103,
+            };
+            catalog
+                .fence_test_changer(&serial, route, changer)
+                .await
+                .unwrap();
+            let assignment = catalog
+                .tape_assignment(&serial, barcode)
+                .await
+                .unwrap()
+                .unwrap();
+            let request = ManagementRequest::parse(json!({
+            "version":1,"library":serial,"namespace":route.route.namespace,"epoch":1,
+            "operation":uuid::Uuid::new_v4(),"change":{"kind":"media-move","pool": pool,
+            "volume":owner.volume,"revision":assignment.revision,"barcode":barcode,"destination":"homeslot"}
+        })).unwrap();
+            let robot = library.changer();
+            let map = crate::changer::commands::MediumChanger::new(&robot)
+                .load_address_map()
+                .unwrap()
+                .clone();
+            let plan = MovePlan {
+                version: 1,
+                barcode: barcode.into(),
+                captured_at: crate::ltfs::label::ltfs_time_now(),
+                source: MoveLocation {
+                    address: map.dt_start,
+                    kind: MoveLocationKind::Drive,
+                    drive_serial: Some(owner.drive.clone()),
+                },
+                destination: MoveLocation {
+                    address: map.storage_start,
+                    kind: MoveLocationKind::Storage,
+                    drive_serial: None,
+                },
+                home_address: Some(map.storage_start),
+                map,
+            };
+            catalog
+                .admit_changer_move(&serial, route, &request)
+                .await
+                .unwrap();
+            catalog
+                .prepare_changer_move(&serial, route, changer, &request, &plan)
+                .await
+                .unwrap();
+            let moves = library.move_commands();
+            let handoff = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let mark = handoff.clone();
+            let log = trace.clone();
+            let sibling = active
+                .device
+                .for_same_device(Box::new(library.drive_as(0, u32::from(owner.claim.node))));
+            active.before_unload_capture = Some(Box::new(move || {
+                sibling
+                    .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+                    .unwrap()
+                    .into_good()
+                    .unwrap();
+                mark.store(
+                    log.lock().unwrap().len(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }));
+            let result = worker.unload_for_move(&mut active, &permit).await;
+            assert!(result.is_err(), "lost checkpoint must stop unloading");
+            let start = handoff.load(std::sync::atomic::Ordering::Acquire);
+            assert_ne!(start, usize::MAX, "fault injection not reached");
+            assert!(!trace.lock().unwrap()[start..].iter().any(|&op| matches!(
+                op,
+                opcode::LOCATE_16
+                    | opcode::LOAD_UNLOAD
+                    | opcode::WRITE_6
+                    | opcode::WRITE_FILEMARKS_6
+                    | opcode::WRITE_ATTRIBUTE
+            )));
+            assert_eq!(moves, library.move_commands());
+            let pending = catalog
+                .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending.request.operation(), request.operation());
+            assert!(!pending.settled && pending.unload_command.is_none());
+            return;
+        }
         // Actual unload preflight on the freshly settled heterogeneous prefix.
         *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
         let index = worker
-            .verify_unload_source(&mut active, &permit, owner.volume, Some(epoch), None)
+            .verify_unload_for(
+                &mut active,
+                &permit,
+                owner.volume,
+                Some(epoch),
+                None,
+                measure_ip_catchup,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -4675,7 +4827,6 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
         if measure_ip_catchup {
             eprintln!("{diagnostic}");
-            // The actual unload preflight includes one extra DP EOD LOCATE.
             assert!(
                 label_locates <= 1 && partition_changes <= 3 && locates.len() <= 42,
                 "{diagnostic}"
@@ -4685,6 +4836,13 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .iter()
             .rposition(|entry| entry.cdb[0] == opcode::WRITE_ATTRIBUTE)
             .expect("forced IP must seal MAM");
+        if measure_ip_catchup {
+            let dp_ends = commands[last_mam + 1..]
+                .iter()
+                .filter(|entry| entry.cdb == crate::scsi::cdb::locate_eod_16(1))
+                .count();
+            assert_eq!(dp_ends, 1, "unload should reuse the verified DP end");
+        }
         let repeated_mounts = commands[last_mam + 1..]
             .iter()
             .filter(|entry| entry.cdb == crate::scsi::cdb::locate_16(0, 2, true, false))
@@ -4706,6 +4864,9 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
         let proof = CompletedCheckpointBoundary::capture(&active, index, epoch).unwrap();
         assert!(proof.matches(&active, epoch, owner.volume, proof.session));
+        assert!(
+            CompletedCheckpointBoundary::require_continuity(&active, index, epoch, false).is_err()
+        );
         let sibling = active
             .device
             .for_same_device(Box::new(library.drive_as(0, u32::from(owner.claim.node))));
@@ -4715,6 +4876,11 @@ pub(crate) async fn fixture_paged_worker_cohort(
             .into_good()
             .unwrap();
         assert!(!proof.matches(&active, epoch, owner.volume, proof.session));
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        assert!(
+            CompletedCheckpointBoundary::require_continuity(&active, index, epoch, true).is_err()
+        );
+        assert!(timing.lock().unwrap().take().unwrap().1.is_empty());
         // A later preflight without a same-turn checkpoint proof must perform
         // the original physical mount, independently of the prior result.
         *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));

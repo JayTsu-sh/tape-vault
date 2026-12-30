@@ -285,6 +285,9 @@ impl CheckpointReadLabel {
 /// Actual read-back confirmation after the complete original DP/IP checkpoint.
 #[cfg(feature = "fdb")]
 pub(crate) struct VerifiedDeferredCheckpoint {
+    // Set only by the fresh, post-MAM IP/DP readback that physically
+    // located and checked DP EOD last. Never inferred from a catalog tail.
+    fresh_ip_vcr: Option<Bytes>,
     description: DeferredCheckpointDescription,
     reservation: crate::scsi::reservation::ReservationKey,
     file_count: u64,
@@ -293,6 +296,13 @@ pub(crate) struct VerifiedDeferredCheckpoint {
 
 #[cfg(feature = "fdb")]
 impl VerifiedDeferredCheckpoint {
+    pub(crate) fn into_unload_end(self, end: SharedBodyEnd) -> Option<VerifiedUnloadEnd> {
+        Some(VerifiedUnloadEnd {
+            end,
+            vcr: self.fresh_ip_vcr?,
+        })
+    }
+
     pub(crate) fn description(&self) -> &DeferredCheckpointDescription {
         &self.description
     }
@@ -312,6 +322,7 @@ impl VerifiedDeferredCheckpoint {
         file_count: u64,
     ) -> Self {
         Self {
+            fresh_ip_vcr: None,
             dp_eod: description.dp.location.start_block + 2,
             description,
             reservation,
@@ -527,6 +538,36 @@ pub(crate) struct SharedBodyEnd {
     medium: Option<[u8; 32]>,
     execution: Option<(u64, usize)>,
     guarded_handle: Option<uuid::Uuid>,
+}
+
+/// One physical DP end observed after both post-MAM index reads. A local
+/// SG session epoch alone cannot exclude writes by a second initiator.
+#[cfg(feature = "fdb")]
+pub(crate) struct VerifiedUnloadEnd {
+    end: SharedBodyEnd,
+    vcr: Bytes,
+}
+
+#[cfg(feature = "fdb")]
+impl VerifiedUnloadEnd {
+    pub(crate) fn confirm_unload_position(
+        &self,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        reservation: crate::scsi::reservation::ReservationKey,
+    ) -> Result<u64> {
+        self.end.check(device)?;
+        if self.end.reservation != reservation {
+            return Err(TapeError::ReadIntegrity("归槽前 DP 卷尾预留不同"));
+        }
+        TapeDrive::new(device).deferred_position(1, self.end.end_block)?;
+        if self.end.medium.is_none()
+            && Mam::new(device).read_vcr_deferred()?.as_ref() != Some(&self.vcr)
+        {
+            return Err(TapeError::ReadIntegrity("归槽前 DP 卷尾 VCR 改变"));
+        }
+        self.end.check(device)?;
+        Ok(self.end.end_block)
+    }
 }
 
 impl SharedBodyEnd {
@@ -4268,6 +4309,7 @@ impl<'a> LtfsVolume<'a> {
             witness,
         }));
         Ok(VerifiedDeferredCheckpoint {
+            fresh_ip_vcr: None,
             description: description.clone(),
             reservation,
             file_count,
@@ -4430,6 +4472,7 @@ impl<'a> LtfsVolume<'a> {
         state.medium_token = medium;
         self.deferred_mount = Some((reservation, epoch, medium, guarded_handle));
         Ok(VerifiedDeferredCheckpoint {
+            fresh_ip_vcr: None,
             description: description.clone(),
             reservation,
             file_count,
@@ -4846,7 +4889,7 @@ impl<'a> LtfsVolume<'a> {
             return self.verify_deferred_full_checkpoint_on_media(description, reservation);
         };
         self.last_ip = Some((description.dp.generation, P0_INDEX_BLOCK));
-        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr))?;
+        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr.clone()))?;
         transport.check_retained_mount_lane(self.device)?;
         // MAM writes may change the medium token, so read both independent
         // constructs again in the resulting lane. Finish at the DP end.
@@ -4891,6 +4934,7 @@ impl<'a> LtfsVolume<'a> {
         });
         self.writable = false;
         Ok(VerifiedDeferredCheckpoint {
+            fresh_ip_vcr: Some(vcr),
             description: description.clone(),
             reservation,
             file_count,
@@ -5154,6 +5198,7 @@ impl<'a> LtfsVolume<'a> {
         observed.writable = false;
         *self = observed;
         Ok(VerifiedDeferredCheckpoint {
+            fresh_ip_vcr: None,
             description: description.clone(),
             reservation,
             file_count,
@@ -5274,6 +5319,7 @@ impl<'a> LtfsVolume<'a> {
         observed.writable = false;
         *self = observed;
         Ok(VerifiedDeferredCheckpoint {
+            fresh_ip_vcr: None,
             description: description.clone(),
             reservation,
             file_count,
