@@ -884,6 +884,8 @@ impl MoveAuthority {
 pub(crate) struct ChangerMove {
     pub(crate) recall_mount: Option<crate::managed_catalog::RecallMount>,
     pub(crate) waiting_for_home: bool,
+    // A successor must sample the endpoints while adopting a plan.
+    adopting: bool,
     pub(crate) request: ManagementRequest,
     pub(crate) drive_return: Option<shared_ie::DriveReturnBinding>,
     pub(crate) execution: Option<MoveExecution>,
@@ -891,6 +893,39 @@ pub(crate) struct ChangerMove {
     pub(crate) onboard_home: Option<OnboardHome>,
     pub(crate) resources: Option<crate::logical_library::LogicalLibraryResources>,
     pub(crate) shared_ie_addresses: Vec<u16>,
+}
+
+/// Original drive-to-slot plan that needs a current PR and FDB check
+/// before deciding whether a physical observation can be useful.
+pub(crate) struct DrivePreflight<'a> {
+    pub(crate) plan: &'a MovePlan,
+    pub(crate) nominated: Option<Uuid>,
+}
+
+impl ChangerMove {
+    pub(crate) fn drive_preflight(&self) -> Option<DrivePreflight<'_>> {
+        if self.drive_return.is_some() {
+            return None; // shared I/E has its own authorization and samples
+        }
+        let e = self.execution.as_ref()?;
+        let nominated = e.unload_check_command();
+        let eligible = if nominated.is_some() {
+            e.phase == MovePhase::Prepared
+        } else {
+            !self.adopting
+                && e.plan.source.kind == MoveLocationKind::Drive
+                && e.plan.destination.kind == MoveLocationKind::Storage
+                && matches!(e.phase, MovePhase::Prepared | MovePhase::Unloading)
+                && !e.unload_settled()
+                && !e.stopping_preflight()
+                && e.error.is_none()
+                && e.unload_rejection.is_none()
+        };
+        eligible.then_some(DrivePreflight {
+            plan: &e.plan,
+            nominated,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1042,6 +1077,7 @@ impl ManagedCatalog {
                 recall_mount,
                 // The issuing drive must reauthorize and nominate the original
                 // command again. A successor must first adopt the held intent.
+                adopting: task["owner_epoch"] != claim.round,
                 waiting_for_home: task["owner_epoch"] == claim.round
                     && execution.waiting_for_home(),
                 request,
@@ -1085,6 +1121,7 @@ impl ManagedCatalog {
         Ok(Some(ChangerMove {
             recall_mount: None,
             waiting_for_home: false,
+            adopting: false,
             request,
             drive_return,
             execution: None,

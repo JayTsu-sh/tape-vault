@@ -179,12 +179,8 @@ impl Worker {
                 .await
                 .map_err(super::catalog)?;
         }
-        if job.drive_return.is_none()
-            && let Some(execution) = &job.execution
-            && execution.phase == MovePhase::Prepared
-            && let Some(command) = execution.unload_check_command()
-        {
-            let plan = &execution.plan;
+        if let Some(preflight) = job.drive_preflight() {
+            let plan = preflight.plan;
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             let current = catalog
                 .prepare_changer_move(serial, route, claim, request, plan)
@@ -199,6 +195,12 @@ impl Worker {
             {
                 return Ok(true);
             }
+            // Keep adopting the task and rejecting obsolete plans. If
+            // UNLOAD finishes during this poll, the next poll must read
+            // the settled identity before sampling either endpoint.
+            let Some(command) = preflight.nominated else {
+                return Ok(true);
+            };
             let sample = catalog
                 .begin_unassigned_unload_check()
                 .await
