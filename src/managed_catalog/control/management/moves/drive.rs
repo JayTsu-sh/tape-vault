@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum UnloadAdmission {
     Nominate,
     Checked(Option<ActiveIndexIdentity>),
+    ReadSession(crate::managed_catalog::ActiveLoadedVolumeHead),
     RequestDispatch,
     Dispatch,
     RecheckUnassigned,
@@ -60,7 +61,7 @@ impl UnloadAdmission {
         match (execution.phase, self) {
             // A retry can propose a fresh UUID after local authorization
             // failed. A policy refusal stops the original FDB nomination.
-            (MovePhase::Prepared, Self::Nominate | Self::Checked(_)) => true,
+            (MovePhase::Prepared, Self::Nominate | Self::Checked(_) | Self::ReadSession(_)) => true,
             (MovePhase::Unloading, Self::RequestDispatch | Self::Dispatch) => {
                 execution.unissued_unload_command() == Some(command)
             }
@@ -565,6 +566,17 @@ impl ManagedCatalog {
                                         UnassignedFreshFor(Duration::ZERO)
                                     }
                                     (UnloadAdmission::Checked(_), _) => Accepted,
+                                    (
+                                        UnloadAdmission::ReadSession(head),
+                                        Phase::Draining { volume },
+                                    ) if volume == head.volume_id
+                                        && volume_for(&request) == Some(volume)
+                                        && execution
+                                            .unload
+                                            .is_some_and(|step| step.writer_epoch.is_none()) =>
+                                    {
+                                        Accepted
+                                    }
                                     _ => Pending,
                                 });
                             }
@@ -646,10 +658,42 @@ impl ManagedCatalog {
                                 outcome = UnassignedFreshFor(remaining);
                             }
                         }
-                        let UnloadAdmission::Checked(index) = admission else {
-                            return Ok(Pending);
-                        };
                         let writer_epoch = writer_epoch(&tr, ns, drive, claim, volume).await?;
+                        let index = match admission {
+                            UnloadAdmission::Checked(index) => index,
+                            UnloadAdmission::ReadSession(head) => {
+                                let owner = DriveReadOwner {
+                                    drive: drive.into(),
+                                    claim,
+                                    volume: head.volume_id,
+                                };
+                                if volume != Some(head.volume_id)
+                                    || writer_epoch.is_some()
+                                    || binding.is_some()
+                                    || execution.plan.destination.kind != MoveLocationKind::Storage
+                                    || request.value()["change"]["destination"] != "homeslot"
+                                    || request.value()["change"]["revision"].as_u64()
+                                        != Some(head.policy_revision)
+                                {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                if Self::loaded_volume_head_at(
+                                    &tr,
+                                    serial,
+                                    &execution.plan.barcode,
+                                    ns,
+                                    crate::managed_catalog::ReadCatalogFence::Drive(&owner),
+                                )
+                                .await?
+                                    != Some(head)
+                                {
+                                    // No drain yet. Next poll needs a fresh physical label.
+                                    return Ok(Pending);
+                                }
+                                None
+                            }
+                            _ => return Ok(Pending),
+                        };
                         if let Some(volume) = volume.filter(|_| writer_epoch.is_none()) {
                             volume_write_binding::require_deferred_release_at(&tr, ns, volume)
                                 .await?;

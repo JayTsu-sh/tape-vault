@@ -210,14 +210,13 @@ struct Active {
     assign_command: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
-/// Run the actual changer state machine for a pending simulated cold read.
 #[cfg(all(test, feature = "fdb"))]
-pub(crate) async fn fixture_cold_recall(
+fn fixture_changer(
     control: DeviceCatalog,
     drive: String,
     claim: DeviceClaim,
     raw: crate::scsi::onboarding_test_fixture::SimTransport,
-) -> Result<()> {
+) -> (Worker, Active, Arc<Permission>, Instant) {
     let permit = Arc::new(Permission::default());
     let deadline = Instant::now() + Duration::from_secs(120);
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
@@ -228,7 +227,7 @@ pub(crate) async fn fixture_cold_recall(
     active.onboarding_confirmed = true;
     let worker = Worker {
         control,
-        drives: vec![drive.clone()],
+        drives: vec![drive],
         node: claim.node,
         events: mpsc::channel().0,
         writable: false,
@@ -236,6 +235,66 @@ pub(crate) async fn fixture_cold_recall(
         local_placement: true,
         drive_statuses: Vec::new(),
     };
+    (worker, active, permit, deadline)
+}
+
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_home_after_read(
+    control: DeviceCatalog,
+    drive: String,
+    barcode: String,
+    claim: DeviceClaim,
+    raw: crate::scsi::onboarding_test_fixture::SimTransport,
+) -> Result<()> {
+    let (worker, mut active, permit, deadline) = fixture_changer(control, drive, claim, raw);
+    let c = &worker.control.catalog;
+    let serial = &worker.control.serial;
+    let route = worker.control.route;
+    let assignment = c
+        .tape_assignment(serial, &barcode)
+        .await
+        .map_err(catalog)?
+        .unwrap();
+    let op = uuid::Uuid::new_v4();
+    let epoch = c
+        .active_management_window(serial, route)
+        .await
+        .map_err(catalog)?
+        .accepting;
+    let request=crate::managed_catalog::ManagementRequest::parse(serde_json::json!({
+        "version":1,"library":serial,"namespace":assignment.namespace,"epoch":epoch,"operation":op,
+        "change":{"kind":"media-move","destination":"homeslot","barcode":barcode,
+                    "pool":assignment.pool_id,"volume":assignment.volume_id,"revision":assignment.revision}
+    })).map_err(catalog)?;
+    c.admit_changer_move(serial, route, &request)
+        .await
+        .map_err(catalog)?;
+    loop {
+        worker.tick(&mut active, &permit).await?;
+        let task = c
+            .management_task(serial, route, epoch, op)
+            .await
+            .map_err(catalog)?
+            .unwrap();
+        match task["status"].as_str() {
+            Some("succeeded") => return Ok(()),
+            Some("running" | "queued") if Instant::now() < deadline => (),
+            _ => panic!("return failed {task}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Run the actual changer state machine for a pending simulated cold read.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_cold_recall(
+    control: DeviceCatalog,
+    drive: String,
+    claim: DeviceClaim,
+    raw: crate::scsi::onboarding_test_fixture::SimTransport,
+) -> Result<()> {
+    let (worker, mut active, permit, deadline) =
+        fixture_changer(control, drive.clone(), claim, raw);
     loop {
         if worker
             .control

@@ -3270,8 +3270,8 @@ pub(crate) async fn fixture_http_typed_cold_recall(
             Ok::<_, crate::error::TapeError>(body)
         },
         Box::pin(super::changer::fixture_cold_recall(
-            changer_control,
-            changer_drive,
+            changer_control.clone(),
+            changer_drive.clone(),
             changer,
             robot
         )),
@@ -3328,6 +3328,25 @@ pub(crate) async fn fixture_http_typed_cold_recall(
         "cold GET positioned outside label and original body: {positions:?}"
     );
     assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+    *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+    super::changer::fixture_home_after_read(
+        changer_control,
+        changer_drive,
+        library.loaded_barcode(0).unwrap(),
+        changer,
+        library.changer(),
+    )
+    .await
+    .unwrap();
+    let home = timing.lock().unwrap().take().unwrap().1;
+    assert_eq!(library.move_commands(), before_moves + 2);
+    assert!(library.loaded_barcode(0).is_none());
+    let ops = home.iter().map(|x| x.cdb[0]).collect::<Vec<_>>();
+    assert_eq!(ops.iter().filter(|&&op| op == 0x1b).count(), 1);
+    assert!(
+        !ops.iter().any(|op| matches!(op, 0x92 | 0x2b | 0x08)),
+        "unexpected home travel {ops:x?}"
+    );
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();

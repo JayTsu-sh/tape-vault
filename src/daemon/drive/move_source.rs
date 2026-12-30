@@ -268,23 +268,65 @@ impl Worker {
         } else {
             no_medium(&active.device)?
         };
-        let mut index = None;
+        let mut admission = UnloadAdmission::Checked(None);
+        let mut read_proof = None;
         if work.phase == MovePhase::Prepared
             && !nominating
             && let Some(volume) = work.volume
         {
-            index = match self
-                .verify_unload_source(active, permit, volume, work.writer_epoch, work.recall_mount)
+            // Only an ordinary, read-only home return can reuse the label.
+            // No proof crosses a handle, writer transition or recovery attempt.
+            let checked = async {
+                let read_home = !already_unthreaded
+                    && work.drive_return.is_none()
+                    && work.writer_epoch.is_none()
+                    && active.writer.is_none()
+                    && !work.requires_preflight
+                    && work.request.value()["change"]["destination"] == "homeslot";
+                if read_home && !active.device.commands_confirmed() {
+                    return Err(unavailable("归槽前存在未确认的设备命令"));
+                }
+                if read_home
+                    && active.owner.as_ref().is_some_and(|owner| {
+                        owner.volume == volume && owner.claim == claim && owner.drive == self.drive
+                    })
+                    && let Some(revision) = work.request.value()["change"]["revision"].as_u64()
+                    // Do not retry a stale witness on the next poll.
+                    && let Some(read) = active.read_session.take()
+                    && let Some((head, proof)) = read.home_head(
+                        &active.device, route, claim.reservation(), volume, revision,
+                    )?
+                {
+                    verify_identity(&active.device, work.recall_mount)?;
+                    read_proof = Some(proof);
+                    return Ok(UnloadAdmission::ReadSession(head));
+                }
+                self.verify_unload_source(
+                    active,
+                    permit,
+                    volume,
+                    work.writer_epoch,
+                    work.recall_mount,
+                )
                 .await
-            {
-                Ok(index) => index,
+                .map(UnloadAdmission::Checked)
+            }
+            .await;
+            admission = match checked {
+                Ok(admission) => admission,
                 Err(error) => {
                     self.suspend_mount(active, work.recall_mount).await;
                     return Err(error);
                 }
             };
         }
-        active.move_command = Some((operation, command));
+        // Do not allow another dispatcher to break the read witness while
+        // committing the intent. No new invocation may replay this proof.
+        let read_lane = read_proof
+            .as_ref()
+            .map(|proof| proof.pin(&active.device))
+            .transpose()?;
+        active.move_command = read_lane.is_none().then_some((operation, command));
         let unload_started = std::time::Instant::now();
         let outcome = if work.phase == MovePhase::Unloading
             && owns_prepared_intent
@@ -302,13 +344,46 @@ impl Worker {
                     if nominating {
                         UnloadAdmission::Nominate
                     } else {
-                        UnloadAdmission::Checked(index)
+                        admission
                     },
                     mount(active),
                 )
                 .await
                 .map_err(catalog)?
         };
+        #[cfg(test)]
+        if matches!(admission, UnloadAdmission::ReadSession(_))
+            && matches!(outcome, UnloadAdmissionOutcome::Accepted)
+        {
+            // Model a lost commit reply while the original worker still
+            // holds the unsent command. No successor may inherit dispatch.
+            let retry = |owner, id| {
+                control.catalog.start_drive_unload(
+                    serial,
+                    route,
+                    (&self.drive, owner),
+                    (operation, id),
+                    admission,
+                    None,
+                )
+            };
+            assert!(matches!(
+                retry(claim, Uuid::new_v4()).await,
+                Ok(UnloadAdmissionOutcome::Pending)
+            ));
+            let successor = DeviceClaim {
+                round: claim.round + 1,
+                ..claim
+            };
+            assert!(matches!(
+                retry(successor, command).await,
+                Ok(UnloadAdmissionOutcome::Pending)
+            ));
+            assert!(matches!(
+                retry(claim, command).await,
+                Ok(UnloadAdmissionOutcome::Accepted)
+            ));
+        }
         if matches!(outcome, UnloadAdmissionOutcome::Pending) {
             // Keep the proposed command while the changer verifies this
             // exact request. A new owner must propose its own command.
@@ -423,6 +498,7 @@ impl Worker {
             }
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
+                drop(read_lane);
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
@@ -435,9 +511,18 @@ impl Worker {
         } else {
             reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
+                drop(read_lane);
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
+        }
+        if let Some(proof) = read_proof {
+            if !matches!(outcome, UnloadAdmissionOutcome::Accepted)
+                || !active.device.commands_confirmed()
+            {
+                return Err(unavailable("归槽前读执行通道已失效"));
+            }
+            proof.verify_dispatch(&active.device)?;
         }
         // Do not block on logging or release sessions between the final
         // dispatch check and submission to the transport.
@@ -480,6 +565,7 @@ impl Worker {
         } else {
             TapeDrive::new(&active.device).set_threaded_once(false)
         };
+        drop(read_lane);
         if work.drive_return.is_some()
             && let Err(error) = &submitted
             && let Some(sense) =

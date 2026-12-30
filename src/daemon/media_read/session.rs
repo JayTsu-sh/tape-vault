@@ -140,6 +140,7 @@ pub(crate) struct ReadSession {
     key: ReservationKey,
     guard: (u64, usize),
     epoch: u64,
+    home_handle: Option<Uuid>,
     medium_change: Option<[u8; 32]>,
     last_range: Option<RangeRequest>,
     whole_list_anchor: bool,
@@ -148,6 +149,34 @@ pub(crate) struct ReadSession {
     label: LtfsLabel,
     head: ActiveLoadedVolumeHead,
     checkpoint_read_start: Option<u64>,
+}
+
+/// Process-local proof. Kept only until this invocation submits UNLOAD.
+pub(in crate::daemon) struct ReadHomeProof {
+    handle: Uuid,
+    epoch: u64,
+    medium_change: Option<[u8; 32]>,
+}
+
+impl ReadHomeProof {
+    pub(in crate::daemon) fn pin<'a>(
+        &self,
+        device: &'a dyn ScsiTransport,
+    ) -> Result<crate::scsi::transport::GuardedLaneScope<'a>> {
+        device.pin_guarded_lane(Some(self.handle))
+    }
+
+    pub(in crate::daemon) fn verify_dispatch(&self, device: &dyn ScsiTransport) -> Result<()> {
+        if device.guarded_handle_id() != Some(self.handle)
+            || device.session_epoch() != Some(self.epoch)
+            || device.medium_change_token() != self.medium_change
+        {
+            return Err(TapeError::NotReady(
+                "归槽发令前原介质或执行通道已改变".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ReadSession {
@@ -192,6 +221,89 @@ impl ReadSession {
             && self.label.volume_uuid == self.head.volume_id
             && self.head.index == writer.committed_index_construct().into()
             && writer.after_catalog_read(device, start, self.key, &self.vcr, self.medium_change)
+    }
+
+    /// A successful read can witness a read-only return on the same execution.
+    /// The caller must bind this exact head again in the FDB unload transaction.
+    pub(in crate::daemon) fn home_head(
+        &self,
+        device: &dyn ScsiTransport,
+        route: ActiveLibraryRoute,
+        key: ReservationKey,
+        volume: Uuid,
+        revision: u64,
+    ) -> Result<Option<(ActiveLoadedVolumeHead, ReadHomeProof)>> {
+        let Some(handle) = self.home_handle else {
+            return Ok(None);
+        };
+        let live = || {
+            device.guarded_handle_id() == Some(handle)
+                && self.device == device.identity()
+                && self.route == route
+                && self.key == key
+                && Some(self.guard) == device.execution_guard()
+                && Some(self.epoch) == device.session_epoch()
+                && self.medium_change == device.medium_change_token()
+        };
+        if self.head.policy_revision != revision
+            || self.head.volume_id != volume
+            || self.label.volume_uuid != volume
+            || self.head.index.volume_uuid != volume
+            || !self.head.online
+            || self.head.blacklisted
+            || !vcr_is_valid(&self.vcr)
+            || !live()
+        {
+            return Ok(None);
+        }
+        let index = self.head.index;
+        let partition = if index.location.partition == self.label.data_partition {
+            1
+        } else if index.location.partition == self.label.index_partition {
+            0
+        } else {
+            return Ok(None);
+        };
+        // SG does not expose a global medium-change token. VCR alone must
+        // never identify a cartridge. Require its live VCI to match the
+        // volume and committed index of the already verified read.
+        let vci = Mam::with_partition(device, partition).read_vci_deferred()?;
+        if !live() {
+            return Err(TapeError::NotReady("归槽前读会话已改变".into()));
+        }
+        let Some(vci) = vci else {
+            return Ok(None);
+        };
+        if vci.volume_uuid != volume {
+            return Err(TapeError::NotReady("归槽前卷身份或读会话已改变".into()));
+        }
+        if vci.generation != index.generation
+            || vci.block != index.location.start_block
+            || !vcr_is_valid(&vci.vcr)
+            || !vcr_matches(&vci.vcr, &self.vcr)
+        {
+            return Ok(None);
+        }
+        let current = Mam::with_partition(device, 0).read_vcr_deferred()?;
+        if !live() {
+            return Err(TapeError::NotReady("归槽前读会话已改变".into()));
+        }
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if !vcr_is_valid(&current) || !vcr_matches(&current, &self.vcr) {
+            return Err(TapeError::NotReady(
+                "归槽前介质变更记录或读会话已改变".into(),
+            ));
+        }
+        Ok(Some((
+            self.head,
+            ReadHomeProof {
+                handle,
+                epoch: self.epoch,
+                medium_change: self.medium_change,
+            },
+        )))
     }
 
     /// Use a complete read's label only within the original drive execution.
@@ -712,6 +824,7 @@ impl ActiveMediaReader<'_> {
                 if let Some((_, output)) = range {
                     output.check_live()?;
                 }
+                let mut home_handle = self.device.guarded_handle_id();
                 let mut label = match mounted_label {
                     Some(MountedReadLabel::Checkpoint { proof, .. }) => {
                         match proof.into_read(self.device, self.key, head, &vcr) {
@@ -725,6 +838,8 @@ impl ActiveMediaReader<'_> {
                     Some(MountedReadLabel::Recalled(recalled))
                         if recalled.matches(self.device, head.volume_id) =>
                     {
+                        // A recalled label must come from this very handle.
+                        home_handle = home_handle.filter(|id| Some(*id) == recalled.guarded_handle);
                         recalled.label
                     }
                     _ => read_label_only(self.device)?,
@@ -754,6 +869,7 @@ impl ActiveMediaReader<'_> {
                     key: self.key,
                     guard,
                     epoch: 0,
+                    home_handle,
                     medium_change,
                     last_range: None,
                     whole_list_anchor: false,
@@ -1489,6 +1605,16 @@ impl ActiveMediaReader<'_> {
         } else {
             None
         };
+        // Never refresh a previous label on another handle, or use a
+        // partial/empty transfer as the final read proof for an unload.
+        if !same_session_medium
+            || !same_medium
+            || plan.length() == 0
+            || (range.is_some() && whole_digest.is_none())
+            || session.home_handle != self.device.guarded_handle_id()
+        {
+            session.home_handle = None;
+        }
         *saved = Some(session);
         Ok(Some(body))
     }
@@ -1621,12 +1747,16 @@ mod vcr_tests {
         }
     }
 
-    #[test]
-    fn first_append_recovers_the_current_tail_and_fences_unit_attention_before_write() {
+    fn mounted_reader() -> (
+        crate::scsi::onboarding_test_fixture::SimLibrary,
+        crate::scsi::onboarding_test_fixture::SimTransport,
+        ReadSession,
+        crate::ltfs::volume::CommittedIndexConstruct,
+    ) {
         use crate::ltfs::mkltfs::{MkltfsOptions, mkltfs};
         use crate::ltfs::volume::LtfsVolume;
         use crate::managed_catalog::PreparedLibraryRoute;
-        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+        use crate::scsi::onboarding_test_fixture::{SimCartridge, SimLibrary};
 
         let lib = SimLibrary::new(1, 1, 1);
         lib.insert_cartridge(SimCartridge::blank("APPENDL8", 8 << 30), 0)
@@ -1661,13 +1791,14 @@ mod vcr_tests {
         };
         let key = ReservationKey::new(1, 4);
         let vcr = Mam::with_partition(&device, 0).read_vcr().unwrap().unwrap();
-        let mut session = ReadSession {
+        let session = ReadSession {
             device: device.identity().into(),
             route,
             key,
             guard: device.execution_guard().unwrap(),
             epoch: device.session_epoch().unwrap(),
             medium_change: device.medium_change_token(),
+            home_handle: device.guarded_handle_id(),
             last_range: None,
             whole_list_anchor: false,
             variable_readback: None,
@@ -1676,6 +1807,156 @@ mod vcr_tests {
             head,
             checkpoint_read_start: None,
         };
+        let committed = original.committed_index_construct();
+        drop(original);
+        (lib, device, session, committed)
+    }
+
+    #[test]
+    fn home_after_read_requires_the_original_session_and_live_medium_evidence() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        let (_lib, device, mut session, _) = mounted_reader();
+        let (route, key, head) = (session.route, session.key, session.head);
+        let vcr = session.vcr.clone();
+        let start = device.command_log().len();
+        let (proven, proof) = session
+            .home_head(&device, route, key, head.volume_id, head.policy_revision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proven, head);
+        proof.verify_dispatch(&device).unwrap();
+        assert_eq!(&device.command_log()[start..], &[0x8c, 0x8c]);
+        let start = device.command_log().len();
+        assert!(
+            session
+                .home_head(
+                    &device,
+                    route,
+                    ReservationKey::new(1, 5),
+                    head.volume_id,
+                    head.policy_revision
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            session
+                .home_head(&device, route, key, Uuid::nil(), head.policy_revision)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            session
+                .home_head(
+                    &device,
+                    route,
+                    key,
+                    head.volume_id,
+                    head.policy_revision + 1
+                )
+                .unwrap()
+                .is_none()
+        );
+        session.home_handle = Some(Uuid::new_v4());
+        assert!(
+            session
+                .home_head(&device, route, key, head.volume_id, head.policy_revision)
+                .unwrap()
+                .is_none()
+        );
+        session.home_handle = None;
+        assert!(
+            session
+                .home_head(&device, route, key, head.volume_id, head.policy_revision)
+                .unwrap()
+                .is_none()
+        );
+        session.home_handle = device.guarded_handle_id();
+        assert_eq!(device.command_log().len(), start);
+        session.head.index.generation += 1;
+        assert!(
+            session
+                .home_head(&device, route, key, head.volume_id, head.policy_revision)
+                .unwrap()
+                .is_none()
+        );
+        session.head = head;
+        session.vcr = vec![0x7f; 4];
+        assert!(
+            session
+                .home_head(&device, route, key, head.volume_id, head.policy_revision)
+                .unwrap()
+                .is_none()
+        );
+        session.vcr = vcr;
+        device.inject(Fault {
+            opcode: 0x8c,
+            action: FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+            },
+            after: 0,
+            remaining: 1,
+        });
+        let start = device.command_log().len();
+        assert!(
+            session
+                .home_head(&device, route, key, head.volume_id, head.policy_revision)
+                .is_err()
+        );
+        assert_eq!(&device.command_log()[start..], &[0x8c]);
+        assert!(
+            session
+                .home_head(&device, route, key, head.volume_id, head.policy_revision)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn home_proof_rechecks_medium_and_lane_after_final_pr_without_motion() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        for action in [
+            FaultAction::InvalidateMediumEvidence,
+            FaultAction::InvalidateGuardedLane,
+        ] {
+            let (_lib, device, session, _) = mounted_reader();
+            let (_, proof) = session
+                .home_head(
+                    &device,
+                    session.route,
+                    session.key,
+                    session.head.volume_id,
+                    session.head.policy_revision,
+                )
+                .unwrap()
+                .unwrap();
+            let _lane = proof.pin(&device).unwrap();
+            let start = device.command_log().len();
+            device.inject(Fault {
+                opcode: 0x5e,
+                action,
+                after: 0,
+                remaining: 1,
+            });
+            let cdb = crate::scsi::cdb::persistent_reserve_in(0, 1024);
+            device
+                .execute_read(&cdb, &mut [0; 1024], 1000)
+                .unwrap()
+                .require_good()
+                .unwrap();
+            assert!(proof.verify_dispatch(&device).is_err());
+            assert_eq!(&device.command_log()[start..], &[0x5e]);
+        }
+    }
+
+    #[test]
+    fn first_append_recovers_the_current_tail_and_fences_unit_attention_before_write() {
+        use crate::ltfs::volume::LtfsVolume;
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+        let (lib, device, mut session, committed) = mounted_reader();
+        let (route, key, head) = (session.route, session.key, session.head);
         assert!(
             session
                 .label_for_append(&device, route, key, head)
@@ -1699,10 +1980,7 @@ mod vcr_tests {
             .unwrap()
             .unwrap();
         let mut volume = LtfsVolume::mount_after_verified_read(&guarded, label.clone()).unwrap();
-        assert_eq!(
-            volume.committed_index_construct(),
-            original.committed_index_construct()
-        );
+        assert_eq!(volume.committed_index_construct(), committed);
         assert!(volume.writable());
         assert!(session.append_medium_matches(&guarded).unwrap());
         guarded.verify_proof().unwrap();
