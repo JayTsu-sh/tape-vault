@@ -179,6 +179,34 @@ pub(crate) struct ChangerMoveIntent {
     pub(crate) destination: u16,
 }
 
+impl ManagedCatalog {
+    /// Scheduling only. A recorded intent cannot establish dispatch, success,
+    /// permission, or even that the previous executor is still running.
+    pub(crate) async fn changer_probe_intent(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: DeviceClaim,
+        remaining: Duration,
+    ) -> Result<Option<ChangerMoveIntent>> {
+        owner.validate()?;
+        let tr = self.db.create_trx()?;
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(
+            remaining.as_millis().clamp(1, 250) as i32,
+        ))?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        if ready_changer_at(&tr, ns, serial).await? != Some(owner) {
+            return Ok(None);
+        }
+        if let Some(recall) = pending(&tr, ns, serial).await?
+            && let Some(intent) = recall.move_intent(owner)
+        {
+            return Ok(Some(intent));
+        }
+        control::management::moves::pending_probe_intent(&tr, ns, serial, owner).await
+    }
+}
+
 impl ChangerMoveIntent {
     async fn require_pending(
         self,
@@ -194,24 +222,12 @@ impl ChangerMoveIntent {
                 )
                 .await?
             }
-            None => pending(tr, ns, serial).await?.is_some_and(|recall| {
-                if recall.id != self.operation {
-                    return false;
-                }
-                match recall.phase {
-                    RecallPhase::Moving { plan, changer } => {
-                        changer == prior
-                            && (self.source, self.destination) == (plan.source, plan.destination)
-                    }
-                    RecallPhase::Returning { plan, changer } => {
-                        changer == prior
-                            && plan.eviction.is_some_and(|old| {
-                                (self.source, self.destination) == (plan.destination, old.home)
-                            })
-                    }
-                    _ => false,
-                }
-            }),
+            None => {
+                pending(tr, ns, serial)
+                    .await?
+                    .and_then(|r| r.move_intent(prior))
+                    == Some(self)
+            }
         };
         if matches {
             Ok(())
@@ -222,6 +238,24 @@ impl ChangerMoveIntent {
 }
 
 impl DriveRecall {
+    fn move_intent(self, owner: DeviceClaim) -> Option<ChangerMoveIntent> {
+        let (source, destination) = match self.phase {
+            RecallPhase::Moving { plan, changer } if changer == owner => {
+                (plan.source, plan.destination)
+            }
+            RecallPhase::Returning { plan, changer } if changer == owner => {
+                (plan.destination, plan.eviction?.home)
+            }
+            _ => return None,
+        };
+        Some(ChangerMoveIntent {
+            operation: self.id,
+            command: None,
+            source,
+            destination,
+        })
+    }
+
     pub(crate) fn matches_read_movement(&self, request: &RecallRequest) -> bool {
         request.write.is_none()
             && self.write.is_none()

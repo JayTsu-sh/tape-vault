@@ -26,6 +26,7 @@ pub(in crate::daemon::changer) fn track_activity(permit: &Arc<Permission>) {
 }
 
 struct DuringMove {
+    control: DeviceCatalog,
     io: SimTransport,
     permit: Arc<Permission>,
     state: Arc<Mutex<Recheck>>,
@@ -39,6 +40,60 @@ impl ScsiTransport for DuringMove {
     fn execute_no_data(&self, cdb: &[u8], timeout: u32) -> Result<ScsiResult> {
         if cdb[0] == opcode::MOVE_MEDIUM {
             assert!(self.permit.device_busy(1));
+            let standby = Permission::default();
+            let set_owner = |round, until| {
+                *standby.busy_changer_peer.lock().unwrap() = Some((
+                    DeviceActivityState {
+                        node: 1,
+                        instance: 11,
+                        round,
+                        sequence: 2,
+                        busy: true,
+                    },
+                    until,
+                ));
+            };
+            let fresh = Instant::now() + Duration::from_secs(5);
+            set_owner(1, fresh);
+            let open = |probe: &PortProbe| -> Result<Box<dyn ScsiTransport + Send>> {
+                probe.matches_port(
+                    &tests::TestPath {
+                        issue: None,
+                        fail: (0x88, 3),
+                    },
+                    "0x5000e1117018605c",
+                )?;
+                unreachable!()
+            };
+            let mut check = Recheck::default();
+            let event = check.observe(&open, Some(&standby), 2, &self.control);
+            assert!(matches!(event, ExecEvent::ChangerPeerDeferred { .. }));
+            set_owner(2, fresh);
+            assert_eq!(
+                check.observe(&open, Some(&standby), 2, &self.control),
+                ExecEvent::Capability {
+                    drives: 0,
+                    eligible: false
+                }
+            );
+            set_owner(1, Instant::now());
+            assert_eq!(
+                check.observe(&open, Some(&standby), 2, &self.control),
+                ExecEvent::Capability {
+                    drives: 0,
+                    eligible: false
+                }
+            );
+            set_owner(1, fresh);
+            check.window.as_mut().unwrap().2 = Instant::now();
+            assert_eq!(
+                check.observe(&open, Some(&standby), 2, &self.control),
+                ExecEvent::Capability {
+                    drives: 0,
+                    eligible: false
+                }
+            );
+            // A port query that escaped the scheduling window still revokes.
             let observation = self.state.lock().unwrap().sample(
                 &|probe| {
                     probe.nexus(&tests::TestPath {
@@ -81,6 +136,7 @@ pub(in crate::daemon::changer) async fn recheck_recall(
     let prior = original.claim;
     let state = Arc::new(Mutex::new(Recheck::default()));
     original.device = original.device.for_same_device(Box::new(DuringMove {
+        control: control.clone(),
         io: devices.changer_as(1),
         permit: permit.clone(),
         state: state.clone(),

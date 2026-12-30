@@ -32,6 +32,8 @@ pub struct Permission {
     #[cfg(feature = "fdb")]
     move_stop: Mutex<Option<move_stop::Stop>>,
     #[cfg(feature = "fdb")]
+    pub(super) busy_changer_peer: Mutex<Option<(DeviceActivityState, Instant)>>,
+    #[cfg(feature = "fdb")]
     pub(super) drive_probe: std::sync::OnceLock<Arc<super::drive::probe::Schedule>>,
 }
 
@@ -43,9 +45,28 @@ struct Grant {
     closed: bool,
     classifying_failure: bool,
     commands: Vec<(Instant, bool)>,
+    #[cfg(feature = "fdb")]
+    move_path: Option<(Instant, u64, u64)>,
     pending_paths: usize,
     pinned_lane: Option<(uuid::Uuid, usize)>,
     last_dispatcher: Option<uuid::Uuid>,
+}
+
+#[cfg(feature = "fdb")]
+impl Grant {
+    fn sole_move(&self, now: Instant) -> Option<Instant> {
+        match self.commands.as_slice() {
+            [(deadline, true)]
+                if !self.closed
+                    && self.phase == Phase::Serving
+                    && self.deadline > now
+                    && *deadline > now =>
+            {
+                Some(*deadline)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Permission {
@@ -76,6 +97,10 @@ impl Permission {
     pub(super) fn set_activity_waker(&self, wake: std::sync::mpsc::Sender<super::net::NodeInput>) {
         self.activity.set_waker(wake);
     }
+    #[cfg(feature = "fdb")]
+    pub(super) fn repeat_move_busy(&self, round: u64) {
+        self.activity.repeat_busy(round);
+    }
     pub(super) fn next_activity(&self) -> Option<ActivityUpdate> {
         self.activity.next()
     }
@@ -101,22 +126,19 @@ impl Permission {
 
     #[cfg(feature = "fdb")]
     pub(super) fn active_move(&self, now: Instant) -> Option<(u64, Instant)> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|g| {
-                g.phase == Phase::Serving
-                    && !g.closed
-                    && g.deadline > now
-                    && g.commands
-                        .iter()
-                        .any(|(deadline, moving)| *moving && *deadline > now)
-            })
-            .and_then(|g| match g.commands.as_slice() {
-                [(deadline, true)] => Some((g.round, *deadline)),
-                _ => None,
-            })
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let grant = state.as_ref()?;
+        Some((grant.round, grant.sole_move(now)?))
+    }
+
+    /// A scoped MOVE is the only command allowed to defer a periodic ports
+    /// query. Never use this scheduling hint to reconstruct an FC nexus.
+    #[cfg(feature = "fdb")]
+    pub(super) fn probing_move(&self, now: Instant) -> Option<(u64, Instant, u64, u64)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = state.as_ref()?;
+        let (deadline, initiator, target) = g.move_path?;
+        (g.sole_move(now)? == deadline).then_some((g.round, deadline, initiator, target))
     }
 
     pub fn renew(&self, round: u64, phase: Phase, deadline: Instant) -> bool {
@@ -135,6 +157,11 @@ impl Permission {
                 return true;
             }
         }
+        #[cfg(feature = "fdb")]
+        let move_path = state
+            .as_ref()
+            .filter(|g| g.round == round)
+            .and_then(|g| g.move_path);
         let (commands, pending_paths, pinned_lane, last_dispatcher) = state
             .as_mut()
             .filter(|old| old.round == round)
@@ -154,6 +181,8 @@ impl Permission {
             closed: false,
             classifying_failure: false,
             commands,
+            #[cfg(feature = "fdb")]
+            move_path,
             pending_paths,
             pinned_lane,
             last_dispatcher,
@@ -211,6 +240,8 @@ impl Permission {
                 closed: true,
                 classifying_failure: false,
                 commands: Vec::new(),
+                #[cfg(feature = "fdb")]
+                move_path: None,
                 pending_paths: 0,
                 pinned_lane: None,
                 last_dispatcher: None,
@@ -269,6 +300,10 @@ impl Drop for InFlightCommand<'_> {
                 .position(|entry| *entry == (self.deadline, self.moving))
         {
             grant.commands.swap_remove(index);
+            #[cfg(feature = "fdb")]
+            if self.moving {
+                grant.move_path = None;
+            }
         }
     }
 }
@@ -447,6 +482,17 @@ impl GuardedTransport {
             }
             let deadline = now + Duration::from_millis(u64::from(timeout_ms));
             let moving = cdb.len() == 12 && cdb[0] == opcode::MOVE_MEDIUM;
+            #[cfg(feature = "fdb")]
+            if moving {
+                grant.move_path = self.move_intent.get().and_then(|intent| {
+                    let path = self.fence_nexus.filter(|path| path.valid())?;
+                    (grant.commands.is_empty() && Self::matches_move(cdb, intent)).then_some((
+                        deadline,
+                        path.initiator,
+                        path.target,
+                    ))
+                });
+            }
             grant.commands.push((deadline, moving));
             InFlightCommand {
                 moving,
@@ -1174,14 +1220,16 @@ mod tests {
         mkltfs(&raw, &MkltfsOptions::default()).unwrap();
         let key = reservation::ReservationKey::new(1, 1);
         reservation::fence(&raw, key).unwrap();
-        let original = LtfsVolume::mount(&raw)
-            .unwrap()
-            .committed_index_construct();
+        let original = LtfsVolume::mount(&raw).unwrap().committed_index_construct();
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Serving, Instant::now() + Duration::from_secs(30)));
         let guarded = GuardedTransport::new(Box::new(raw), permit, 1);
         let tur = crate::scsi::cdb::test_unit_ready();
-        guarded.execute_no_data(&tur, 1000).unwrap().into_good().unwrap();
+        guarded
+            .execute_no_data(&tur, 1000)
+            .unwrap()
+            .into_good()
+            .unwrap();
         let preceding_handle = guarded.guarded_handle_id().unwrap();
         let sibling = guarded.for_same_device(Box::new(library.drive(0)));
         sibling

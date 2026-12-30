@@ -23,6 +23,14 @@ const CHANGER_TAKEOVER_WINDOW: Duration =
 #[derive(Default)]
 struct ChangerProbes {
     last_eligible: Option<Instant>,
+    #[cfg(feature = "fdb")]
+    busy: Option<(super::permission::DeviceActivityState, Instant)>,
+    #[cfg(feature = "fdb")]
+    next_progress: Option<Instant>,
+    #[cfg(feature = "fdb")]
+    repeated: bool,
+    #[cfg(feature = "fdb")]
+    progress: Option<(super::permission::DeviceActivityState, Instant)>,
 }
 
 struct Check {
@@ -106,11 +114,17 @@ fn busy_owner<'a>(
     ctl: &'a ControlState,
     group: &str,
 ) -> Option<&'a super::permission::DeviceActivityState> {
+    ready_owner_activity(ctl, group).filter(|a| a.busy)
+}
+
+fn ready_owner_activity<'a>(
+    ctl: &'a ControlState,
+    group: &str,
+) -> Option<&'a super::permission::DeviceActivityState> {
     let a = ctl.device_activity.as_ref()?;
     let e = ctl.executor.as_ref()?;
     (ctl.executor_ready
         && e.fenced
-        && a.busy
         && a.node == e.node
         && a.round == e.round
         && a.instance == ctl.executor_instance
@@ -311,6 +325,15 @@ impl Coordinator {
 
     /// Attach local workers without renewing or losing remote capability leases.
     pub(super) fn inherit_scheduler(&mut self, mut previous: Self) {
+        #[cfg(feature = "fdb")]
+        if self.scope == previous.scope
+            && self.cfg.group == previous.cfg.group
+            && let (Some(current), Some(old)) = (self.changer.as_mut(), previous.changer.as_mut())
+        {
+            current.busy = old.busy.take();
+            current.repeated = old.repeated;
+            current.progress = old.progress.take();
+        }
         self.capabilities = std::mem::take(&mut previous.capabilities);
         self.busy_owner_check = previous.busy_owner_check.take();
         self.scheduler_term = previous.scheduler_term.take();
@@ -426,6 +449,47 @@ impl Coordinator {
         ctl: &ControlState,
         local: &mut String,
     ) {
+        #[cfg(feature = "fdb")]
+        let event = match event {
+            ExecEvent::ChangerMoveProgress { round, deadline } => {
+                let now = Instant::now();
+                if self.round == Some(round)
+                    && self.up >= 2
+                    && now >= self.cooldown_until
+                    && busy_owner(ctl, &self.cfg.group).is_some_and(|a| {
+                        a.node == self.id && a.instance == self.instance && a.round == round
+                    })
+                    && self.permission.probing_move(now).map(|(r, d, ..)| (r, d))
+                        == Some((round, deadline))
+                    && let Some(changer) = self.changer.as_mut()
+                {
+                    // No Candidate report. Progress is only valid for the
+                    // current busy owner and cannot qualify a new assignment.
+                    changer.last_eligible = None;
+                    if changer.next_progress.is_none_or(|next| now >= next) {
+                        self.permission.repeat_move_busy(round);
+                        changer.next_progress =
+                            Some(now + (self.cfg.validity / 4).min(Duration::from_millis(500)));
+                    }
+                }
+                return;
+            }
+            ExecEvent::ChangerPeerDeferred { activity, until } => {
+                if self.changer.is_none()
+                    || self.round.is_some()
+                    || activity.node == self.id
+                    || Instant::now() >= until
+                    || busy_owner(ctl, &self.cfg.group) != Some(&activity)
+                {
+                    return;
+                }
+                ExecEvent::Capability {
+                    drives: 1,
+                    eligible: false,
+                }
+            }
+            other => other,
+        };
         let auto_fc_resume = matches!(
             &event,
             ExecEvent::FenceFailed {
@@ -435,7 +499,9 @@ impl Coordinator {
         );
         match event {
             #[cfg(feature = "fdb")]
-            ExecEvent::ReclaimPlacement(_) => {}
+            ExecEvent::ReclaimPlacement(_)
+            | ExecEvent::ChangerMoveProgress { .. }
+            | ExecEvent::ChangerPeerDeferred { .. } => {}
             ExecEvent::Management { round, command } => self.report(round, command),
             ExecEvent::FileTask {
                 task,
@@ -715,6 +781,34 @@ impl Coordinator {
         self.permission
             .observe_activity(ctl.device_activity.as_ref());
         let now = Instant::now();
+        #[cfg(feature = "fdb")]
+        if let Some(changer) = self.changer.as_mut() {
+            if let Some((prior, _)) = &changer.progress
+                && ready_owner_activity(ctl, &self.cfg.group).is_none_or(|a| {
+                    a.node != prior.node || a.round != prior.round || a.instance != prior.instance
+                })
+            {
+                changer.progress = None;
+            }
+            match busy_owner(ctl, &self.cfg.group) {
+                Some(a) if changer.busy.as_ref().is_none_or(|(last, _)| last != a) => {
+                    // Only a consecutive committed busy update is progress.
+                    // A restored snapshot or an idle-to-busy transition is not.
+                    changer.repeated = changer.busy.as_ref().is_some_and(|(last, _)| {
+                        last.node == a.node
+                            && last.instance == a.instance
+                            && last.round == a.round
+                            && last.sequence.checked_add(1) == Some(a.sequence)
+                    });
+                    if changer.repeated {
+                        changer.progress = Some((a.clone(), now));
+                    }
+                    changer.busy = Some((a.clone(), now));
+                }
+                None => changer.busy = None,
+                _ => {}
+            }
+        }
         for (&id, c) in &ctl.candidates {
             if id == self.id
                 && c.instance == self.instance
@@ -1001,6 +1095,24 @@ impl Coordinator {
             }
         }
         #[cfg(feature = "fdb")]
+        if let Some(changer) = self.changer.as_ref() {
+            let peer = changer.busy.as_ref().and_then(|(a, at)| {
+                let until = *at + CHANGER_TAKEOVER_WINDOW.min(self.cfg.validity);
+                (a.node != self.id
+                    && (changer.repeated || self.fresh(ctl, a.node, now))
+                    && directory_ready
+                    && node.raft.leader_id != 0
+                    && now < until
+                    && busy_owner(ctl, &self.cfg.group) == Some(a))
+                .then(|| (a.clone(), until))
+            });
+            *self
+                .permission
+                .busy_changer_peer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = peer;
+        }
+        #[cfg(feature = "fdb")]
         if let Some(probe) = self.permission.drive_probe.get() {
             let (role, busy) = if directory_ready && node.raft.leader_id != 0 {
                 self.drive_probe_observation(ctl, now)
@@ -1035,6 +1147,24 @@ impl Coordinator {
                 && now.duration_since(self.scheduler_term.unwrap().1)
                     < (self.cfg.validity / OWNER_CHECKS_PER_VALIDITY) * 2
                 && busy_owner(ctl, &self.cfg.group).is_some();
+            #[cfg(feature = "fdb")]
+            // Idle can commit just before the first complete post-MOVE probe.
+            // Bridge only the original owner, never past the last progress
+            // report's validity. Idle itself cannot start or renew this bound.
+            let changer_active = self
+                .changer
+                .as_ref()
+                .and_then(|c| c.progress.as_ref())
+                .is_some_and(|(last, at)| {
+                    now.duration_since(*at) < self.cfg.validity
+                        && ready_owner_activity(ctl, &self.cfg.group).is_some_and(|a| {
+                            a.node == last.node
+                                && a.instance == last.instance
+                                && a.round == last.round
+                        })
+                });
+            #[cfg(not(feature = "fdb"))]
+            let changer_active = false;
             let healthy_owner = ctl.executor.as_ref().is_some_and(|e| {
                 self.fresh(ctl, e.node, now)
                     && ctl
@@ -1044,7 +1174,8 @@ impl Coordinator {
             }) || self.busy_owner_check.is_some_and(|(check, at)| {
                 now.duration_since(at) < self.cfg.validity
                     && check.matches(ctl, term, &self.cfg.group)
-            }) || election_grace;
+            }) || election_grace
+                || changer_active;
             let (chosen, replace) = if let Some(preference) = self.placement.as_mut() {
                 let owner = ctl
                     .executor
@@ -2022,6 +2153,107 @@ mod placement_tests {
         case.coordinator.capabilities.get_mut(&3).unwrap().2 =
             now - case.coordinator.cfg.validity * 2;
         assert!(!case.coordinator.has_visible_device(&case.control, now));
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn changer_busy_reports_keep_only_the_original_assignment_alive() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into(), true);
+        case.coordinator.set_placement(Some((2, 1)));
+        case.control.device_activity.as_mut().unwrap().busy = true;
+        case.control.device_activity.as_mut().unwrap().sequence = 2;
+        case.coordinator.observe(&case.control, true);
+        case.control.device_activity.as_mut().unwrap().sequence = 3;
+        case.coordinator.observe(&case.control, true);
+        let now = Instant::now();
+        case.coordinator.capabilities.get_mut(&1).unwrap().2 = now - Duration::from_secs(14);
+        let before = case.node.raft.raft_log.last_index();
+        case.tick();
+        assert_eq!(
+            case.node.raft.raft_log.last_index(),
+            before,
+            "the current command is still alive"
+        );
+        let mut attached = Coordinator::scheduler(
+            2,
+            1,
+            CoordinationConfig {
+                group: "lib".into(),
+                validity: Duration::from_secs(6),
+            },
+            Duration::ZERO,
+        );
+        attached.set_scope("LIB".into(), true);
+        let previous = std::mem::replace(&mut case.coordinator, attached);
+        case.coordinator.inherit_scheduler(previous);
+        case.coordinator.observe(&case.control, true);
+        case.tick();
+        assert_eq!(case.node.raft.raft_log.last_index(), before);
+        // Completion may beat the next full independent port probe.
+        let idle = case.control.device_activity.as_mut().unwrap();
+        idle.busy = false;
+        idle.sequence += 1;
+        case.coordinator.observe(&case.control, true);
+        case.tick();
+        assert_eq!(
+            case.node.raft.raft_log.last_index(),
+            before,
+            "idle after a long MOVE"
+        );
+        case.control.executor = None;
+        case.control.executor_ready = false;
+        case.control.device_activity = None;
+        let input = case.coordinator.placement_input(&case.control);
+        assert!(
+            !input.candidates.contains(&1),
+            "a partial check cannot qualify a replacement"
+        );
+        case.tick();
+        assert!(matches!(
+            case.last_command(),
+            Command::AssignExecutor { node: 2, .. }
+        ));
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn stale_deferred_peer_sample_cannot_revoke_the_new_changer_owner() {
+        let mut case = Case::new();
+        case.coordinator.set_scope("LIB".into(), true);
+        case.control.device_activity.as_mut().unwrap().busy = true;
+        case.coordinator.observe(&case.control, true);
+        case.tick();
+        let (activity, until) = case
+            .coordinator
+            .permission
+            .busy_changer_peer
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let old = ExecEvent::ChangerPeerDeferred { activity, until };
+        case.control.device_activity.as_mut().unwrap().sequence += 1;
+        let index = case.node.raft.raft_log.last_index();
+        case.coordinator.event(
+            old.clone(),
+            &mut case.node,
+            &case.control,
+            &mut String::new(),
+        );
+        assert_eq!(case.node.raft.raft_log.last_index(), index);
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        case.tick();
+        assert!(case.coordinator.permission.renew(
+            43,
+            Phase::Fencing,
+            Instant::now() + Duration::from_secs(2)
+        ));
+        case.coordinator
+            .event(old, &mut case.node, &case.control, &mut String::new());
+        assert!(case.coordinator.permission.allows(43, Phase::Fencing));
     }
 
     #[test]

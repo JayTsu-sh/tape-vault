@@ -3300,9 +3300,7 @@ fn spawn_library_actors(
             // This opener also supplies the capability poll. INQUIRY alone
             // cannot qualify an executor for an FC reservation domain.
             if let Some(port) = &spec.changer_target_port
-                && !probe
-                    .nexus(device.as_ref())?
-                    .is_some_and(|n| *port == format!("0x{:016x}", n.target))
+                && !probe.matches_port(device.as_ref(), port)?
             {
                 return Err(TapeError::NotReady(
                     "机械手执行路径缺少匹配的 FC initiator、WWPN 或 RTPI".into(),
