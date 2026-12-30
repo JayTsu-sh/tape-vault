@@ -2519,9 +2519,15 @@ pub(crate) async fn fixture_mixed_range_group(
                 .block_on(async move {
                     let size = data.len() as u64;
                     let body = if ranged != 0 {
-                        crate::daemon::http::catalog::fixture_range_body_with_window(
-                            data, window, ranged,
-                        )
+                        let body = crate::daemon::http::catalog::fixture_range_body_with_window(
+                            data.clone(),
+                            window,
+                            ranged,
+                        );
+                        #[cfg(feature = "hardware-fault-tests")]
+                        let body =
+                            crate::daemon::write_perf_fixture::verify_range_pages(body, data);
+                        body
                     } else {
                         let mut data = data;
                         let frames = std::iter::from_fn(move || {

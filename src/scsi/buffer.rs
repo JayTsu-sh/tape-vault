@@ -20,7 +20,10 @@ impl TransferBuffer {
     pub(crate) fn try_new(len: usize) -> Result<Self, std::collections::TryReserveError> {
         let capacity = Self::storage_bytes(len);
         let mut storage = Vec::new();
+        #[cfg(not(all(test, feature = "hardware-fault-tests")))]
         storage.try_reserve_exact(capacity)?;
+        #[cfg(all(test, feature = "hardware-fault-tests"))]
+        audit::reserve(&mut storage, capacity)?;
         storage.resize(capacity, 0);
         let start = (storage.as_ptr() as usize).wrapping_neg() & (ALIGNMENT - 1);
         Ok(Self {
@@ -44,6 +47,79 @@ impl TransferBuffer {
 impl AsRef<[u8]> for TransferBuffer {
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
+    }
+}
+
+// One process per sample. Count live backing allocations, including
+// alignment and buffers already present when the measurement starts.
+#[cfg(all(test, feature = "hardware-fault-tests"))]
+pub(crate) mod audit {
+    use super::TransferBuffer;
+    use std::sync::Mutex;
+
+    struct Usage {
+        live: usize,
+        start: usize,
+        peak: usize,
+    }
+
+    static USAGE: Mutex<Usage> = Mutex::new(Usage {
+        live: 0,
+        start: 0,
+        peak: 0,
+    });
+
+    // Serialize the allocation itself with accounting. Keep buffer
+    // initialization and all I/O outside this test-only lock.
+    pub(super) fn reserve(
+        storage: &mut Vec<u8>,
+        capacity: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let mut usage = USAGE.lock().unwrap();
+        storage.try_reserve_exact(capacity)?;
+        usage.live += storage.capacity();
+        usage.peak = usage.peak.max(usage.live);
+        Ok(())
+    }
+
+    impl Drop for TransferBuffer {
+        fn drop(&mut self) {
+            let mut usage = USAGE.lock().unwrap();
+            let capacity = self.storage.capacity();
+            drop(std::mem::take(&mut self.storage));
+            usage.live -= capacity;
+        }
+    }
+
+    pub(crate) fn begin() {
+        let mut usage = USAGE.lock().unwrap();
+        usage.start = usage.live;
+        usage.peak = usage.live;
+    }
+
+    pub(crate) fn snapshot() -> (usize, usize, usize) {
+        let usage = USAGE.lock().unwrap();
+        (usage.start, usage.peak, usage.live)
+    }
+
+    #[test]
+    #[ignore = "isolated process, transfer capacity counters"]
+    fn transfer_peak_includes_existing_buffers_and_resets_between_windows() {
+        let first = TransferBuffer::new(512 << 10);
+        let first_capacity = first.storage.capacity();
+        begin();
+        assert!(TransferBuffer::try_new(usize::MAX).is_err());
+        assert_eq!(snapshot(), (first_capacity, first_capacity, first_capacity));
+        let second = TransferBuffer::new(8 << 20);
+        let second_capacity = second.storage.capacity();
+        let moved = first;
+        let combined = first_capacity + second_capacity;
+        assert_eq!(snapshot(), (first_capacity, combined, combined));
+        drop(second);
+        assert_eq!(snapshot(), (first_capacity, combined, first_capacity));
+        begin();
+        drop(moved);
+        assert_eq!(snapshot(), (first_capacity, first_capacity, 0));
     }
 }
 

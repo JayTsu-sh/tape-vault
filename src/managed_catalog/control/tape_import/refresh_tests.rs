@@ -9365,6 +9365,20 @@ async fn run_body_execution(case: BodyCase) {
             .await;
             let elapsed = begin.elapsed().as_nanos() as u64;
             let counters = crate::daemon::write_perf_fixture::finish();
+            let ranged_bytes: u64 = inputs
+                .iter()
+                .filter(|(_, _, parts)| *parts != 0)
+                .map(|(intent, _, _)| intent.expected_size)
+                .sum();
+            assert_eq!(
+                counters["range_original_bytes"],
+                serde_json::json!((ranged_bytes != 0).then_some(ranged_bytes))
+            );
+            assert!(counters["transfer_peak_bytes"].as_u64().unwrap() > 0);
+            assert_eq!(
+                counters["transfer_end_bytes"],
+                counters["transfer_start_bytes"]
+            );
             if workload == "single256" && part_mib == 8 {
                 // The complete deferred body crosses from its producer to
                 // the WRITE actor by owned aligned batch, with one receive gather.
