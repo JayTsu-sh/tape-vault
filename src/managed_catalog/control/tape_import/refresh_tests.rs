@@ -2440,6 +2440,12 @@ fn shared_record_reclaim_pair_respects_retained_reference() {
 }
 
 #[test]
+#[ignore = "隔离 FDB 与双驱模拟库，迁移仍存活的跨记录文件及两侧邻居"]
+fn shared_record_reclaim_pair_migrates_live_split_member() {
+    run_body_fixture(BodyCase::SharedReclaimAllLive);
+}
+
+#[test]
 #[ignore = "隔离 FDB；共享原组 DP Full 独立结清"]
 fn deferred_shared_record_dp_full_retains_original_ip() {
     run_body_fixture(BodyCase::SharedDeferredCheckpoint(9));
@@ -3425,6 +3431,7 @@ enum BodyCase {
     SharedDeferredCheckpoint(u8),
     SharedDeferredReclaim,
     SharedReclaimPair,
+    SharedReclaimAllLive,
     SharedDeferredFault(u8),
     SharedPublish,
     SharedLifecycle,
@@ -3755,6 +3762,26 @@ fn assert_shared_volume_migration(
         })
         .unwrap();
     assert!(files.iter().map(|(path, _)| path).eq(expected.keys()));
+    // Prove the source is physically shared, independently of the in-memory plan.
+    let first = files[0].1.extents[0].start_block;
+    let slices = |i: usize| {
+        files[i]
+            .1
+            .extents
+            .iter()
+            .map(|e| (e.start_block, e.byte_offset, e.byte_count, e.file_offset))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(slices(0), [(first, 0, 412 << 10, 0)]);
+    assert_eq!(
+        slices(1),
+        [
+            (first, 412 << 10, 100 << 10, 0),
+            (first + 1, 0, 50 << 10, 100 << 10),
+        ]
+    );
+    assert_eq!(slices(2), [(first + 1, 50 << 10, 99, 0)]);
+    assert!(slices(3).is_empty());
     // The reclaim media reader must handle adjacent byte ranges
     // within the same record, including repositioning to the
     // previous member's final record. Copy to an independent
@@ -3823,8 +3850,66 @@ fn assert_shared_volume_migration(
     }
 }
 
+async fn assert_original_shared_receipt(
+    c: &ManagedCatalog,
+    route: ActiveLibraryRoute,
+    intent: &ActiveFileIntent,
+    original: &crate::managed_catalog::CommitReceipt,
+    barcode: &str,
+) {
+    let crate::managed_catalog::UploadReceiptOutcome::Committed(receipt) = c
+        .active_upload_receipt(&intent.request(), route, 1 << 20)
+        .await
+        .unwrap()
+    else {
+        panic!("共享文件原 PUT 回执丢失 {}", intent.operation_id)
+    };
+    assert_eq!(receipt.version, 1);
+    assert_eq!(receipt.barcode, barcode);
+    assert_eq!(receipt.receipt, *original);
+}
+
+async fn assert_migrated_shared_versions(
+    c: &ManagedCatalog,
+    route: ActiveLibraryRoute,
+    intents: &[ActiveFileIntent],
+    originals: &[crate::managed_catalog::CommitReceipt],
+    barcode: &str,
+    alternate_barcode: &str,
+) {
+    assert_eq!(intents.len(), 4);
+    let serial = &intents[0].library_serial;
+    let destination = c
+        .tape_assignment(serial, alternate_barcode)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(originals.len(), 4);
+    for (intent, original) in intents.iter().zip(originals) {
+        let path = pool_catalog_path(
+            intent.pool_id.unwrap(),
+            intent.ltfs_path().unwrap().as_bytes(),
+        )
+        .unwrap();
+        let Some(ResolvedPath::File { id, head, copy, .. }) = c
+            .resolve_active_path_for_route(serial, &path, route)
+            .await
+            .unwrap()
+        else {
+            panic!("迁移后找不到原文件")
+        };
+        assert_eq!(id, intent.file_id);
+        assert_eq!(head.version, 2);
+        assert_ne!(head.copy_id, original.copy_id);
+        assert_eq!(Some(copy.volume_id), destination.volume_id);
+        assert_eq!(copy.content_digest, original.content_digest);
+        assert_original_shared_receipt(c, route, intent, original, barcode).await;
+    }
+}
+
 async fn run_body_execution(case: BodyCase) {
-    let pair = case == BodyCase::SharedReclaimPair;
+    let all_live = case == BodyCase::SharedReclaimAllLive;
+    let pair = all_live || case == BodyCase::SharedReclaimPair;
     let reclaim_after_checkpoint = pair || case == BodyCase::SharedDeferredReclaim;
     let case = if reclaim_after_checkpoint {
         BodyCase::SharedDeferredCheckpoint(0)
@@ -5685,11 +5770,21 @@ async fn run_body_execution(case: BodyCase) {
                     size: body.len() as u64,
                     digest: ContentDigest::Sha256(Sha256::digest(body).into()),
                 };
-                intents.push(
-                    c.prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                let mut intent = c
+                    .prepare_active_upload(&serial, route, epoch, barcode, &spec)
+                    .await
+                    .unwrap();
+                if all_live {
+                    // Match a pool-routed PUT whose caller did not pin a barcode.
+                    let original = c
+                        .prepare_drive_upload(&serial, route, None, &spec)
                         .await
-                        .unwrap(),
-                );
+                        .unwrap();
+                    intent.file_id = original.file_id;
+                    intent.barcode_constraint = original.barcode.clone();
+                    assert_eq!(intent.request(), original);
+                }
+                intents.push(intent);
             }
             if matches!(
                 case,
@@ -7298,14 +7393,8 @@ async fn run_body_execution(case: BodyCase) {
                                 .is_none()
                         );
                         for (intent, original) in intents.iter().zip(&originals) {
-                            let crate::managed_catalog::UploadReceiptOutcome::Committed(receipt) =
-                                c.active_upload_receipt(&intent.request(), route, 1 << 20)
-                                    .await
-                                    .unwrap()
-                            else {
-                                panic!("missing settled receipt")
-                            };
-                            assert_eq!(receipt.receipt, *original);
+                            assert_original_shared_receipt(&c, route, intent, original, barcode)
+                                .await;
                             let path =
                                 pool_catalog_path(pool.id, intent.ltfs_path().unwrap().as_bytes())
                                     .unwrap();
@@ -7780,16 +7869,10 @@ async fn run_body_execution(case: BodyCase) {
                                 )
                             ));
                             for (intent, original) in intents.iter().zip(&originals) {
-                                let crate::managed_catalog::UploadReceiptOutcome::Committed(
-                                    receipt,
-                                ) = c
-                                    .active_upload_receipt(&intent.request(), route, 1 << 20)
-                                    .await
-                                    .unwrap()
-                                else {
-                                    panic!("missing shared receipt after IP catchup")
-                                };
-                                assert_eq!(receipt.receipt, *original);
+                                assert_original_shared_receipt(
+                                    &c, route, intent, original, barcode,
+                                )
+                                .await;
                             }
                         }
                         if catchup_fault && !catchup_extra {
@@ -7857,8 +7940,20 @@ async fn run_body_execution(case: BodyCase) {
                                 library,
                                 &root,
                                 pair.then_some((alternate_barcode, alternate_drive)),
+                                all_live.then_some(bodies.as_slice()),
                             ))
                             .await;
+                            if all_live {
+                                Box::pin(assert_migrated_shared_versions(
+                                    &c,
+                                    route,
+                                    &intents,
+                                    &originals,
+                                    barcode,
+                                    alternate_barcode,
+                                ))
+                                .await;
+                            }
                             std::fs::remove_dir_all(root).unwrap();
                             return;
                         }
@@ -9050,7 +9145,7 @@ async fn run_body_execution(case: BodyCase) {
                         );
                         drop(committed);
                         Box::pin(c.assert_shared_reclaim(
-                            route, barcode, &intents, owner, epoch, library, &root, None,
+                            route, barcode, &intents, owner, epoch, library, &root, None, None,
                         ))
                         .await;
                         std::fs::remove_dir_all(root).unwrap();
