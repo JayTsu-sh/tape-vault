@@ -1,6 +1,12 @@
 use super::*;
 use crate::managed_catalog::body_layouts;
 
+#[derive(Clone, Copy)]
+enum RetainedSource {
+    SplitOriginal,
+    Replacement,
+}
+
 struct RetiredMember {
     copy: Vec<u8>,
     reverse: Vec<u8>,
@@ -19,7 +25,11 @@ impl ManagedCatalog {
         library: crate::scsi::onboarding_test_fixture::SimLibrary,
         root: &std::path::Path,
         target: Option<(&str, String)>,
+        live_originals: Option<&[Vec<u8>]>,
     ) {
+        if target.is_some() {
+            Box::pin(self.assert_retired_shared_receipt(&intents[1])).await;
+        }
         let first = &intents[0];
         let serial = &first.library_serial;
         let media = library.drive_as(0, u32::from(owner.claim.node));
@@ -40,8 +50,10 @@ impl ManagedCatalog {
             false,
             false,
             false,
-            true,
-            false,
+            // Exercise the read-only S3 lifecycle when all four original
+            // versions must survive through the paired reclaim.
+            live_originals.is_none(),
+            live_originals.is_some(),
             None,
         ))
         .await;
@@ -88,6 +100,7 @@ impl ManagedCatalog {
                 library,
                 root,
                 [(barcode, owner.drive), (dest, drive)],
+                live_originals,
             ))
             .await;
             return;
@@ -474,6 +487,106 @@ async fn project_metadata_version(
 }
 
 impl ManagedCatalog {
+    // Project source retirement into a discarded read-your-writes transaction.
+    // The paired executor below independently exercises the committed transition.
+    pub(in crate::managed_catalog) async fn assert_retired_shared_receipt(
+        &self,
+        intent: &ActiveFileIntent,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let request = intent.request();
+        let ns = intent.namespace;
+        let volume = intent.volume_id;
+        let terminal = tr
+            .get(
+                &op_key(ns, intent.request_epoch, intent.operation_id),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let read = || upload_receipts::retained_at(&tr, &request, &terminal, 1, None);
+        let (_, original) = read().await.unwrap();
+        let scan_key = scan_key(volume, intent.volume_scan_id);
+        let (scan, serial, state) =
+            decode_scan_manifest(&tr.get(&scan_key, false).await.unwrap().unwrap()).unwrap();
+        assert!(state == ScanState::Ready);
+        let copy_key = copy_key(ns, intent.file_id, original.copy_id);
+        let copy =
+            copy_records::decode_copy(&tr.get(&copy_key, false).await.unwrap().unwrap()).unwrap();
+        let reverse = volume_key(volume, scan.id, ns, intent.file_id, original.copy_id);
+        let placement = control::verified_placement(&tr, volume)
+            .await
+            .unwrap()
+            .unwrap();
+        tr.clear(&control::placement_key(volume));
+        assert!(read().await.is_err());
+        tr.set(
+            &scan_key,
+            &encode_scan_manifest(scan, &serial, ScanState::Retired),
+        );
+        tr.clear(&ready_volume_key(volume));
+        let marker = copy_records::encode_reclaimed_copy(copy.version, copy.origin);
+        let reference = tr.get(&reverse, false).await.unwrap().unwrap();
+        tr.set(&copy_key, &marker);
+        tr.clear(&reverse);
+        // Even the complete tombstone cannot coexist with a stale barcode binding.
+        assert!(read().await.is_err());
+        tr.clear(&control::barcode_key(&serial, &placement.barcode));
+        assert!(read().await.is_err());
+        tr.clear(&control::assignment_key(&serial, &placement.barcode));
+        tr.clear(&control::namespace_assignment_key(
+            ns,
+            placement.pool_id,
+            &serial,
+            &placement.barcode,
+        ));
+        assert_eq!(read().await.unwrap().1, original);
+        tr.clear(&copy_key);
+        assert!(read().await.is_err(), "缺少原副本回收标记仍确认了回执");
+        tr.set(&copy_key, &marker);
+        tr.set(&reverse, &reference);
+        assert!(read().await.is_err(), "原副本反向引用仍在却确认了回执");
+        tr.clear(&reverse);
+        assert_eq!(read().await.unwrap().1, original);
+        let source = source_key(volume, scan.id);
+        let identity = tr.get(&source, false).await.unwrap().unwrap();
+        let (index, count) = index_evidence::decode_source(volume, scan, &identity).unwrap();
+        if intent.volume_generation == scan.generation + 1 {
+            let mut head = index.head();
+            head.sha256[0] ^= 1;
+            let wrong = crate::ltfs::recovery::IndexSourceIdentity::new(
+                head,
+                index.predecessors().to_vec(),
+            )
+            .unwrap();
+            tr.set(&source, &index_evidence::encode_source(&wrong, count));
+            assert!(
+                read().await.is_err(),
+                "同代导入索引摘要改变后仍确认了原回执"
+            );
+        }
+        tr.clear(&source);
+        assert!(read().await.is_err());
+        tr.set(&source, &identity);
+        tr.set(
+            &ready_volume_key(volume),
+            &encode_ready_volume(scan, &serial),
+        );
+        assert!(read().await.is_err());
+        tr.clear(&ready_volume_key(volume));
+        tr.set(
+            &scan_key,
+            &encode_scan_manifest(scan, "WRONG-LIBRARY", ScanState::Retired),
+        );
+        assert!(read().await.is_err());
+        tr.set(
+            &scan_key,
+            &encode_scan_manifest(scan, &serial, ScanState::Ready),
+        );
+        assert!(read().await.is_err());
+    }
+
     async fn assert_shared_pair_reclaim(
         &self,
         parent: &ReclaimReservation,
@@ -482,6 +595,7 @@ impl ManagedCatalog {
         library: crate::scsi::onboarding_test_fixture::SimLibrary,
         root: &std::path::Path,
         drives: [(&str, String); 2],
+        live_originals: Option<&[Vec<u8>]>,
     ) {
         use crate::managed_catalog::{ReclaimDriveBinding, ReclaimLayoutEvidence};
         let serial = parent.serial();
@@ -576,6 +690,10 @@ impl ManagedCatalog {
                 ),
             )
         };
+        let (expected_files, expected_bytes, retained) = match live_originals {
+            Some(_) => (4, 575_587, RetainedSource::SplitOriginal),
+            None => (3, 4096 + 99, RetainedSource::Replacement),
+        };
         let mut retired = None;
         for _ in 0..24 {
             step().await;
@@ -591,8 +709,8 @@ impl ManagedCatalog {
                 step().await;
                 let result = self.reserved_reclaim_status(parent, epoch).await.unwrap();
                 assert_eq!(result["phase"], "completed");
-                assert_eq!(result["migrated_logical_files"], 3);
-                assert_eq!(result["migrated_logical_bytes"], 4096 + 99);
+                assert_eq!(result["migrated_logical_files"], expected_files);
+                assert_eq!(result["migrated_logical_bytes"], expected_bytes);
                 assert_eq!(result["initialization_attempts"], 1);
                 let tape = self
                     .tape_assignment(serial, &work.layout.source.barcode)
@@ -603,20 +721,29 @@ impl ManagedCatalog {
                 assert_ne!(plan.output(), parent.spec().volume());
                 let target = library.drive_as(1, u32::from(claim.node));
                 let mounted = crate::ltfs::volume::LtfsVolume::mount(&target).unwrap();
-                for (key, expected) in [
-                    ("shared-0", vec![0x44; 4096]),
-                    ("shared-2", vec![0x33; 99]),
-                    ("shared-3", vec![]),
-                ] {
+                let check = |key: &str, expected: &[u8]| {
                     let mut actual = Vec::new();
                     mounted.read_file_to_writer(key, &mut actual).unwrap();
-                    assert_eq!(actual, expected);
+                    assert_eq!(actual.len(), expected.len(), "{key}");
+                    assert!(actual == expected, "{key} 迁移后正文不一致");
+                };
+                if let Some(originals) = live_originals {
+                    assert_eq!(originals.len(), 4);
+                    for (i, expected) in originals.iter().enumerate() {
+                        check(&format!("shared-{i}"), expected);
+                    }
+                } else {
+                    check("shared-0", &[0x44; 4096]);
+                    check("shared-2", &[0x33; 99]);
+                    check("shared-3", &[]);
+                    assert!(mounted.index().find_file("shared-1").is_none());
                 }
-                assert!(mounted.index().find_file("shared-1").is_none());
                 return;
             }
             if retired.is_none() {
-                retired = self.check_retained_deferred_source(parent, epoch).await;
+                retired = self
+                    .check_retained_deferred_source(parent, epoch, retained)
+                    .await;
             }
         }
         panic!(
@@ -665,15 +792,18 @@ impl ManagedCatalog {
         &self,
         parent: &ReclaimReservation,
         epoch: u64,
+        retained: RetainedSource,
     ) -> Option<crate::managed_catalog::ActiveFileRequest> {
         let page = self
             .reclaim_uploads_page(parent, epoch, None, 16)
             .await
             .unwrap();
+        let retained_path = match retained {
+            RetainedSource::SplitOriginal => "/shared-1",
+            RetainedSource::Replacement => "/shared-0",
+        };
         for request in page.items {
-            // The replacement is based on a post-import generation, so losing
-            // its baseline can be tested independently of the checkpoint.
-            if request.ltfs_path().unwrap() != "/shared-0" {
+            if request.ltfs_path().unwrap() != retained_path {
                 continue;
             }
             let original = self
@@ -780,8 +910,20 @@ impl ManagedCatalog {
             let raw = source.reverse_record(&metadata.copy).unwrap();
             missing.set(&reverse, &raw);
             missing.clear(&receipt);
-            let base =
-                active_volume::generation_key(metadata.copy.volume_id, source.baseline.generation);
+            // The original split member uses the imported scan identity.
+            // Its overwritten neighbor uses a later observed DP generation.
+            let (_, imported) = lookup::verify_deferred_body_baseline_at(&missing, &source)
+                .await
+                .unwrap();
+            assert_eq!(
+                imported.is_some(),
+                matches!(retained, RetainedSource::SplitOriginal)
+            );
+            let base = if imported.is_some() {
+                source_key(metadata.copy.volume_id, metadata.copy.volume_scan_id)
+            } else {
+                active_volume::generation_key(metadata.copy.volume_id, source.baseline.generation)
+            };
             assert!(missing.get(&base, false).await.unwrap().is_some());
             missing.clear(&base);
             assert!(

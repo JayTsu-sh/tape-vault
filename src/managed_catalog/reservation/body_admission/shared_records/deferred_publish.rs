@@ -106,6 +106,16 @@ impl Group {
         volume: Uuid,
         group: Uuid,
     ) -> Result<Self> {
+        Self::load_for_lookup_at(tr, namespace, volume, group, None).await
+    }
+
+    async fn load_for_lookup_at(
+        tr: &Transaction,
+        namespace: Uuid,
+        volume: Uuid,
+        group: Uuid,
+        receipt: Option<&CommitReceipt>,
+    ) -> Result<Self> {
         let mut key = volume_prefix_for(namespace, volume);
         key.extend_from_slice(group.as_bytes());
         let live = tr.get(&key, false).await?;
@@ -203,10 +213,29 @@ impl Group {
         };
         if settled {
             if paged {
+                // Only the original receipt lookup can use retired-volume
+                // history. A normal body read always requires an active cursor.
+                let archived = if let Some(receipt) = receipt
+                    && tr.get(&ready_volume_key(volume), false).await?.is_none()
+                {
+                    let member = group
+                        .members
+                        .iter()
+                        .find(|m| m.source.receipt == *receipt)
+                        .ok_or_else(corrupt)?;
+                    if control::verified_placement(tr, volume).await?.is_some() {
+                        return Err(corrupt());
+                    }
+                    require_reclaimed_member_at(tr, member).await?;
+                    true
+                } else {
+                    false
+                };
                 if !durable::require_shared_retired_at(
                     tr,
                     group.pending.plan().members()[0].intent(),
                     group.pending.plan().group(),
+                    archived,
                 )
                 .await?
                 {
@@ -279,7 +308,7 @@ impl Group {
                 return Err(corrupt());
             }
             if !self.settled {
-                Self::require_retained_member_at(tr, member).await?;
+                self.require_retained_member_at(tr, member).await?;
             }
         }
         Ok(())
@@ -289,41 +318,97 @@ impl Group {
         self.require_published(tr).await?;
         if self.settled {
             for member in &self.members {
-                Self::require_retained_member_at(tr, member).await?;
+                self.require_retained_member_at(tr, member).await?;
             }
         }
         Ok(vec![PublishOutcome::AlreadyApplied(1); self.members.len()])
     }
 
-    async fn require_retained_member_at(tr: &Transaction, member: &PreparedMember) -> Result<()> {
+    async fn require_retained_member_at(
+        &self,
+        tr: &Transaction,
+        member: &PreparedMember,
+    ) -> Result<()> {
         let receipt = &member.source.receipt;
         let (key, value) = terminal(member);
         if tr.get(&key, false).await?.as_deref() != Some(value.as_slice()) {
             return Err(corrupt());
         }
-        let placement = control::verified_placement(tr, receipt.volume_id)
+        let len = member.attributes.bytes().ok_or_else(corrupt)?.len();
+        let manifest = AttributeManifest {
+            digest: member.attributes.digest(),
+            len: len as u32,
+            chunks: len.div_ceil(CHUNK_SIZE) as u16,
+        };
+        if let Some(placement) = control::verified_placement(tr, receipt.volume_id).await? {
+            if placement.namespace != receipt.namespace
+                || placement.library_serial != receipt.library_serial
+                || Some(placement.pool_id) != receipt.pool_id
+            {
+                return Err(corrupt());
+            }
+            return upload_receipts::require_at(tr, receipt, &placement.barcode, manifest).await;
+        }
+        if !self.settled {
+            return Err(corrupt());
+        }
+        // Reclaim replaces the volume UUID and removes its placement. A retained
+        // S4 result identifies the original cartridge, never its current contents.
+        require_reclaimed_member_at(tr, member).await?;
+        let barcode = upload_receipts::require_historical_at(
+            tr,
+            receipt,
+            member.intent.barcode_constraint.as_deref(),
+            manifest,
+        )
+        .await?;
+        // The original cartridge may be unassigned or bound to a new UUID.
+        // A dangling reverse key or assignment to this UUID is inconsistent.
+        if ManagedCatalog::verified_assignment(tr, &receipt.library_serial, &barcode)
             .await?
-            .ok_or_else(corrupt)?;
-        if placement.namespace != receipt.namespace
-            || placement.library_serial != receipt.library_serial
-            || Some(placement.pool_id) != receipt.pool_id
+            .is_some_and(|a| a.volume_id == Some(receipt.volume_id))
         {
             return Err(corrupt());
         }
-        let len = member.attributes.bytes().ok_or_else(corrupt)?.len();
-        upload_receipts::require_at(
-            tr,
-            receipt,
-            &placement.barcode,
-            AttributeManifest {
-                digest: member.attributes.digest(),
-                len: len as u32,
-                chunks: len.div_ceil(CHUNK_SIZE) as u16,
-            },
-        )
-        .await?;
         Ok(())
     }
+}
+
+// Evidence for historical receipt replay only. This never authorizes a body read.
+async fn require_reclaimed_member_at(tr: &Transaction, member: &PreparedMember) -> Result<()> {
+    let r = &member.source.receipt;
+    let volume = r.volume_id;
+    let scan = tr
+        .get(&scan_key(volume, r.volume_scan_id), false)
+        .await?
+        .ok_or_else(corrupt)?;
+    let (scan, serial, state) = decode_scan_manifest(&scan)?;
+    if state != ScanState::Retired
+        || scan.id != r.volume_scan_id
+        || serial != r.library_serial
+        || scan.generation > member.source.baseline.generation
+        || tr.get(&ready_volume_key(volume), false).await?.is_some()
+    {
+        return Err(corrupt());
+    }
+    let imported = index_evidence::require_identity(tr, volume, scan).await?;
+    // An older import identifies the scan, not the group's later write baseline.
+    if scan.generation == member.source.baseline.generation
+        && ActiveIndexIdentity::from(imported.head()) != member.source.baseline
+    {
+        return Err(corrupt());
+    }
+    let original = member.source.copy()?;
+    let marker = copy_records::encode_reclaimed_copy(original.version, original.origin);
+    let key = crate::managed_catalog::copy_key(r.namespace, r.file_id, r.copy_id);
+    let reverse =
+        crate::managed_catalog::volume_key(volume, scan.id, r.namespace, r.file_id, r.copy_id);
+    if tr.get(&key, false).await?.as_deref() != Some(marker.as_slice())
+        || tr.get(&reverse, false).await?.is_some()
+    {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 async fn source_group_at(
@@ -332,6 +417,7 @@ async fn source_group_at(
     volume: Uuid,
     epoch: u64,
     operation: Uuid,
+    receipt: Option<&CommitReceipt>,
 ) -> Result<Option<Group>> {
     let Some(raw) = tr
         .get(&source_key(namespace, volume, epoch, operation), false)
@@ -346,7 +432,7 @@ async fn source_group_at(
     let loaded = if let Some(mixed) = mixed::load_group_at(tr, namespace, volume, group).await? {
         mixed
     } else {
-        Group::load_at(tr, namespace, volume, group).await?
+        Group::load_for_lookup_at(tr, namespace, volume, group, receipt).await?
     };
     loaded.require_published(tr).await?;
     Ok(Some(loaded))
@@ -366,6 +452,7 @@ impl ManagedCatalog {
             volume,
             request.request_epoch,
             request.operation_id,
+            None,
         )
         .await
         .unwrap()
@@ -375,6 +462,9 @@ impl ManagedCatalog {
             .iter()
             .find(|member| member.intent.request() == *request)
             .unwrap();
+        if group.settled {
+            Box::pin(self.assert_retired_shared_receipt(&member.intent)).await;
+        }
         let receipt = &member.source.receipt;
         let copy = member.source.copy().unwrap();
         assert!(
@@ -428,8 +518,15 @@ pub(in crate::managed_catalog) async fn shared_source_at(
     else {
         return Ok(None);
     };
-    let Some(group) =
-        source_group_at(tr, namespace, copy.volume_id, request_epoch, operation).await?
+    let Some(group) = source_group_at(
+        tr,
+        namespace,
+        copy.volume_id,
+        request_epoch,
+        operation,
+        None,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -472,6 +569,7 @@ pub(in crate::managed_catalog) async fn confirmed_shared_receipt_at(
         receipt.volume_id,
         receipt.request_epoch,
         receipt.operation_id,
+        Some(receipt),
     )
     .await?
     else {
@@ -491,7 +589,7 @@ pub(in crate::managed_catalog) async fn confirmed_shared_receipt_at(
     {
         return Err(corrupt());
     }
-    Group::require_retained_member_at(tr, member).await?;
+    group.require_retained_member_at(tr, member).await?;
     Ok(true)
 }
 

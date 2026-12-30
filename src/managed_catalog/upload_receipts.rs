@@ -191,6 +191,20 @@ pub(super) async fn require_at(
     barcode: &str,
     manifest: AttributeManifest,
 ) -> Result<()> {
+    require_historical_at(tr, receipt, Some(barcode), manifest)
+        .await
+        .map(drop)
+}
+
+// The original S4 record seals the barcode with the receipt and attribute
+// manifest. Active placements always supply a barcode. A reclaimed volume
+// can only be compared to a constraint if the original request pinned one.
+pub(super) async fn require_historical_at(
+    tr: &Transaction,
+    receipt: &CommitReceipt,
+    barcode: Option<&str>,
+    manifest: AttributeManifest,
+) -> Result<String> {
     let raw = tr
         .get(
             &record_key(
@@ -209,12 +223,12 @@ pub(super) async fn require_at(
         receipt.operation_id,
     )?;
     if receipt_fingerprint(&saved) != receipt_fingerprint(receipt)
-        || record.barcode != barcode
+        || barcode.is_some_and(|expected| record.barcode != expected)
         || record.manifest() != manifest
     {
         return Err(CatalogError::Corrupt("原上传回执与活动终结不一致"));
     }
-    Ok(())
+    Ok(record.barcode)
 }
 
 /// The caller has matched this terminal row against the original request

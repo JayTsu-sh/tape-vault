@@ -376,7 +376,7 @@ pub(in super::super) async fn retired_group_at(
     if prefix.group_count < 2 {
         return Ok(None);
     }
-    require_retired_position_at(tr, &prefix, ordinal).await?;
+    require_retired_position_at(tr, &prefix, ordinal, false).await?;
     let (members, confirmed, position) =
         paged::checkpoint_group_for_member_at(tr, original, true).await?;
     if confirmed != prefix || position != ordinal {
@@ -392,6 +392,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_sha
     tr: &Transaction,
     original: &ActiveFileIntent,
     group: Uuid,
+    archived_receipt: bool,
 ) -> Result<bool> {
     let Some((prefix, ordinal)) = paged::shared_member_identity_at(tr, original, group).await?
     else {
@@ -400,7 +401,7 @@ pub(in crate::managed_catalog::reservation::body_admission) async fn require_sha
     if !prefix.has_shared || prefix.group_count == 0 {
         return Err(bad());
     }
-    require_retired_position_at(tr, &prefix, ordinal).await?;
+    require_retired_position_at(tr, &prefix, ordinal, archived_receipt).await?;
     Ok(true)
 }
 
@@ -408,6 +409,7 @@ async fn require_retired_position_at(
     tr: &Transaction,
     prefix: &PagedPrefixProof,
     ordinal: u64,
+    archived_receipt: bool,
 ) -> Result<()> {
     let issued = issued_at(tr, prefix).await?.ok_or_else(bad)?;
     let retirement = retirement_at(tr, prefix, &issued).await?.ok_or_else(bad)?;
@@ -416,7 +418,22 @@ async fn require_retired_position_at(
     }
     if retirement.next == prefix.group_count {
         let history = require_settled_at(tr, prefix, &issued, &retirement.physical).await?;
-        if active_volume::observed_copy_index_at(
+        if archived_receipt {
+            // The caller proved the queried member's source was reclaimed.
+            // Match the immutable DP generation and the exact settlement.
+            let (kind, index) = Box::pin(active_volume::history_at(
+                tr,
+                &prefix.first_leader.library_serial,
+                history.index.volume_uuid,
+                history.index.generation,
+            ))
+            .await?;
+            if kind != active_volume::IndexKind::DeferredCheckpoint(history.operation)
+                || index != history.index
+            {
+                return Err(bad());
+            }
+        } else if active_volume::observed_copy_index_at(
             tr,
             &prefix.first_leader.library_serial,
             history.index.volume_uuid,
@@ -428,6 +445,9 @@ async fn require_retired_position_at(
             return Err(bad());
         }
     } else {
+        if archived_receipt {
+            return Err(bad());
+        }
         let leader = &prefix.first_leader;
         let (scan, observed) =
             active_volume::observed_at(tr, &leader.library_serial, leader.volume_id).await?;
