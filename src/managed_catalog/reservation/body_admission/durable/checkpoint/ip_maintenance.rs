@@ -666,6 +666,21 @@ struct MaintenanceRequest<'a> {
     context: &'a Context,
 }
 
+/// In-memory result of one settlement. Never reconstructed from FDB.
+pub(crate) struct MaintenanceCompletion {
+    pub(crate) index: ActiveIndexIdentity,
+    pub(crate) unload_end: Option<crate::ltfs::volume::VerifiedUnloadEnd>,
+}
+
+impl MaintenanceCompletion {
+    fn index_only(index: ActiveIndexIdentity) -> Self {
+        Self {
+            index,
+            unload_end: None,
+        }
+    }
+}
+
 impl ManagedCatalog {
     /// An ordinary loaded-drive restart may preserve settled DP Full debt.
     /// A previously sealed maintenance operation still follows its recovery path.
@@ -838,8 +853,23 @@ impl ManagedCatalog {
         device: &dyn crate::scsi::transport::ScsiTransport,
         admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        self.checkpoint_ip_for_unload(serial, route, epoch, volume_id, reservation, device, admit)
+            .await
+            .map(|done| done.map(|completion| completion.index))
+    }
+
+    pub(crate) async fn checkpoint_ip_for_unload(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        volume_id: Uuid,
+        reservation: ReservationKey,
+        device: &dyn crate::scsi::transport::ScsiTransport,
+        mut admit: impl FnMut() -> bool,
+    ) -> crate::error::Result<Option<MaintenanceCompletion>> {
         let result = self
-            .checkpoint_deferred_maintenance_with_policy(
+            .checkpoint_deferred_maintenance_inner(
                 serial,
                 route,
                 epoch,
@@ -847,7 +877,10 @@ impl ManagedCatalog {
                 reservation,
                 device,
                 true,
-                admit,
+                &mut admit,
+                chrono::Utc::now(),
+                None,
+                None,
             )
             .await?;
         if result.is_some()
@@ -856,8 +889,9 @@ impl ManagedCatalog {
                 .await
                 .map_err(|error| crate::error::TapeError::Catalog(error.to_string()))?
         {
+            // Only the last successful maintenance turn may supply a position.
             return self
-                .checkpoint_deferred_maintenance_with_policy(
+                .checkpoint_deferred_maintenance_inner(
                     serial,
                     route,
                     epoch,
@@ -865,7 +899,10 @@ impl ManagedCatalog {
                     reservation,
                     device,
                     true,
-                    || true,
+                    &mut || true,
+                    chrono::Utc::now(),
+                    None,
+                    None,
                 )
                 .await;
         }
@@ -923,6 +960,7 @@ impl ManagedCatalog {
             None,
         )
         .await
+        .map(|done| done.map(|completion| completion.index))
     }
 
     pub(in crate::managed_catalog) async fn checkpoint_proven_standalone_shared_ip_maintenance(
@@ -958,6 +996,7 @@ impl ManagedCatalog {
             None,
         )
         .await
+        .map(|done| done.map(|completion| completion.index))
     }
 
     #[cfg(test)]
@@ -1021,6 +1060,7 @@ impl ManagedCatalog {
             None,
         )
         .await
+        .map(|done| done.map(|completion| completion.index))
     }
 
     async fn checkpoint_deferred_maintenance_inner<'a>(
@@ -1036,7 +1076,7 @@ impl ManagedCatalog {
         now: chrono::DateTime<chrono::Utc>,
         strict_scope: Option<RetainedIpCatchupScope<'_, '_>>,
         verified_mount: Option<LtfsVolume<'a>>,
-    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+    ) -> crate::error::Result<Option<MaintenanceCompletion>> {
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -1072,7 +1112,8 @@ impl ManagedCatalog {
                 device,
                 admit,
             ))
-            .await;
+            .await
+            .map(|done| done.map(MaintenanceCompletion::index_only));
         }
         if strict_scope.is_none() && context.origin == Some(StrictOrigin::Shared) {
             // A sealed original IP operation can also resume during idle.
@@ -1089,7 +1130,8 @@ impl ManagedCatalog {
                 device,
                 admit,
             ))
-            .await;
+            .await
+            .map(|done| done.map(MaintenanceCompletion::index_only));
         }
         if strict_scope.is_none() && context.origin == Some(StrictOrigin::PagedShared) {
             if context.stored.is_none() && (!force_ip || !admit()) {
@@ -1536,7 +1578,7 @@ impl ManagedCatalog {
         mut volume: LtfsVolume<'_>,
         plan: MaintenancePlan,
         receipt: VerifiedDeferredCheckpoint,
-    ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+    ) -> crate::error::Result<Option<MaintenanceCompletion>> {
         let MaintenanceRequest {
             serial,
             route,
@@ -1637,6 +1679,13 @@ impl ManagedCatalog {
             }
         };
         volume.finish_deferred_checkpoint(&settled)?;
-        Ok(Some(settled.description().dp.into()))
+        // Do not export a position for a resumed plan or a remount.
+        // The witness predates the FDB commit and binds the physical receipt.
+        Ok(Some(MaintenanceCompletion {
+            index: settled.description().dp.into(),
+            unload_end: shared_witness
+                .filter(|_| context.stored.is_none())
+                .and_then(|end| receipt.into_unload_end(end)),
+        }))
     }
 }

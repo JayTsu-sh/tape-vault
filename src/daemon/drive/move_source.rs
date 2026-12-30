@@ -274,7 +274,14 @@ impl Worker {
             && let Some(volume) = work.volume
         {
             index = match self
-                .verify_unload_source(active, permit, volume, work.writer_epoch, work.recall_mount)
+                .verify_unload_for(
+                    active,
+                    permit,
+                    volume,
+                    work.writer_epoch,
+                    work.recall_mount,
+                    !already_unthreaded && work.ordinary_managed_home(),
+                )
                 .await
             {
                 Ok(index) => index,
