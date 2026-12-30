@@ -173,7 +173,7 @@ impl TapePoolBackend {
                 "原节点日志与挂载范围、路径或条件不一致".into(),
             ));
         }
-        Ok(())
+        self.client.verify_node_journal_scope(saved)
     }
 
     fn namespace_matches(&self, value: &Value) -> Res<()> {
@@ -505,7 +505,7 @@ mod tests {
             "metadata":{"readonly":true,"file_uid":7,"creation_time":"original","change_time":"", "modify_time":"2026-11-01T12:34:56.000000000Z","access_time":"","backup_time":"unknown"},
             "xattrs":[{"key":"user.binary","value":"AP8=","base64":true}]})
     }
-    fn server(steps: Vec<(String, Value)>) -> (FdbClient, std::thread::JoinHandle<()>) {
+    fn server(steps: Vec<(String, Value)>) -> (FdbClient, std::thread::JoinHandle<TcpListener>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
@@ -545,6 +545,7 @@ mod tests {
                 )
                 .unwrap();
             }
+            listener
         });
         (
             FdbClient::new([address])
@@ -552,6 +553,52 @@ mod tests {
                 .with_timeouts(Duration::from_millis(100), Duration::from_secs(2)),
             join,
         )
+    }
+
+    #[test]
+    fn writable_mount_rejects_mixed_node_scopes_before_any_recovery_rpc() {
+        use crate::client::fdb::NodeCondition;
+
+        let namespace = Uuid::new_v4();
+        let pool = Uuid::new_v4();
+        let logical = Uuid::new_v4();
+        let root = directory(namespace, pool);
+        let condition = NodeCondition {
+            parent: FileVersion::Fdb {
+                namespace,
+                inode: Uuid::parse_str(root["id"].as_str().unwrap()).unwrap(),
+                version: 1,
+            },
+            node: None,
+        };
+        let dir = std::env::temp_dir().join(format!("tapers-node-preflight-{}", Uuid::new_v4()));
+        drop(JournalStore::open(&dir).unwrap());
+        let (client, thread) = server(vec![(route("stat", pool, "/"), root)]);
+        let client = client.with_logical_library(logical).unwrap();
+        for (scope, path) in [(logical, "/allowed"), (Uuid::new_v4(), "/conflict")] {
+            client
+                .clone()
+                .with_logical_library(scope)
+                .unwrap()
+                .create_node_journal(
+                    "SIM",
+                    pool,
+                    path,
+                    condition,
+                    json!({"kind":"create-directory"}),
+                    &dir.join(format!("node-{}", Uuid::new_v4())),
+                )
+                .unwrap();
+        }
+
+        let mount = TapePoolBackend::new_writable(client, "SIM".into(), namespace, pool, &dir);
+        assert!(matches!(mount, Err(ClientError::Io(error))
+            if error.kind() == std::io::ErrorKind::InvalidInput
+                && error.to_string().contains("与所选逻辑带库不一致")));
+        let listener = thread.join().unwrap();
+        assert!(matches!(listener.accept(), Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

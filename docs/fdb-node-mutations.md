@@ -113,11 +113,13 @@ Writing 恢复加载原请求和原计划。实际已提交 S4 无论是否已�
 
 默认客户端使用 `NodeCondition` 捕获原父目录完整 FDB 版本，以及修改/删除目标的完整 FDB 版本；创建时 node 为 None。拒绝 Raft/LTFS 身份、跨 namespace、nil UUID、零或不可递增版本。纯准备应答还须逐项匹配原 parent/inode/version，不能把同路径、同数字版本的新节点当成原目标。创建 inode 必须由 namespace、请求代次和原 operation 按当前协议派生，单独重算请求指纹不能替换创建身份。
 
-`NodeJournal::create(library, pool, path, condition, change, directory)` 只在本地持久保存原 UUID、规范时间、变更与条件，不发 RPC。目录 0700、必需 `request.json` 为 0600；独占租约和目录描述符随句柄存活。将同一句柄传入 `prepare_node_journal` 和 `run_node_journal`，目录移动或旧路径放入另一合法请求后仍只继续原操作；头被替换或修改则在 RPC 前拒绝。`prepare_node_mutation(library, pool, path, condition, change, directory)` 共用此实现，首次准备 RPC 前已经落盘。失败后保留目录，使用 run 继续，不重新生成 operation、时间或目标。
+`client.create_node_journal(library, pool, path, condition, change, directory)` 只在本地持久保存原 UUID、规范时间、变更、条件及客户端已绑定的逻辑库，不发 RPC。目录 0700、必需 `request.json` 为 0600；独占租约和目录描述符随句柄存活。将同一句柄传入 `prepare_node_journal` 和 `run_node_journal`，目录移动或旧路径放入另一合法请求后仍只继续原操作；头被替换或修改则在 RPC 前拒绝。`prepare_node_mutation(library, pool, path, condition, change, directory)` 共用此实现，首次准备 RPC 前已经落盘。失败后保留目录，使用 run 继续，不重新生成 operation、时间或目标。
 
 节点本地必需头采用 envelope version=1，包含 original、可空 prepared 和 domain SHA-256 摘要。Original 明确保存原父目录和可选目标完整身份；缺头、缺字段、截断、重复键、超预算、非普通文件、未知版本或摘要不符均失败，不降级为新 Draft，不做网络修复。准备结果原子替换并 fsync 后才可登记任务。原型单 JSON 请求文件和旧 `PreparedNodeMutation::save_new/load` 接口已删除，没有兼容 reader。
 
 `run_node_journal` 先查询原身份，再按保存的规范请求登记或重试，返回原 completed/rejected/cancelled 终态。完成并不依赖当前路径、owner 或当前节点属性。经完整验证的终态以 `receipt.json` 持久保存，绑定必需请求头摘要，并以独立 domain 校验全部字段；临时文件 fsync 后 NOREPLACE 发布，已有终态不可覆盖。重复调用和新进程可在无服务端时返回原终态；坏本地回执不回退网络。`run_node_mutation_saved` 只将 completed 当作成功，rejected/cancelled 返回原拒绝。`cancel_node_mutation_saved` 不重新准备 Draft，也不撤销已完成任务；已知终态直接返回首次结果。`node_mutation_status_saved` 只读查询，优先本地终态；没有完整准备结果或尚未登记时返回 None，必需头损坏仍报错。`node_mutation_status(&prepared)` 保留为原身份在线诊断。
+
+分阶段调用时先用 `client.create_node_journal(...)` 保存日志，再调用 `client.prepare_node_journal(&mut journal)`。旧的 `NodeJournal::create(...)` 创建无作用域日志。保存请求的准备、执行、查询和取消沿用此作用域，调用方显式指定其他逻辑库时在发请求前拒绝。旧日志缺少逻辑库 UUID 时，继续使用绑定原逻辑库的客户端恢复；不改写原 operation 或准备记录。
 
 ## CLI 与属性查询
 
