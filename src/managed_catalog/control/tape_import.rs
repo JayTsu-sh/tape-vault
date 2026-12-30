@@ -1899,10 +1899,22 @@ mod tests {
         catalog: &ManagedCatalog,
         file_limit: u64,
     ) -> (String, ActiveLibraryRoute, PoolRecord) {
+        fixture_with_drives(catalog, file_limit, false).await
+    }
+
+    pub(super) async fn fixture_with_drives(
+        catalog: &ManagedCatalog,
+        file_limit: u64,
+        alternate: bool,
+    ) -> (String, ActiveLibraryRoute, PoolRecord) {
         let ns = Uuid::new_v4();
         let serial = format!("SIM-INTAKE-{ns}");
+        let mut drives = vec![format!("DRV-{ns}")];
+        if alternate {
+            drives.push(format!("DRV-ALT-{ns}"));
+        }
         let route = catalog
-            .init_test_whole_library_route(&serial, ns)
+            .init_test_whole_library_route_with_drives(&serial, ns, &drives)
             .await
             .unwrap();
         catalog

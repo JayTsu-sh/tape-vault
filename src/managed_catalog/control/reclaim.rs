@@ -456,6 +456,26 @@ async fn record_with_current_claim_at(
     Ok(value)
 }
 
+async fn require_deferred_layout_at(
+    tr: &Transaction,
+    source: &reservation::DeferredBodySource,
+) -> Result<(crate::managed_catalog::body_layouts::CopyLayoutBinding, u64)> {
+    use crate::managed_catalog::body_layouts;
+    // An immutable publication does not prove that the replacement
+    // still has its canonical GET layout and is safe to serve.
+    let binding =
+        body_layouts::deferred_layout_at(tr, source, body_layouts::DeferredLayoutAction::Require)
+            .await?;
+    body_layouts::require_copy_not_quarantined_at(tr, &binding).await?;
+    // A rename or attribute update has its own version-bound Range
+    // pages. The settled group's proof covers only the original ones.
+    if source.inherited_copy.is_some() {
+        body_layouts::load_deferred_digests_at(tr, &binding).await?;
+    }
+    let generation = Box::pin(source.require_reclaim_checkpoint_at(tr)).await?;
+    Ok((binding, generation))
+}
+
 async fn source_state_at(
     tr: &Transaction,
     reservation: &ReclaimReservation,
@@ -707,9 +727,13 @@ impl ManagedCatalog {
         {
             return Err(CatalogError::Invalid("回收文件不属于原底层池"));
         }
-        lookup::read_source_at(&tr, reservation.serial(), full_path, resolved)
-            .await
-            .map(Some)
+        let read = lookup::read_source_at(&tr, reservation.serial(), full_path, resolved).await?;
+        if matches!(read.copy().origin, CopyOrigin::DeferredBody { .. }) {
+            let binding = read.layout_binding().ok_or(CatalogError::Incomplete)?;
+            crate::managed_catalog::body_layouts::require_copy_not_quarantined_at(&tr, binding)
+                .await?;
+        }
+        Ok(Some(read))
     }
 
     pub async fn reserved_reclaim_status(

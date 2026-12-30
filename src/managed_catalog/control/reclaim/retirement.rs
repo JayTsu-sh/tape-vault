@@ -271,6 +271,17 @@ async fn check_retirement_in(
     {
         return Err(CatalogError::Corrupt("退休前原副本或倒排已改变"));
     }
+    // Reading the source and retiring it are separate transactions. Recheck
+    // the entire live V value here, before either retirement path can clear it.
+    if matches!(source.origin, CopyOrigin::DeferredBody { .. }) {
+        let original =
+            reservation::deferred_body_source_at(tr, ns, id, source_head.copy_id, &source).await?;
+        if reverse_now.as_deref() != Some(original.reverse_record(&source)?.as_slice()) {
+            return Err(CatalogError::Corrupt("退休前延迟正文倒排指纹改变"));
+        }
+        lookup::verify_deferred_body_baseline_at(tr, &original).await?;
+        require_deferred_layout_at(tr, &original).await?;
+    }
     Ok(CheckedRetirement {
         destination,
         pending: Some(PendingRetirement {

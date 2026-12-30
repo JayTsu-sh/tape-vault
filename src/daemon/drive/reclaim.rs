@@ -421,3 +421,42 @@ impl Worker {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+impl BorrowedReclaimDrive {
+    pub(crate) async fn fixture_pair_step(
+        control: &DeviceCatalog,
+        files: Arc<FileService>,
+        work: &DriveReclaimWork,
+        epoch: u64,
+        library: &crate::scsi::onboarding_test_fixture::SimLibrary,
+    ) {
+        let loan = |index, claim: DeviceClaim| {
+            let permission = Arc::new(Permission::default());
+            let deadline = Instant::now() + Duration::from_secs(600);
+            for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
+                assert!(permission.renew(claim.round, phase, deadline));
+            }
+            let raw = library.drive_as(index, u32::from(claim.node));
+            let device = GuardedTransport::new(Box::new(raw), permission.clone(), claim.round);
+            reservation::verify_holder(&device, claim.reservation()).unwrap();
+            Self {
+                device,
+                permission,
+                claim,
+                release: Arc::new(AtomicBool::new(true)),
+            }
+        };
+        crate::daemon::executor::drive_pair_copy_step(
+            control,
+            files,
+            &work.reservation,
+            &work.layout,
+            epoch,
+            loan(0, work.claim.source),
+            loan(1, work.claim.destination),
+        )
+        .await
+        .unwrap();
+    }
+}

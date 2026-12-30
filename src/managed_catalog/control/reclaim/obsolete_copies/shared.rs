@@ -1,4 +1,5 @@
 use super::*;
+use crate::managed_catalog::body_layouts;
 
 struct RetiredMember {
     copy: Vec<u8>,
@@ -17,6 +18,7 @@ impl ManagedCatalog {
         epoch: u64,
         library: crate::scsi::onboarding_test_fixture::SimLibrary,
         root: &std::path::Path,
+        target: Option<(&str, String)>,
     ) {
         let first = &intents[0];
         let serial = &first.library_serial;
@@ -28,11 +30,11 @@ impl ManagedCatalog {
                 route,
                 storage: Default::default(),
             },
-            owner,
+            owner.clone(),
             epoch,
             first.pool_id.unwrap(),
             crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
-            library,
+            library.clone(),
             0,
             false,
             false,
@@ -77,6 +79,19 @@ impl ManagedCatalog {
             .unwrap_err();
         assert!(matches!(fenced.domain(), CatalogError::OwnerFenced));
         assert!(tr.get(&key(&parent), false).await.unwrap().is_none());
+        if let Some((dest, drive)) = target {
+            drop(tr);
+            Box::pin(self.assert_shared_pair_reclaim(
+                &parent,
+                route,
+                claim,
+                library,
+                root,
+                [(barcode, owner.drive), (dest, drive)],
+            ))
+            .await;
+            return;
+        }
         let mut eligible = Vec::new();
         let mut retired = Vec::new();
         for intent in intents {
@@ -456,4 +471,392 @@ async fn project_metadata_version(
     let page = body_layouts::fixture_range_key(&binding, 0).unwrap();
     assert!(tr.get(&page, false).await.unwrap().is_some());
     page
+}
+
+impl ManagedCatalog {
+    async fn assert_shared_pair_reclaim(
+        &self,
+        parent: &ReclaimReservation,
+        route: ActiveLibraryRoute,
+        claim: DeviceClaim,
+        library: crate::scsi::onboarding_test_fixture::SimLibrary,
+        root: &std::path::Path,
+        drives: [(&str, String); 2],
+    ) {
+        use crate::managed_catalog::{ReclaimDriveBinding, ReclaimLayoutEvidence};
+        let serial = parent.serial();
+        let robot = library.changer();
+        let mut changer = crate::changer::commands::MediumChanger::new(&robot);
+        let map = changer.load_address_map().unwrap().clone();
+        let rows = changer.read_all_status().unwrap();
+        let mut bindings = Vec::new();
+        for (i, (barcode, drive_serial)) in drives.into_iter().enumerate() {
+            let tape = self
+                .tape_assignment(serial, barcode)
+                .await
+                .unwrap()
+                .unwrap();
+            bindings.push(ReclaimDriveBinding {
+                barcode: barcode.into(),
+                drive_serial,
+                volume: tape.volume_id.unwrap(),
+                revision: tape.revision,
+                address: map.dt_start + i as u16,
+                home: map.storage_start + i as u16,
+            });
+        }
+        let evidence = ReclaimLayoutEvidence::from_read(
+            parent,
+            claim.round,
+            bindings.remove(0),
+            bindings.remove(0),
+            &map,
+            &rows,
+        )
+        .unwrap();
+        self.prepare_drive_reclaim_layout(parent, claim, &evidence)
+            .await
+            .unwrap();
+        let work = self
+            .colocated_reclaim_work(serial, route, claim.node)
+            .await
+            .unwrap()
+            .unwrap();
+        let epoch = self
+            .claim_reclaim_drive_pair(parent, work.claim)
+            .await
+            .unwrap();
+        assert!(
+            !self
+                .confirm_reclaim_drive_permission(
+                    parent,
+                    epoch,
+                    &work.layout.source.drive_serial,
+                    work.claim.source
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            self.confirm_reclaim_drive_permission(
+                parent,
+                epoch,
+                &work.layout.destination.drive_serial,
+                work.claim.destination
+            )
+            .await
+            .unwrap()
+        );
+        let wrong = self
+            .require_reclaim_source_drive_claim(
+                parent,
+                epoch,
+                &work.layout.destination.drive_serial,
+                work.claim.destination,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong.domain(), CatalogError::OwnerFenced));
+        self.assert_quarantined_source_rejected(parent, epoch).await;
+        let control = crate::daemon::executor::DeviceCatalog {
+            catalog: std::sync::Arc::new(self.clone()),
+            serial: serial.to_owned(),
+            route,
+            storage: Default::default(),
+        };
+        let files = crate::daemon::file_service::FileService::new(root.join("reclaim")).unwrap();
+        let step = || {
+            Box::pin(
+                crate::daemon::drive::BorrowedReclaimDrive::fixture_pair_step(
+                    &control,
+                    files.clone(),
+                    &work,
+                    epoch,
+                    &library,
+                ),
+            )
+        };
+        let mut retired = None;
+        for _ in 0..24 {
+            step().await;
+            if let Some(plan) = self.reclaim_format_plan(parent, epoch).await.unwrap() {
+                let child = retired.expect("应已检查退休后的原子请求");
+                assert!(
+                    self.reclaim_read_source(parent, epoch, &child)
+                        .await
+                        .is_err()
+                );
+                self.assert_late_reference_blocks_format(parent, epoch, &plan)
+                    .await;
+                step().await;
+                let result = self.reserved_reclaim_status(parent, epoch).await.unwrap();
+                assert_eq!(result["phase"], "completed");
+                assert_eq!(result["migrated_logical_files"], 3);
+                assert_eq!(result["migrated_logical_bytes"], 4096 + 99);
+                assert_eq!(result["initialization_attempts"], 1);
+                let tape = self
+                    .tape_assignment(serial, &work.layout.source.barcode)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(tape.volume_id, Some(plan.output()));
+                assert_ne!(plan.output(), parent.spec().volume());
+                let target = library.drive_as(1, u32::from(claim.node));
+                let mounted = crate::ltfs::volume::LtfsVolume::mount(&target).unwrap();
+                for (key, expected) in [
+                    ("shared-0", vec![0x44; 4096]),
+                    ("shared-2", vec![0x33; 99]),
+                    ("shared-3", vec![]),
+                ] {
+                    let mut actual = Vec::new();
+                    mounted.read_file_to_writer(key, &mut actual).unwrap();
+                    assert_eq!(actual, expected);
+                }
+                assert!(mounted.index().find_file("shared-1").is_none());
+                return;
+            }
+            if retired.is_none() {
+                retired = self.check_retained_deferred_source(parent, epoch).await;
+            }
+        }
+        panic!(
+            "未进入格式化准备，最后状态 {:?}",
+            self.reserved_reclaim_status(parent, epoch).await
+        );
+    }
+
+    async fn assert_quarantined_source_rejected(&self, parent: &ReclaimReservation, epoch: u64) {
+        let path = pool_catalog_path(parent.spec().pool(), b"/shared-2").unwrap();
+        let current = self
+            .resolve_reclaim_file_source(parent, epoch, &path)
+            .await
+            .unwrap()
+            .unwrap();
+        let key = current
+            .layout_binding()
+            .unwrap()
+            .fixture_read_quarantine_key();
+        let tr = self.db.create_trx().unwrap();
+        assert!(tr.get(&key, false).await.unwrap().is_none());
+        tr.set(&key, b"body_integrity");
+        tr.commit().await.unwrap();
+        let err = self
+            .resolve_reclaim_file_source(parent, epoch, &path)
+            .await
+            .unwrap_err();
+        assert!(matches!(err.domain(), CatalogError::MediaUnavailable));
+        assert!(
+            self.reclaim_uploads_page(parent, epoch, None, 16)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let restore = self.db.create_trx().unwrap();
+        assert_eq!(
+            &restore.get(&key, false).await.unwrap().unwrap()[..],
+            b"body_integrity"
+        );
+        restore.clear(&key);
+        restore.commit().await.unwrap();
+    }
+
+    async fn check_retained_deferred_source(
+        &self,
+        parent: &ReclaimReservation,
+        epoch: u64,
+    ) -> Option<crate::managed_catalog::ActiveFileRequest> {
+        let page = self
+            .reclaim_uploads_page(parent, epoch, None, 16)
+            .await
+            .unwrap();
+        for request in page.items {
+            // The replacement is based on a post-import generation, so losing
+            // its baseline can be tested independently of the checkpoint.
+            if request.ltfs_path().unwrap() != "/shared-0" {
+                continue;
+            }
+            let original = self
+                .reclaim_read_source(parent, epoch, &request)
+                .await
+                .unwrap();
+            let read = original.source();
+            let metadata = read.metadata();
+            if self
+                .physical_copy(request.namespace, request.file_id, metadata.head.copy_id)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                continue;
+            }
+            // The retired copy is no longer available to ordinary reads. The
+            // original child still owns a narrowly scoped, revocable proof.
+            let authority = read.retained_authority().unwrap();
+            let binding = read.layout_binding().unwrap();
+            assert_eq!(metadata.copy.volume_generation, 0);
+            self.require_read_plan_binding(binding, read.binding_location())
+                .await
+                .unwrap();
+            let tr = self.db.create_trx().unwrap();
+            authority.require_at(&tr, epoch).await.unwrap();
+            // Change the source claim only inside a discarded transaction.
+            // The caller still presents the exact original epoch and ledger.
+            let lost = self.db.create_trx().unwrap();
+            let layout = layout::at(&lost, parent).await.unwrap().unwrap();
+            let key = drive_ownership::owner_key(
+                parent.namespace(),
+                parent.serial(),
+                &layout.source.drive_serial,
+            );
+            let mut record = drive_ownership::current(&lost, &key)
+                .await
+                .unwrap()
+                .unwrap();
+            record.claim.round += 1;
+            drive_ownership::store(&lost, &key, record).unwrap();
+            let err = authority.require_at(&lost, epoch).await.unwrap_err();
+            assert!(matches!(err.domain(), CatalogError::OwnerFenced), "{err:?}");
+            let source = reservation::deferred_body_source_at(
+                &tr,
+                request.namespace,
+                request.file_id,
+                metadata.head.copy_id,
+                &metadata.copy,
+            )
+            .await
+            .unwrap();
+            // Reconstruct only the C/V/x rows from immediately before this
+            // retirement in two discarded RYW transactions. Keep the original
+            // sealed child, actual destination readback and file version.
+            let file = ReclaimFile::from_request(&request).unwrap();
+            let ns = request.namespace;
+            let copy = metadata.head.copy_id;
+            let reverse = volume_key(
+                metadata.copy.volume_id,
+                metadata.copy.volume_scan_id,
+                ns,
+                request.file_id,
+                copy,
+            );
+            let mut receipt = walk::verification_key(parent, &file);
+            receipt[domain(ns, b'v').len() - 1] = b'x';
+            for corrupt in [true, false] {
+                let view = self.db.create_trx().unwrap();
+                let mut raw = source.reverse_record(&metadata.copy).unwrap();
+                if corrupt {
+                    raw[8] ^= 1;
+                }
+                view.set(
+                    &copy_key(ns, request.file_id, copy),
+                    authority.original_record(),
+                );
+                view.set(&reverse, &raw);
+                view.clear(&receipt);
+                let result =
+                    Box::pin(retirement::retire_at(&view, parent, epoch, &file, &request)).await;
+                if corrupt {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(CatalogError::Corrupt("退休前延迟正文倒排指纹改变"))
+                        ),
+                        "{result:?}"
+                    );
+                    assert_eq!(
+                        view.get(&reverse, false).await.unwrap().as_deref(),
+                        Some(raw.as_slice())
+                    );
+                    assert!(view.get(&receipt, false).await.unwrap().is_none());
+                } else {
+                    assert!(result.unwrap());
+                }
+            }
+            let missing = self.db.create_trx().unwrap();
+            missing.set(
+                &copy_key(ns, request.file_id, copy),
+                authority.original_record(),
+            );
+            let raw = source.reverse_record(&metadata.copy).unwrap();
+            missing.set(&reverse, &raw);
+            missing.clear(&receipt);
+            let base =
+                active_volume::generation_key(metadata.copy.volume_id, source.baseline.generation);
+            assert!(missing.get(&base, false).await.unwrap().is_some());
+            missing.clear(&base);
+            assert!(
+                Box::pin(retirement::retire_at(
+                    &missing, parent, epoch, &file, &request
+                ))
+                .await
+                .is_err()
+            );
+            assert_eq!(
+                missing.get(&reverse, false).await.unwrap().as_deref(),
+                Some(raw.as_slice())
+            );
+            assert!(missing.get(&receipt, false).await.unwrap().is_none());
+            tr.clear(&active_volume::generation_key(
+                metadata.copy.volume_id,
+                source.receipt.volume_generation,
+            ));
+            assert!(authority.require_at(&tr, epoch).await.is_err());
+            let quarantined = self.db.create_trx().unwrap();
+            quarantined.set(&binding.fixture_read_quarantine_key(), b"body_integrity");
+            assert!(matches!(
+                authority.require_at(&quarantined, epoch).await,
+                Err(CatalogError::MediaUnavailable)
+            ));
+            return Some(request);
+        }
+        None
+    }
+
+    async fn assert_late_reference_blocks_format(
+        &self,
+        parent: &ReclaimReservation,
+        epoch: u64,
+        plan: &crate::managed_catalog::ReclaimFormatPlan,
+    ) {
+        assert!(!plan.issued());
+        assert_eq!(plan.attempt(), 0);
+        // A reference from another scan arriving after the migration
+        // audit must still block the first irreversible command.
+        let foreign = volume_key(
+            parent.spec().volume(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let before = self.db.create_trx().unwrap();
+        assert!(!retained_at(&before, parent).await.unwrap());
+        before.set(&foreign, &[1; 40]);
+        before.commit().await.unwrap();
+        let rejected = self
+            .admit_reclaim_format(parent, epoch, plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                rejected.domain(),
+                CatalogError::Invalid("源卷仍有其他版本、扫描或命名空间的保留引用，不能格式化")
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(
+            self.reclaim_format_plan(parent, epoch)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(plan)
+        );
+        let restore = self.db.create_trx().unwrap();
+        assert_eq!(
+            &restore.get(&foreign, false).await.unwrap().unwrap()[..],
+            &[1; 40]
+        );
+        restore.clear(&foreign);
+        restore.commit().await.unwrap();
+    }
 }

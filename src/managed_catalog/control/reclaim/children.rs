@@ -989,8 +989,17 @@ pub(in crate::managed_catalog) async fn require_receipt_in(
 /// transaction below constructs it; original R bytes never come from a caller.
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedLedgerAuthority(std::sync::Arc<RetainedLedgerData>);
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::managed_catalog) struct RetainedDeferredLayout {
+    pub binding: crate::managed_catalog::body_layouts::CopyLayoutBinding,
+    pub source: ActiveIndexIdentity,
+    pub baseline: Option<crate::ltfs::recovery::IndexSourceIdentity>,
+    pub placement: VolumePlacement,
+}
+
 #[derive(Debug)]
 struct RetainedLedgerData {
+    deferred: Option<RetainedDeferredLayout>,
     reservation: ReclaimReservation,
     request: ActiveFileRequest,
     owner: u64,
@@ -1012,10 +1021,15 @@ impl PartialEq for RetainedLedgerAuthority {
             && self.0.rows == other.0.rows
             && self.0.destination == other.0.destination
             && self.0.proof == other.0.proof
+            && self.0.deferred == other.0.deferred
     }
 }
 impl Eq for RetainedLedgerAuthority {}
 impl RetainedLedgerAuthority {
+    pub(in crate::managed_catalog) fn deferred(&self) -> Option<&RetainedDeferredLayout> {
+        self.0.deferred.as_ref()
+    }
+
     pub(crate) fn owner(&self) -> u64 {
         self.0.owner
     }
@@ -1134,7 +1148,7 @@ fn capture_retained_ledger_at<'a>(
             &copy,
             &saved,
         )?;
-        source_state_at(tr, reservation).await?;
+        let (source_scan, source_index) = source_state_at(tr, reservation).await?;
         let current_key = copy_key(request.namespace, request.file_id, head.copy_id);
         let current = tr
             .get(&current_key, false)
@@ -1166,6 +1180,41 @@ fn capture_retained_ledger_at<'a>(
             // original source SHA and the complete actual target readback proof.
             Some(retirement::retired_destination_at(tr, reservation, owner, &file, request).await?)
         };
+        // Generation zero on the copy is permanent. Only an independently
+        // settled DP checkpoint can make that layout a retained read source.
+        let deferred = if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+            let source = reservation::deferred_body_source_at(
+                tr,
+                request.namespace,
+                request.file_id,
+                head.copy_id,
+                &copy,
+            )
+            .await?;
+            let (placement, baseline) =
+                lookup::verify_deferred_body_baseline_at(tr, &source).await?;
+            let (binding, checkpoint) = require_deferred_layout_at(tr, &source).await?;
+            let actual = active_volume::decode_index(copy.volume_id, proof.index())?;
+            if copy.volume_id != spec.volume
+                || placement.pool_id != spec.pool
+                || placement.library_serial != reservation.serial()
+                || copy.volume_scan_id != source_scan.id
+                || checkpoint > actual.generation
+                || actual != source_index
+                || (destination.is_none()
+                    && reverse_value.as_deref() != Some(source.reverse_record(&copy)?.as_slice()))
+            {
+                return Err(CatalogError::Corrupt("延迟回收保留来源与原清单或副本不同"));
+            }
+            Some(RetainedDeferredLayout {
+                binding,
+                source: source.baseline,
+                baseline,
+                placement,
+            })
+        } else {
+            None
+        };
         let mut rows = vec![
             (source_child_key, Some(raw.to_vec())),
             (current_key, Some(current.to_vec())),
@@ -1192,6 +1241,7 @@ fn capture_retained_ledger_at<'a>(
         }
         Ok(RetainedLedgerAuthority(std::sync::Arc::new(
             RetainedLedgerData {
+                deferred,
                 reservation: reservation.clone(),
                 request: request.clone(),
                 owner,
@@ -1499,6 +1549,18 @@ pub(super) async fn prepare_upload_at(
             && copy.content_digest != spec.digest
     {
         return Err(CatalogError::Invalid("回收源身份、大小或内容摘要改变"));
+    }
+    if matches!(copy.origin, CopyOrigin::DeferredBody { .. }) {
+        let original = reservation::deferred_body_source_at(
+            tr,
+            reservation.namespace(),
+            id,
+            head.copy_id,
+            &copy,
+        )
+        .await?;
+        lookup::verify_deferred_body_baseline_at(tr, &original).await?;
+        require_deferred_layout_at(tr, &original).await?;
     }
     let intent = upload::prepare_upload_at(
         tr,
