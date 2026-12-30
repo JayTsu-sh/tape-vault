@@ -4365,6 +4365,8 @@ pub(crate) async fn fixture_http_deferred_singleton(
                 .count()
         };
         let before = write_count();
+        #[cfg(feature = "hardware-fault-tests")]
+        crate::daemon::write_perf_fixture::start();
         let second = tokio::spawn(native.call(part(1)));
         let status_request = || {
             axum::http::Request::builder()
@@ -4471,6 +4473,16 @@ pub(crate) async fn fixture_http_deferred_singleton(
         })
         .await
         .unwrap();
+        // Count only this mixed group, before any following PUTs. Each
+        // range frame fits one record and the short PUT fits one frame.
+        #[cfg(feature = "hardware-fault-tests")]
+        {
+            let counts = crate::daemon::write_perf_fixture::finish();
+            let bytes = size + ready_bytes.len();
+            println!("MIXED_COPY_AUDIT size={bytes} {counts}");
+            assert_eq!(counts["receive_overflow_copy"]["bytes"], 0);
+            assert_eq!(counts["direct_reader_copy"]["bytes"], bytes);
+        }
     } else {
         #[cfg(feature = "hardware-fault-tests")]
         if copy_frame_bytes.is_some() {

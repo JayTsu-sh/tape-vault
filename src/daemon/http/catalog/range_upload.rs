@@ -808,6 +808,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_releases_queued_later_pages_and_last_window_credit() {
+        use futures_util::{StreamExt, poll};
+        let pool = Arc::new(tokio::sync::Semaphore::new(64));
+        let window = UploadWindow::acquire_from(&pool, 8).unwrap();
+        let remaining = pool.available_permits();
+        assert_eq!(remaining, 64 - 20 - 8);
+        let frame = MAX_FRAME as u64;
+        let plan = (0..8)
+            .map(|i| part(i * frame, (i + 1) * frame, i as u8))
+            .collect();
+        let (session, body) = Session::with_window(plan, 8 * frame, Some(window)).unwrap();
+
+        // Keep the first lane empty. Every later lane queues its original
+        // page, then waits for credit to report EOF.
+        let mut producers = Vec::new();
+        let mut pages = Vec::new();
+        for i in 1..8 {
+            let page: Arc<[u8]> = Arc::from(vec![i as u8; MAX_FRAME]);
+            pages.push(Arc::downgrade(&page));
+            let mut producer = Box::pin(receive(
+                session.claim(i).unwrap(),
+                Body::from(Bytes::from_owner(page)),
+                session.parts[i].clone(),
+            ));
+            assert!(poll!(producer.as_mut()).is_pending());
+            producers.push(producer);
+            assert_eq!(pool.available_permits(), remaining);
+        }
+
+        session.cancel();
+        drop(session);
+        for mut producer in producers {
+            assert!(matches!(
+                poll!(producer.as_mut()),
+                std::task::Poll::Ready(Err(_))
+            ));
+        }
+        assert!(pages.iter().all(|page| page.upgrade().is_some()));
+        assert_eq!(pool.available_permits(), remaining);
+        let mut stream = body.into_data_stream();
+        assert!(matches!(
+            poll!(stream.next()),
+            std::task::Poll::Ready(Some(Err(_)))
+        ));
+        assert!(pages.iter().all(|page| page.upgrade().is_none()));
+        assert_eq!(pool.available_permits(), 64);
+    }
+
+    #[tokio::test]
     async fn far_lane_is_backpressured_while_first_lacks_data() {
         use futures_util::StreamExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
