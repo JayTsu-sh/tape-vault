@@ -1,4 +1,7 @@
+mod ip_readback;
 mod paged_publication;
+
+use ip_readback::{IpFault, IpOutcome};
 
 use super::tests::{fixture, start_target, target_entries};
 use super::*;
@@ -2327,6 +2330,42 @@ fn assert_fresh_ip_dp_readbacks(
     );
 }
 
+#[test]
+#[ignore = "隔离 FDB；SG 回到 DP 时另一句柄改写 IP，禁止结清原计划"]
+fn paged_normal_sg_ip_rejects_other_handle_overwrite_on_return() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::Overwrite));
+}
+
+#[test]
+#[ignore = "隔离 FDB；重挂后另一句柄覆盖刚读回的 IP"]
+fn paged_ip_catchup_recovery_rejects_other_handle_overwrite() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::RecoveryOverwrite));
+}
+
+#[test]
+#[ignore = "隔离 FDB；重挂后缺少最终 VCR，保留原计划"]
+fn paged_ip_catchup_recovery_requires_closing_vcr() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::MissingFinal));
+}
+
+#[test]
+#[ignore = "隔离 FDB；双区复核后末次 VCR 返回换带 UA，禁止重试或结清"]
+fn paged_ip_catchup_recovery_stops_on_closing_attention() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::FinalAttention));
+}
+
+#[test]
+#[ignore = "隔离 FDB；重挂无初始 VCR 时保持独立末端定位"]
+fn paged_ip_catchup_recovery_keeps_return_without_baseline() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::MissingBaseline));
+}
+
+#[test]
+#[ignore = "隔离 FDB；重挂后初次 VCR 读取失败不得按缺失处理"]
+fn paged_ip_catchup_recovery_stops_on_baseline_host_error() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::BaselineHostError));
+}
+
 fn assert_fresh_checkpoint_mam_reads(
     trace: &[crate::scsi::onboarding_test_fixture::SimCommandTiming],
     vci_partitions: &[u8],
@@ -3537,6 +3576,7 @@ enum BodyCase {
     PagedDirectoryPublicRefs,
     PagedDirectoryCheckpoint,
     PagedDirectoryNormalCheckpoint(bool, bool, bool),
+    PagedIpReadback(IpFault),
     PagedIpStaleSeal,
     PagedIpConflict,
     PagedIpLayoutConflict,
@@ -4070,9 +4110,17 @@ async fn run_body_execution(case: BodyCase) {
     };
     let bad_layout = matches!(case, BodyCase::PagedIpLayoutConflict);
     let bad_ip = bad_layout || matches!(case, BodyCase::PagedIpConflict);
-    let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal);
+    let ip_fault = match case {
+        BodyCase::PagedIpReadback(fault) => Some(fault),
+        _ => None,
+    };
+    let (recover_ip, ip_outcome) = ip_fault
+        .map(IpFault::scenario)
+        .unwrap_or((false, IpOutcome::WithHints));
+    let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal) || recover_ip;
     let case = match case {
-        BodyCase::PagedIpStaleSeal
+        BodyCase::PagedIpReadback(_)
+        | BodyCase::PagedIpStaleSeal
         | BodyCase::PagedIpConflict
         | BodyCase::PagedIpLayoutConflict => {
             BodyCase::PagedDirectoryNormalCheckpoint(false, true, false)
@@ -11864,7 +11912,7 @@ async fn run_body_execution(case: BodyCase) {
                             "failed fresh checkpoint must retain its original plan"
                         );
                         child("published");
-                        let device = if readback_fault {
+                        let mut device = if readback_fault {
                             // The original simulator handle cannot be
                             // requalified after lane loss. Reopen the same
                             // nexus while retaining and checking its current
@@ -12271,6 +12319,8 @@ async fn run_body_execution(case: BodyCase) {
                         }
                         if !force {
                             device.start_timing(std::time::Instant::now());
+                            let injection =
+                                ip_fault.map(|fault| fault.inject(&mut device, library.drive(0)));
                             let done = Box::pin(c.checkpoint_ip_for_unload(
                                 &serial,
                                 route,
@@ -12280,12 +12330,39 @@ async fn run_body_execution(case: BodyCase) {
                                 &device,
                                 || true,
                             ))
-                            .await
-                            .unwrap()
-                            .unwrap();
-                            assert_eq!(done.index, settled);
+                            .await;
                             let trace = device.finish_timing();
+                            if let Some(injected) = injection {
+                                assert!(injected.load(std::sync::atomic::Ordering::Acquire));
+                            }
+                            if ip_outcome.expect_stop(done.as_ref().err(), &trace) {
+                                let tr = c.db.create_trx().unwrap();
+                                assert_eq!(
+                                    active_volume::deferred_ip_debt_at(&tr, volume_id)
+                                        .await
+                                        .unwrap(),
+                                    Some(settled)
+                                );
+                                assert!(
+                                    tr.get(
+                                        &active_volume::deferred_maintenance_key(volume_id),
+                                        false
+                                    )
+                                    .await
+                                    .unwrap()
+                                    .is_some()
+                                );
+                                std::fs::remove_dir_all(root).unwrap();
+                                return;
+                            }
+                            let done = done.unwrap().unwrap();
+                            assert_eq!(done.index, settled);
                             if stale_ip_seal || bad_ip {
+                                ip_readback::assert_final_full_readback(
+                                    &trace,
+                                    settled.location.start_block,
+                                    ip_outcome == IpOutcome::WithoutHints,
+                                );
                                 assert!(done.unload_end.is_none(), "recovery exported an end");
                                 assert_eq!(
                                     trace
@@ -12351,6 +12428,11 @@ async fn run_body_execution(case: BodyCase) {
                                         .all(|c| c.cdb
                                             != crate::scsi::cdb::locate_16(0, 5, true, false)),
                                     "duplicate IP XML seek"
+                                );
+                                ip_readback::assert_final_full_readback(
+                                    &trace,
+                                    settled.location.start_block,
+                                    false,
                                 );
                                 assert_fresh_ip_dp_readbacks(&trace, settled.location.start_block);
                                 assert_eq!(
@@ -12418,8 +12500,11 @@ async fn run_body_execution(case: BodyCase) {
                         let mounted = LtfsVolume::mount(&device).unwrap();
                         if sg {
                             let recovery = mounted.recovery();
-                            assert!(recovery.ip.hint_used && recovery.dp.hint_used);
                             for partition in [&recovery.ip, &recovery.dp] {
+                                // Without a direct baseline neither old VCI may be
+                                // trusted. The independent remount must still find
+                                // both new constructs and all original objects.
+                                assert_eq!(partition.hint_used, ip_outcome == IpOutcome::WithHints);
                                 assert_eq!(
                                     partition.last_index.as_ref().unwrap().index.generation,
                                     settled.generation

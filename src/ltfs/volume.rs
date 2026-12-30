@@ -4889,13 +4889,13 @@ impl<'a> LtfsVolume<'a> {
             return self.verify_deferred_full_checkpoint_on_media(description, reservation);
         };
         self.last_ip = Some((description.dp.generation, P0_INDEX_BLOCK));
-        self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr.clone()))?;
+        let readback_baseline_vcr =
+            self.repair_full_vci_before_readback(description, reservation, Some(vcr.clone()))?;
         transport.check_retained_mount_lane(self.device)?;
-        // MAM writes may change the medium token, so read both independent
-        // constructs again in the resulting lane. Finish at the DP end.
+        // MAM writes may change the medium token. Check both exact Full
+        // constructs in the resulting lane, finishing at the real DP EOD.
         let medium = self.device.medium_change_token();
-        self.verify_deferred_index_records(0, &ip, reservation)?;
-        self.verify_deferred_index_records(1, dp, reservation)?;
+        self.verify_full_ip_then_dp(&ip, dp, reservation, readback_baseline_vcr.as_deref())?;
         let epoch = self.device.session_epoch();
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         transport.check_retained_mount_lane(self.device)?;
@@ -5156,13 +5156,20 @@ impl<'a> LtfsVolume<'a> {
                 return Err(TapeError::ReadIntegrity("延迟索引屏障后介质状态改变"));
             }
         }
-        observed.repair_deferred_checkpoint_vci(description, reservation, None)?;
-        // A deliberate barrier or MAM write can invalidate the medium token.
-        // Re-read the exact original constructs under the resulting token.
+        // The last barrier was at IP EOD. A new direct VCR sample can
+        // bracket the entire read-only verification even on a remount.
+        let readback_baseline_vcr =
+            observed.repair_full_vci_before_readback(description, reservation, None)?;
         let expected_medium = observed.device.medium_change_token();
-        observed.verify_deferred_index_records(1, dp, reservation)?;
-        observed.verify_deferred_index_records(0, ip, reservation)?;
-        observed.drive.deferred_locate(1, None)?;
+        if let Some(vcr) = readback_baseline_vcr.as_deref() {
+            observed.verify_full_ip_then_dp(ip, dp, reservation, Some(vcr))?;
+        } else {
+            // No SG baseline spanning readback. Keep the original ordering
+            // and the independent return to the physical DP end.
+            observed.verify_deferred_index_records(1, dp, reservation)?;
+            observed.verify_deferred_index_records(0, ip, reservation)?;
+            observed.drive.deferred_locate(1, None)?;
+        }
         observed
             .drive
             .deferred_position(1, observed.recovery.dp.eod)?;
@@ -5327,6 +5334,47 @@ impl<'a> LtfsVolume<'a> {
         })
     }
 
+    /// Every call checks both XML records, opening/closing marks and both
+    /// actual EODs. The last DP verification already locates the physical
+    /// end. No further motion is needed to obtain a DP position.
+    #[cfg(feature = "fdb")]
+    fn verify_full_ip_then_dp(
+        &self,
+        ip: &recovery::IndexCandidate,
+        dp: &recovery::IndexCandidate,
+        reservation: crate::scsi::reservation::ReservationKey,
+        readback_baseline_vcr: Option<&[u8]>,
+    ) -> Result<()> {
+        self.verify_deferred_index_records(0, ip, reservation)?;
+        self.verify_deferred_index_records(1, dp, reservation)?;
+        if let Some(vcr) = readback_baseline_vcr {
+            self.require_checkpoint_vcr(vcr)?;
+        }
+        Ok(())
+    }
+
+    /// Only SG needs the second direct VCR read deferred until after both
+    /// index readbacks. A remount must acquire its own post-barrier baseline.
+    #[cfg(feature = "fdb")]
+    fn repair_full_vci_before_readback(
+        &self,
+        description: &DeferredCheckpointDescription,
+        reservation: crate::scsi::reservation::ReservationKey,
+        post_barrier_vcr: Option<Bytes>,
+    ) -> Result<Option<Bytes>> {
+        if !self.device.has_sg_session_epoch() || self.device.medium_change_token().is_some() {
+            self.repair_deferred_checkpoint_vci(description, reservation, post_barrier_vcr)?;
+            return Ok(None);
+        }
+        let baseline =
+            self.repair_checkpoint_vci_pair(description, reservation, post_barrier_vcr)?;
+        if baseline.is_some() {
+            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            self.check_deferred_handle()?;
+        }
+        Ok(baseline)
+    }
+
     /// The DP and IP Full constructs were already independently verified.
     /// A lost VCI response can be repaired without appending another index.
     #[cfg(feature = "fdb")]
@@ -5336,6 +5384,23 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         post_barrier_vcr: Option<Bytes>,
     ) -> Result<()> {
+        if let Some(vcr) =
+            self.repair_checkpoint_vci_pair(description, reservation, post_barrier_vcr)?
+        {
+            self.require_checkpoint_vcr(&vcr)?;
+            crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
+            self.check_deferred_handle()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "fdb")]
+    fn repair_checkpoint_vci_pair(
+        &self,
+        description: &DeferredCheckpointDescription,
+        reservation: crate::scsi::reservation::ReservationKey,
+        post_barrier_vcr: Option<Bytes>,
+    ) -> Result<Option<Bytes>> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         self.check_deferred_handle()?;
         // Only the fresh strict paths can carry the original VCR across
@@ -5348,7 +5413,7 @@ impl<'a> LtfsVolume<'a> {
                     .read_vcr_deferred()?
                     .filter(|v| super::mam::vcr_is_valid(v))
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 vcr
             }
@@ -5394,15 +5459,21 @@ impl<'a> LtfsVolume<'a> {
                 }
             }
         }
+        Ok(Some(vcr))
+    }
+
+    #[cfg(feature = "fdb")]
+    fn require_checkpoint_vcr(&self, vcr: &[u8]) -> Result<()> {
         let current = self
             .mam
             .read_vcr_deferred()?
             .ok_or(TapeError::ReadIntegrity("延迟索引 VCR 丢失"))?;
-        if !super::mam::vcr_is_valid(&current) || !super::mam::vcr_matches(&current, &vcr) {
-            return Err(TapeError::ReadIntegrity("延迟索引 VCR 在 VCI 更新期间改变"));
+        if !super::mam::vcr_is_valid(&current) || !super::mam::vcr_matches(&current, vcr) {
+            return Err(TapeError::ReadIntegrity(
+                "延迟索引 VCR 在检查点核验期间改变",
+            ));
         }
-        crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
-        self.check_deferred_handle()
+        Ok(())
     }
 
     #[cfg(all(feature = "fdb", test))]
