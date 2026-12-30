@@ -123,6 +123,160 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(row["ratio"], 0.9)
         self.assertTrue(row["meets_90pct"])
 
+    def test_put_timeline_separates_last_barrier_and_unaligned_clocks(self):
+        row = self.report()["windows"]["single256"]["rounds"][0]
+        timing = row["end_to_end"]
+        self.assertEqual(timing["put_ns"], 20 * SECOND)
+        self.assertEqual(timing["outside_body_ns"], 15 * SECOND)
+        self.assertEqual(timing["before_write_plus_after_verify_ns"], 13 * SECOND)
+        self.assertIsNone(timing["before_write_ns"])
+        self.assertIsNone(timing["after_verify_ns"])
+        self.assertIsNone(timing["after_write_ns"])
+        self.assertEqual(timing["last_write_to_barrier_ns"], 0)
+        self.assertEqual(timing["last_barrier_ns"], SECOND)
+        self.assertEqual(timing["barrier_to_position_ns"], 0)
+        self.assertEqual(timing["final_position_ns"], SECOND)
+        self.assertEqual(timing["write_ns"] + timing["intra_group_gap_ns"], row["span_ns"])
+        self.assertAlmostEqual(timing["put_MB_s"], 256 * MIB / 20e6)
+
+    def test_clock_alignment_cold_move_and_put_tail(self):
+        for pair in self.data["pairs"]:
+            pair["managed"]["trace_clock"] = dict(client_minus_trace_ns=SECOND,
+                                                  uncertainty_ns=0, move_start_ns=0)
+        timing = self.report()["windows"]["single256"]["rounds"][0]["end_to_end"]
+        self.assertEqual(timing["before_write_ns"], [3 * SECOND] * 2)
+        self.assertEqual(timing["put_to_move_ns"], [SECOND] * 2)
+        self.assertEqual(timing["move_to_write_ns"], 2 * SECOND)
+        self.assertEqual(timing["after_write_ns"], [12 * SECOND] * 2)
+        self.assertEqual(timing["after_verify_ns"], [10 * SECOND] * 2)
+
+    def test_alignment_bounds_follow_queue_and_last_client_without_summing_waits(self):
+        self.data = example(self.root)
+        pair = next(p for p in self.data["pairs"] if p["workload"] == "multi")
+        run = pair["managed"]
+        run["trace_clock"] = dict(client_minus_trace_ns=-2 * SECOND, uncertainty_ns=SECOND)
+        run["clients"][-1]["end_ns"] += SECOND
+        timing = self.report()["windows"]["multi"]["rounds"][0]["end_to_end"]
+        self.assertEqual(timing["put_ns"], 21 * SECOND)
+        self.assertEqual(timing["before_write_ns"], [SECOND // 10, SECOND])
+        self.assertEqual(timing["after_verify_ns"], [8 * SECOND, 10 * SECOND])
+        self.assertIsNone(timing["move_to_write_ns"])
+
+    def test_incompatible_clock_cannot_confirm_before_verification(self):
+        self.data["pairs"][0]["managed"]["trace_clock"] = dict(
+            client_minus_trace_ns=11 * SECOND + 1, uncertainty_ns=0)
+        result = self.report()["windows"]["single256"]
+        self.assertEqual(result["valid"], 2)
+        self.assertFalse(result["meets_90pct"])
+        self.assertIn("时钟", result["invalid"][0]["reason"])
+
+    def test_mixed_put_tracks_last_ack_and_slowest_request_separately(self):
+        self.data = example(self.root)
+        run = next(p["managed"] for p in self.data["pairs"] if p["workload"] == "mixed")
+        run["clients"][0]["end_ns"] = 21 * SECOND
+        run["clients"][1].update(start_ns=3 * SECOND, end_ns=22 * SECOND)
+        result = self.report()["windows"]["mixed"]
+        timing = result["rounds"][0]["end_to_end"]
+        self.assertEqual(timing["put_ns"], 22 * SECOND)
+        self.assertEqual(timing["files"][1]["duration_ns"], 19 * SECOND)
+        self.assertEqual(timing["files"][1]["ack_offset_ns"], 22 * SECOND)
+        self.assertEqual(timing["files"][0]["duration_ns"], 21 * SECOND)
+        self.assertEqual(timing["files"][-1]["parts"], 4)
+        self.assertEqual(timing["files"][-1]["queue_ns"], SECOND // 10)
+        self.assertEqual(result["client_ns"], 62 * SECOND)
+        self.assertAlmostEqual(result["body_share"], 30 / 62)
+
+    def test_late_range_supply_rejects_otherwise_possible_clock(self):
+        self.data = example(self.root)
+        run = next(p["managed"] for p in self.data["pairs"] if p["workload"] == "range")
+        run["clients"][0]["part_windows"][-1].update(start_ns=11 * SECOND, end_ns=12 * SECOND)
+        run["trace_clock"] = dict(client_minus_trace_ns=0, uncertainty_ns=0)
+        result = self.report()["windows"]["range"]
+        self.assertFalse(result["meets_90pct"])
+        self.assertIn("时钟", result["invalid"][0]["reason"])
+
+    def test_invalid_calibration_never_creates_exact_timings(self):
+        for clock in (False, {}, dict(client_minus_trace_ns=True, uncertainty_ns=0),
+                      dict(client_minus_trace_ns=0, uncertainty_ns=-1)):
+            with self.subTest(clock=clock):
+                self.data["pairs"][0]["managed"]["trace_clock"] = clock
+                self.assertEqual(self.report()["windows"]["single256"]["valid"], 2)
+
+    def test_known_clock_failure_survives_missing_control(self):
+        pair = self.data["pairs"][0]
+        del pair["before"]["trace"]
+        pair["managed"]["trace_clock"] = dict(client_minus_trace_ns=12 * SECOND,
+                                              uncertainty_ns=0)
+        result = self.report()["windows"]["single256"]
+        self.assertFalse(result["meets_90pct"])
+        self.assertIn("时钟", result["invalid"][0]["reason"])
+
+    def test_setup_totals_use_only_commands_before_first_write(self):
+        path = self.root / "m0.trace"
+        lines = path.read_text().splitlines(keepends=True)
+        lines[0] = lines[0].replace("70/70", "74/74")
+        locate = "92 " + " ".join(["00"] * 15)
+        lines[3:3] = commands((1, 1.6, locate), (1.6, 1.9, POS))
+        path.write_text("".join(lines))
+        row = self.report()["windows"]["single256"]["rounds"][0]
+        setup = row["end_to_end"]["trace_before_write"]
+        self.assertEqual(setup["92"], dict(count=1, ns=600_000_000))
+        self.assertEqual(setup["34"], dict(count=2, ns=1_300_000_000))
+        self.assertNotIn("0a", setup)
+        self.assertEqual(row["position"], 3)
+
+    def test_clock_failure_survives_incomplete_success_evidence(self):
+        run = self.data["pairs"][0]["managed"]
+        run["trace_clock"] = dict(client_minus_trace_ns=11 * SECOND + 1, uncertainty_ns=0)
+        client = run["clients"][0]
+        for key in ("get", "key", "parts", "bytes"):
+            with self.subTest(key=key):
+                old = client.pop(key)
+                result = self.report()["windows"]["single256"]
+                client[key] = old
+                self.assertFalse(result["meets_90pct"])
+                self.assertIn("时钟", result["invalid"][0]["reason"])
+
+    def test_event_error_bounds_allow_clock_drift(self):
+        run = self.data["pairs"][0]["managed"]
+        run["trace_clock"] = dict(client_minus_trace_ns=0, uncertainty_ns=10**6)
+        run["clients"][0].update(queue_ns=2 * SECOND, end_ns=9 * SECOND)
+        timing = self.report()["windows"]["single256"]["rounds"][0]["end_to_end"]
+        self.assertEqual(timing["before_write_ns"], [2 * SECOND, 2 * SECOND + 10**6])
+        self.assertEqual(timing["after_verify_ns"], [0, 10**6])
+
+    def test_move_duration_only_needs_the_trace_clock(self):
+        run = self.data["pairs"][0]["managed"]
+        run["trace_clock"] = dict(move_start_ns=SECOND)
+        result = self.report()["windows"]["single256"]
+        self.assertEqual(result["valid"], 3)
+        timing = result["rounds"][0]["end_to_end"]
+        self.assertEqual(timing["move_to_write_ns"], SECOND)
+        self.assertIsNone(timing["put_to_move_ns"])
+        self.assertIsNone(timing["before_write_ns"])
+
+    def test_partial_clients_cannot_hide_early_success_on_calibrated_clock(self):
+        for workload, key in (("single256", "start_ns"), ("multi", "end_ns")):
+            with self.subTest(workload=workload):
+                self.data = example(self.root)
+                run = next(p["managed"] for p in self.data["pairs"] if p["workload"] == workload)
+                run["trace_clock"] = dict(client_minus_trace_ns=12 * SECOND, uncertainty_ns=0)
+                del run["clients"][-1][key]
+                result = self.report()["windows"][workload]
+                self.assertFalse(result["meets_90pct"])
+                self.assertIn("时钟", result["invalid"][0]["reason"])
+
+    def test_drift_within_bounds_does_not_prove_early_success(self):
+        run = self.data["pairs"][0]["managed"]
+        run["trace_clock"] = dict(client_minus_trace_ns=0, uncertainty_ns=10**6)
+        client = run["clients"][0]
+        client["queue_ns"] = 2 * SECOND + 10**6 + 1
+        self.assertFalse(self.report()["windows"]["single256"]["meets_90pct"])
+        client.update(queue_ns=2 * SECOND + 100_000, end_ns=9 * SECOND - 100_000)
+        self.assertEqual(self.report()["windows"]["single256"]["valid"], 3)
+        client["end_ns"] = 9 * SECOND - 10**6 - 1
+        self.assertFalse(self.report()["windows"]["single256"]["meets_90pct"])
+
     def test_group_barrier_and_wait_stay_inside_body_window(self):
         path = self.root / "m0.trace"
         data = path.read_text().splitlines(keepends=True)
@@ -136,6 +290,10 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(first["barrier_ns"], 1030000000)
         self.assertEqual(first["group_gap_ns"], 78125000)
         self.assertEqual(first["span_ns"], 5 * SECOND)
+        phases = first["end_to_end"]
+        self.assertEqual(phases["last_barrier_ns"], SECOND)
+        self.assertEqual(phases["write_ns"] + phases["intra_group_gap_ns"]
+                         + first["group_gap_ns"], first["span_ns"])
 
     def test_position_changes_and_spurious_barriers_invalidate_the_write_window(self):
         path = self.root / "m0.trace"

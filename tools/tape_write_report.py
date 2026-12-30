@@ -69,21 +69,27 @@ def trace_lines(path):
 def window(path, run, expected, managed):
     first = last = barrier = verified = None
     last_write_start = minimum_commit = None
+    barrier_start = position_start = None
     checkpoints = []
     issues = []
     record = run.get("record_bytes")
     ready = False
     layout = []
     calls = Counter()
+    setup = {}
     records = write_ns = longest = barriers = barrier_ns = group_gap_ns = 0
     for cdb, start, end, ok in completed(trace_lines(path), label(run["address"]), nanoseconds):
         if not ok or cdb[0] == 0x1b:
             raise EvidenceFailure("命令失败或跟踪包含装卸")
         calls[cdb[0]] += 1
+        if managed and first is None and cdb[0] != 0x0a:
+            entry = setup.setdefault(f"{cdb[0]:02x}", dict(count=0, ns=0))
+            entry["count"] += 1
+            entry["ns"] += end - start
         if cdb[0] == 0x34:
             ready = True
             if barrier is not None and verified is None:
-                verified = end
+                position_start, verified = start, end
                 checkpoints.append((end - first, records))
                 # 每份成功正文至少跨越所在组的末条 WRITE 和随后的屏障、验位。
                 bound = end - last_write_start
@@ -115,7 +121,7 @@ def window(path, run, expected, managed):
                 raise ValueError("无效正文屏障")
             barriers += 1
             barrier_ns += end - start
-            barrier = end
+            barrier_start, barrier = start, end
             verified = None
         elif cdb[0] in (0x01, 0x08, 0x11, 0x2b, 0x91, 0x92):
             if first is not None or (cdb[0] in (0x01, 0x2b, 0x92) and cdb[1] & 1):
@@ -126,7 +132,16 @@ def window(path, run, expected, managed):
     integer(record, 1)
     if records * record != expected or barrier is None or (managed and verified is None):
         raise ValueError("正文总量不符或缺少屏障、验位")
-    return (record, layout), dict(span_ns=last - first,
+    # 同步点只取最后一组。较早的屏障与验位均已包含在组间间隙中。
+    timing = None
+    if managed:
+        timing = dict(first_write_trace_ns=first, trace_before_write=setup, write_ns=write_ns,
+                      intra_group_gap_ns=last - first - write_ns - group_gap_ns,
+                      last_write_to_barrier_ns=barrier_start - last,
+                      last_barrier_ns=barrier - barrier_start,
+                      barrier_to_position_ns=position_start - barrier,
+                      final_position_ns=verified - position_start)
+    return (record, layout), dict(span_ns=last - first, end_to_end=timing,
                                   min_commit_ns=minimum_commit,
                                   durable_ns=(verified if managed else barrier) - first,
                                   gap_ns=last - first - write_ns, barriers=barriers,
@@ -284,14 +299,14 @@ def supply_window(client):
     return ready, latest, client["end_ns"]
 
 
-def fits_write_order(trace, clients, supply, first, last):
+def write_start_ranges(trace, clients, supply, first, last, drift):
     """每个已排文件子集，保留首条 WRITE 在客户端时钟上的所有可行区间。"""
     (record, _), _, checkpoints, issues = trace
     # 单文件可有额外同步，仍须等完整文件的尾部验位。多文件以完整成员组提交。
     if len(clients) == 1:
         checkpoints = checkpoints[-1:]
     if len(checkpoints) > len(clients):
-        return False
+        return {}
     # 固定负载至多八个文件。同一下界只需保留最大的上界。
     states = [{} for _ in range(1 << len(clients))]
     states[0][first] = last
@@ -312,10 +327,10 @@ def fits_write_order(trace, clients, supply, first, last):
             upper = client["end_ns"] - verified
             choices = states[mask | (1 << i)]
             for low, high in intervals.items():
-                start, end = max(low, lower), min(high, upper)
+                start, end = max(low, lower - drift), min(high, upper)
                 if start <= end:
                     choices[start] = max(choices.get(start, end), end)
-    return bool(states[-1])
+    return states[-1]
 
 
 def timing_file(client, size, count):
@@ -388,17 +403,47 @@ def within_verified_bytes(files, first, checkpoints, record):
     return True
 
 
-def check_confirmations(trace, clients, supply, workload, problems):
+def clock_bounds(trace, clock):
+    """同一跟踪时钟内的 MOVE 间隔无需客户端校时。"""
+    if clock is None:
+        return None
+    if not isinstance(clock, dict):
+        raise ValueError("跟踪时钟记录无效")
+    timing = trace[1]["end_to_end"]
+    first = timing["first_write_trace_ns"]
+    if "move_start_ns" in clock:
+        travel = first - integer(clock["move_start_ns"])
+        if travel < 0:
+            raise EvidenceFailure("装带 MOVE 晚于首条正文 WRITE")
+        timing["move_to_write_ns"] = travel
+        if not ({"client_minus_trace_ns", "uncertainty_ns"} & clock.keys()):
+            return None
+    offset = integer(clock["client_minus_trace_ns"], -(1 << 63))
+    error = integer(clock["uncertainty_ns"])
+    return first + offset - error, first + offset + error
+
+
+def check_confirmations(trace, clients, supply, workload, problems, bounds):
     (record, _), metrics, checkpoints, _ = trace
+    # 把每个事件放进校准区间。供数约束用发令上界，成功约束用验位下界。
+    # 未校时仍按两个时钟上各自的原始时长核对。
+    drift = 0
+    if bounds is not None:
+        drift = bounds[1] - bounds[0]
+        verified = bounds[0] + checkpoints[0][0]
+        for index, client in enumerate(clients, 1):
+            if (isinstance(client, dict) and client.get("status") == "ok"
+                    and type(client.get("end_ns")) is int and client["end_ns"] < verified):
+                problems.append((f"客户端 {index}", EvidenceFailure("校准时钟显示首次验位前已报告成功")))
     shared = metrics["barriers"] == 1
     earliest = min((end for _, _, end in supply.values()), default=None)
     for index, (_, latest, end) in supply.items():
-        if (earliest if shared else end) - latest < metrics["min_commit_ns"]:
+        if (earliest if shared else end) - latest + drift < metrics["min_commit_ns"]:
             problems.append((f"客户端 {index}", EvidenceFailure("供数后窗口短于最短持久化及验位时长")))
     if not supply or len(supply) != len(clients) or len(clients) != len(WORKLOADS[workload]):
         return
-    # 只比较各自时钟的时长。假定最早供数时立即写入，所得累计字节是成功上限。
-    first = min(ready for ready, _, _ in supply.values())
+    # 从最早可能的验位时刻算出已持久化字节的上限。
+    first = min(ready for ready, _, _ in supply.values()) - drift
     if earliest - first < checkpoints[0][0]:
         problems.append(("clients", EvidenceFailure("首次验位前已报告成功")))
     last = max(c["end_ns"] for c in clients) - metrics["durable_ns"]
@@ -410,8 +455,49 @@ def check_confirmations(trace, clients, supply, workload, problems):
                if within_verified_bytes(files, first, checkpoints, record)]
     if not bounded:
         problems.append(("clients", EvidenceFailure("累计成功字节超过持久化验位上限")))
-    elif layouts and not any(fits_write_order(trace, files, supply, first, last) for files in bounded):
-        problems.append(("clients", EvidenceFailure("各文件供数、WRITE 和验位无法匹配同一时间线")))
+    elif layouts:
+        low, high = first, last
+        if bounds is not None:
+            # 发令上界已通过 drift 纳入排列核对，验位只能用区间起点。
+            low, high = max(low, bounds[0]), min(high, bounds[0])
+        if not any(write_start_ranges(trace, files, supply, low, high, drift) for files in bounded):
+            source = "校准时钟与" if bounds is not None else ""
+            problems.append(("clients", EvidenceFailure(source + "各文件供数、WRITE 和验位无法匹配同一时间线")))
+    travel = metrics["end_to_end"].get("move_to_write_ns")
+    if bounds is not None and travel is not None and bounds[1] - travel < min(c["start_ns"] for c in clients):
+        problems.append(("clients", EvidenceFailure("校准时钟显示装带 MOVE 早于请求")))
+
+
+def put_timeline(trace, run, supply, elapsed, payload, bounds):
+    """未校时只相减时长。请求并发时使用整轮墙钟窗口。"""
+    metrics = trace[1]
+    timing = metrics["end_to_end"]
+    timing.update(put_ns=elapsed, put_MB_s=payload * 1000 / elapsed,
+                  outside_body_ns=max(0, elapsed - metrics["span_ns"]),
+                  before_write_plus_after_verify_ns=max(0, elapsed - metrics["durable_ns"]),
+                  before_write_ns=None, after_write_ns=None, after_verify_ns=None,
+                  put_to_move_ns=None)
+    timing.setdefault("move_to_write_ns", None)
+    clients = run["clients"]
+    release = min(c["start_ns"] for c in clients)
+    ack = max(c["end_ns"] for c in clients)
+    timing["files"] = [
+        dict(client=i, bytes=c["bytes"], parts=c["parts"], queue_ns=c.get("queue_ns"),
+             start_offset_ns=c["start_ns"] - release, ack_offset_ns=c["end_ns"] - release,
+             duration_ns=client_duration(c))
+        for i, c in enumerate(clients, 1)
+    ]
+    if bounds is None:
+        return
+    # 校时误差包含漂移。首写和验位的偏移可能不同，不能用一端收紧另一端。
+    low, high = bounds
+    ready = min(start for start, _, _ in supply.values())
+    timing["before_write_ns"] = [max(ready, low) - release, high - release]
+    travel = timing["move_to_write_ns"]
+    if travel is not None:
+        timing["put_to_move_ns"] = [max(0, v - travel - release) for v in bounds]
+    for field, duration in (("after_write_ns", "span_ns"), ("after_verify_ns", "durable_ns")):
+        timing[field] = [max(0, ack - start - metrics[duration]) for start in (high, low)]
 
 
 def matched_windows(root, runs, workload, expected, seen):
@@ -443,6 +529,7 @@ def matched_windows(root, runs, workload, expected, seen):
     except (KeyError, TypeError, ValueError) as error:
         problems.append(("clients", error))
 
+    valid_clients = not problems
     for name, run in zip(("before", "managed", "after"), runs):
         try:
             if run["verified"] is not True:
@@ -462,7 +549,18 @@ def matched_windows(root, runs, workload, expected, seen):
         except (OSError, KeyError, ValueError, TypeError) as error:
             problems.append((name, error))
     if "managed" in traces:
-        check_confirmations(traces["managed"], clients, supply, workload, problems)
+        previous = len(problems)
+        bounds = None
+        try:
+            bounds = clock_bounds(traces["managed"], runs[1].get("trace_clock"))
+        except (KeyError, TypeError, ValueError) as error:
+            problems.append(("managed", error))
+        check_confirmations(traces["managed"], clients, supply, workload, problems, bounds)
+        if valid_clients and len(problems) == previous:
+            try:
+                put_timeline(traces["managed"], runs[1], supply, elapsed, expected, bounds)
+            except (KeyError, TypeError, ValueError) as error:
+                problems.append(("managed", error))
     if problems:
         failure = any(isinstance(error, EvidenceFailure) for _, error in problems)
         reason = "，".join(f"{source} {error}" for source, error in problems)
@@ -549,6 +647,7 @@ def windows(root, pairs, drift_ppm, versions):
 
         payload = total("payload") if rows else None
         body = total("span_ns")
+        client = total("client_ns")
         baseline = total("before_ns")
         peaks = [row["buffer_peak_bytes"] for row in rows]
         meets = False if failed else None
@@ -562,7 +661,9 @@ def windows(root, pairs, drift_ppm, versions):
             baseline_MB_s=payload * 1000 / baseline if rows else None,
             body_MB_s=payload * 1000 / body if rows else None,
             durable_MB_s=payload * 1000 / total("durable_ns") if rows else None,
-            client_MB_s=payload * 1000 / total("client_ns") if rows else None,
+            client_ns=client if rows else None,
+            body_share=body / client if rows else None,
+            client_MB_s=payload * 1000 / client if rows else None,
             ratio=baseline / body if rows else None, meets_90pct=meets)
     return result
 
