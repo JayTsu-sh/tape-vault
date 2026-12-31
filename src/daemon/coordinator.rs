@@ -1154,7 +1154,11 @@ impl Coordinator {
             } else {
                 (None, None)
             };
-            probe.update(role, busy, self.cfg.validity, now);
+            let changer = self
+                .changer
+                .as_ref()
+                .and_then(|_| ctl.device_activity.as_ref());
+            probe.update_scoped(role, busy, self.cfg.validity, now, changer);
         }
         self.schedule(node, ctl, directory_ready);
     }
