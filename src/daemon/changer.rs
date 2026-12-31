@@ -1165,15 +1165,10 @@ impl Worker {
             .check_recall_changer(&control.serial, control.route, active.claim)
             .await
             .map_err(catalog)?;
+        // Cover the entire inventory proof, including the first PR IN and
+        // the Waiting, Moving and Returning reconciliation passes.
+        let _activity = permit.begin_device_activity(active.claim.round)?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
-        let _activity = if matches!(
-            recall.phase,
-            RecallPhase::Accepted { .. } | RecallPhase::Unthreaded { .. }
-        ) {
-            Some(permit.begin_device_activity(active.claim.round)?)
-        } else {
-            None
-        };
         let mut robot = MediumChanger::new(&active.device);
         let map = robot.load_address_map()?.clone();
         let inventory = robot.read_all_status()?;
@@ -1472,6 +1467,9 @@ impl Worker {
             }
         };
         let probe_permission = Arc::new(std::sync::OnceLock::<Arc<Permission>>::new());
+        use super::drive::probe::{Evidence, Schedule};
+        use super::executor::DeviceKind;
+        let schedule = Arc::new(Schedule::default());
         let probe = super::multilib::DeviceProbe::spawn(
             format!("ltfsd-changer-probe-{}", self.control.serial),
             {
@@ -1479,20 +1477,40 @@ impl Worker {
                 let events = self.events.clone();
                 let control = self.control.clone();
                 let permission = probe_permission.clone();
+                let schedule = schedule.clone();
                 let node = self.node;
                 move |stop| {
                     let mut recheck = probe::Recheck::default();
                     let mut next_placement_check = Instant::now();
                     let mut last_placement = None;
                     while !stop.load(Ordering::Acquire) {
-                        let observation = recheck.observe(
-                            open.as_ref(),
-                            permission.get().map(Arc::as_ref),
-                            node,
-                            &control,
-                        );
-                        if events.send(NodeInput::Exec(observation)).is_err() {
-                            break;
+                        if recheck.requires_check()
+                            || !schedule.defer(Instant::now(), DeviceKind::Changer)
+                        {
+                            schedule.begin_probe();
+                            let observation = recheck.observe(
+                                open.as_ref(),
+                                permission.get().map(Arc::as_ref),
+                                node,
+                                &control,
+                            );
+                            let report = match &observation {
+                                ExecEvent::Capability { eligible: true, .. } => {
+                                    schedule.checked(Evidence::Full)
+                                }
+                                // MOVE progress cannot qualify a candidate.
+                                ExecEvent::ChangerMoveProgress { .. } => {
+                                    schedule.checked(Evidence::Limited);
+                                    true
+                                }
+                                _ => {
+                                    schedule.expedite();
+                                    true
+                                }
+                            };
+                            if report && events.send(NodeInput::Exec(observation)).is_err() {
+                                break;
+                            }
                         }
                         if let Some(runtime) = &placement_runtime
                             && Instant::now() >= next_placement_check
@@ -1520,7 +1538,11 @@ impl Worker {
                             }
                         }
                         if !recheck.confirm_now {
-                            std::thread::park_timeout(Duration::from_millis(250));
+                            std::thread::park_timeout(schedule.sleep_budget(
+                                Instant::now(),
+                                Duration::from_millis(250),
+                                DeviceKind::Changer,
+                            ));
                         }
                     }
                 }
@@ -1597,6 +1619,7 @@ impl Worker {
                 Ok(ExecRequest::AttachPermission { permission: permit })
                     if permission.is_none() =>
                 {
+                    let _ = permit.device_probe.set(schedule.clone());
                     let _ = probe_permission.set(permit.clone());
                     permission = Some(permit)
                 }

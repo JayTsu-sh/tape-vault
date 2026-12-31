@@ -200,6 +200,9 @@ pub(super) struct Recheck {
 }
 
 impl Recheck {
+    pub(super) fn requires_check(&self) -> bool {
+        self.confirm_now || self.prior.is_some()
+    }
     pub(super) fn observe(
         &mut self,
         open: &Open,

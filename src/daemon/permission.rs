@@ -34,7 +34,7 @@ pub struct Permission {
     #[cfg(feature = "fdb")]
     pub(super) busy_changer_peer: Mutex<Option<(DeviceActivityState, Instant)>>,
     #[cfg(feature = "fdb")]
-    pub(super) drive_probe: std::sync::OnceLock<Arc<super::drive::probe::Schedule>>,
+    pub(super) device_probe: std::sync::OnceLock<Arc<super::drive::probe::Schedule>>,
 }
 
 #[derive(Debug)]
@@ -388,7 +388,7 @@ impl GuardedTransport {
             self.command_unconfirmed.store(true, Ordering::Release);
         }
         #[cfg(feature = "fdb")]
-        if let Some(probe) = self.permission.drive_probe.get() {
+        if let Some(probe) = self.permission.device_probe.get() {
             probe.completion(self.round, _cdb, _bytes, result);
         }
     }
@@ -529,7 +529,7 @@ impl GuardedTransport {
         }
         #[cfg(feature = "fdb")]
         if !matches!(result, Ok(false))
-            && let Some(probe) = self.permission.drive_probe.get()
+            && let Some(probe) = self.permission.device_probe.get()
         {
             probe.expedite();
         }

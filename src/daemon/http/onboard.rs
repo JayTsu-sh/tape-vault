@@ -3241,7 +3241,7 @@ fn spawn_library_actors(
             }
         };
         let requires_fc = authoritative.changer_target_port.is_some();
-        let (runtime, handle, join_handle) = match drive::spawn_drive_actor_with_handle(
+        let (runtime, handle, join_handle) = match drive::spawn_drive_actor_with_probe(
             owner.clone(),
             drive_serial.clone(),
             config.node_id,
@@ -3251,10 +3251,13 @@ fn spawn_library_actors(
                 writable: config.writable,
                 shared_ie: config.shared_ie.clone(),
             },
-            move || {
-                let _device_locks = &actor_locks;
-                factory.open_actor_drive(&spec, requires_fc)
-            },
+            (
+                factory.periodic_drive_probe(&spec, requires_fc),
+                move || {
+                    let _device_locks = &actor_locks;
+                    factory.open_actor_drive(&spec, requires_fc)
+                },
+            ),
         ) {
             Ok(spawned) => spawned,
             Err(e) => {

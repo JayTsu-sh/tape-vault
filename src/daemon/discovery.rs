@@ -42,7 +42,45 @@ const ACTIVE_DISCOVERY_REPORT_TIME: Duration = Duration::from_millis(250);
 static SG_SCOPE_REVISION: AtomicU64 = AtomicU64::new(1);
 static SG_SCOPE_DISRUPTION: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "fdb")]
+mod td8_probe;
 mod uevent;
+
+#[cfg(feature = "fdb")]
+pub(super) fn sg_disruption() -> u64 {
+    SG_SCOPE_DISRUPTION.load(Ordering::Acquire)
+}
+
+// A quiet standby might have no other threads opening devices. Observe
+// kernel topology changes without issuing SCSI or holding a schedule lock.
+#[cfg(feature = "fdb")]
+pub(super) fn sg_probe_epoch() -> Option<u64> {
+    let snapshot = sg_serial_hints()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot
+        .clone();
+    if let Some(last) = snapshot {
+        let current = SgTopologyStamp::read()?;
+        if last.stamp.as_ref() != Some(&current)
+            || last.captured.elapsed() >= Duration::from_secs(1)
+        {
+            current_sg_snapshot().ok()?;
+        }
+    }
+    Some(sg_disruption())
+}
+
+// Unavailable uevent counters disable silence and reduced checks. For a
+// full open, the ordinary provider can still refresh every SG identity by
+// enumeration. It must not cross a disruption while doing so.
+#[cfg(feature = "fdb")]
+pub(super) fn full_probe_epoch() -> Option<u64> {
+    sg_probe_epoch().or_else(|| {
+        current_sg_snapshot().ok()?;
+        Some(sg_disruption())
+    })
+}
 
 // All publishers hold the serial-hints mutex. Publish the cache revision
 // first so a concurrent dispatcher must enter the locked snapshot path;
@@ -445,8 +483,30 @@ impl DynamicDeviceSpec {
     }
 }
 
+/// Only the background capability worker may use a reduced check during
+/// stable drive activity. It cannot acquire a handle for foreground I/O.
+#[cfg(feature = "fdb")]
+pub type PeriodicDriveProbe = Box<dyn FnMut(bool) -> Result<DriveProbeKind> + Send>;
+
+// Report the actual check. A provider may fall back to a full open.
+#[cfg(feature = "fdb")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveProbeKind {
+    Full,
+    BoundVpd,
+}
+
 /// 动态 `DeviceProvider` 构造抽象（Seam）。
 pub trait DeviceProviderFactory: Send + Sync {
+    #[cfg(feature = "fdb")]
+    fn periodic_drive_probe(
+        &self,
+        _spec: &DynamicDeviceSpec,
+        _requires_fc: bool,
+    ) -> Option<PeriodicDriveProbe> {
+        None
+    }
+
     fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>>;
 
     fn open_scoped(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn ScsiTransport + Send>> {
@@ -1949,6 +2009,15 @@ fn recheck_drive_ports(device: &dyn ScsiTransport, target: u64) -> Result<()> {
 }
 
 impl DeviceProviderFactory for SgDeviceProviderFactory {
+    #[cfg(feature = "fdb")]
+    fn periodic_drive_probe(
+        &self,
+        spec: &DynamicDeviceSpec,
+        requires_fc: bool,
+    ) -> Option<PeriodicDriveProbe> {
+        td8_probe::periodic(spec, requires_fc)
+    }
+
     fn build_provider(&self, spec: &DynamicDeviceSpec) -> Result<Box<dyn DeviceProvider>> {
         Ok(Box::new(Self::scoped_provider(spec)?))
     }

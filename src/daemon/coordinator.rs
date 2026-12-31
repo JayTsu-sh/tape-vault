@@ -897,6 +897,25 @@ impl Coordinator {
     ) -> Option<(super::drive::probe::Role, Option<bool>)> {
         use super::drive::probe::Role;
         let owner = ctl.executor.as_ref()?;
+        // A quiet standby's own candidate expires naturally. It can remain
+        // quiet only for this exact, still-fresh busy owner. This exception
+        // affects scheduling alone, never placement, visibility or permission.
+        if owner.node != self.id
+            && self.up >= 2
+            && now >= self.cooldown_until
+            && self
+                .permission
+                .device_probe
+                .get()
+                .is_some_and(|p| p.waiting_for(owner.round))
+            && self.fresh(ctl, owner.node, now)
+            && busy_owner(ctl, &self.cfg.group).is_some()
+            && ctl.candidates.get(&self.id).is_some_and(|c| {
+                c.eligible && c.instance == self.instance && c.group == self.cfg.group
+            })
+        {
+            return Some((Role::Standby(owner.round), Some(true)));
+        }
         if !ctl.executor_ready
             || !owner.fenced
             || self.up < 2
@@ -943,6 +962,11 @@ impl Coordinator {
             .filter(|e| e.node == self.id && ctl.executor_instance == self.instance)
             .map(|e| e.round);
         if own != self.round {
+            #[cfg(feature = "fdb")]
+            if let Some(probe) = self.permission.device_probe.get() {
+                // Serialize a new assignment against a standby entering a wait.
+                probe.assignment_changed();
+            }
             if let Some(round) = self.round.take() {
                 self.permission.close(round);
                 let _ = exec.send(ExecRequest::Stop {
@@ -1056,7 +1080,16 @@ impl Coordinator {
                 node.read_index(context);
                 self.next_check = now + self.cfg.validity / OWNER_CHECKS_PER_VALIDITY;
             }
+            #[cfg(feature = "fdb")]
+            let path_checked = self
+                .permission
+                .device_probe
+                .get()
+                .is_none_or(|p| p.ready_to_fence());
+            #[cfg(not(feature = "fdb"))]
+            let path_checked = true;
             if !self.started
+                && path_checked
                 && self.catalog_ready
                 && self.capability_refreshed(ctl, now)
                 // A delayed assignment or snapshot can arrive while this
@@ -1113,7 +1146,7 @@ impl Coordinator {
                 .unwrap_or_else(|e| e.into_inner()) = peer;
         }
         #[cfg(feature = "fdb")]
-        if let Some(probe) = self.permission.drive_probe.get() {
+        if let Some(probe) = self.permission.device_probe.get() {
             let (role, busy) = if directory_ready && node.raft.leader_id != 0 {
                 self.drive_probe_observation(ctl, now)
                     .map(|(role, busy)| (Some(role), busy))
@@ -1624,6 +1657,100 @@ mod placement_tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paused_standby_assignment_waits_for_a_full_open_before_fencing() {
+        use super::super::drive::probe::{Evidence, Role, Schedule};
+        use super::super::executor::DeviceKind;
+        let mut case = Case::new();
+        case.coordinator.set_scope("@drive/ACQ/D".into(), false);
+        let p = Arc::new(Schedule::default());
+        case.coordinator
+            .permission
+            .device_probe
+            .set(p.clone())
+            .unwrap();
+        let now = Instant::now();
+        p.update(
+            Some(Role::Standby(42)),
+            Some(true),
+            case.coordinator.cfg.validity,
+            now,
+        );
+        p.begin_probe();
+        p.checked(Evidence::Full);
+        assert!(p.defer(now, DeviceKind::Drive));
+        // The old owner disappeared first. Its absence already removed
+        // the standby hint before the assignment reached this node.
+        p.update(None, None, case.coordinator.cfg.validity, now);
+        assert!(!p.begin_probe());
+        case.control
+            .apply(43, &Command::Takeover { node: 2, term: 1 });
+        case.control.executor_instance = 1;
+        assert!(case.coordinator.permission.renew(
+            43,
+            Phase::Fencing,
+            now + Duration::from_secs(5)
+        ));
+        case.tick();
+        assert!(!case.coordinator.started);
+        assert!(
+            !p.checked(Evidence::Full),
+            "pre-assignment open released standby"
+        );
+        case.tick();
+        assert!(!case.coordinator.started);
+        assert!(!p.begin_probe());
+        p.checked(Evidence::Limited);
+        case.tick();
+        assert!(!case.coordinator.started);
+        assert!(!p.begin_probe());
+        p.checked(Evidence::Full);
+        case.tick();
+        assert!(
+            case.requests
+                .try_iter()
+                .any(|r| matches!(r, ExecRequest::Takeover { round: 43 }))
+        );
+    }
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn paused_standby_cannot_renew_its_candidate_or_follow_a_dead_owner() {
+        use super::super::drive::probe::{Evidence, Role, Schedule};
+        use super::super::executor::DeviceKind;
+        let mut case = Case::new();
+        let c = &mut case.coordinator;
+        c.up = 2;
+        let ctl = &mut case.control;
+        ctl.device_activity.as_mut().unwrap().busy = true;
+        let p = Arc::new(Schedule::default());
+        c.permission.device_probe.set(p.clone()).unwrap();
+        let now = Instant::now();
+        let role = Some(Role::Standby(42));
+        p.update(role, Some(true), c.cfg.validity, now);
+        p.begin_probe();
+        p.checked(Evidence::Full);
+        assert!(p.defer(now, DeviceKind::Drive));
+        c.capabilities.get_mut(&2).unwrap().2 = now - c.cfg.validity * 3;
+        assert!(!c.placement_candidate(ctl, 2, now));
+        assert_eq!(
+            c.drive_probe_observation(ctl, now),
+            Some((role.unwrap(), Some(true)))
+        );
+        assert!(!c.placement_candidate(ctl, 2, now));
+        ctl.device_activity.as_mut().unwrap().busy = false;
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
+        ctl.device_activity.as_mut().unwrap().busy = true;
+        ctl.candidates.get_mut(&1).unwrap().eligible = false;
+        assert_eq!(c.drive_probe_observation(ctl, now), None);
+        ctl.candidates.get_mut(&1).unwrap().eligible = true;
+        assert_eq!(
+            c.drive_probe_observation(ctl, now + c.cfg.validity * 2),
+            None
+        );
     }
 
     #[cfg(feature = "fdb")]

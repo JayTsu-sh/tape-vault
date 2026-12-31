@@ -20,6 +20,18 @@ impl TapePoll {
             pending: None,
         }
     }
+
+    fn start_if_due(&mut self, idle: impl FnOnce() -> bool) -> bool {
+        let now = Instant::now();
+        // A request can arrive while recall, spooling or maintenance
+        // runs after the idle timeout. Yield before acquiring the busy
+        // claim. A consumed TapeAlert still needs its original retry.
+        if now < self.due || (self.pending.is_none() && !idle()) {
+            return false;
+        }
+        self.due = now + INTERVAL;
+        true
+    }
 }
 
 impl Worker {
@@ -27,6 +39,7 @@ impl Worker {
         &self,
         active: &mut ActiveDrive,
         permit: &Permission,
+        idle: impl FnOnce() -> bool,
     ) -> Result<()> {
         let poll = &mut active.tape_poll;
         if let Some((owner, _, _)) = &poll.pending
@@ -37,10 +50,9 @@ impl Worker {
         let Some(owner) = active.owner.as_ref() else {
             return Ok(());
         };
-        if Instant::now() < poll.due {
+        if !poll.start_if_due(idle) {
             return Ok(());
         }
-        poll.due = Instant::now() + INTERVAL;
         let control = &self.control;
         let _activity = permit.begin_device_activity(owner.claim.round)?;
         let authorize = || {
@@ -244,4 +256,57 @@ impl Worker {
             );
         }
     }
+}
+
+#[test]
+fn queued_foreground_defers_new_tape_sample_without_losing_order_or_deadline() {
+    let (tx, rx) = mpsc::channel();
+    let mut poll = TapePoll::new();
+    let due = poll.due;
+    let mut deferred = None;
+    for round in [1, 2] {
+        tx.send(ExecRequest::Takeover { round }).unwrap();
+    }
+    for _ in 0..2 {
+        assert!(!poll.start_if_due(|| background_queue_idle(&rx, &mut deferred)));
+        assert_eq!(poll.due, due);
+    }
+    assert!(matches!(
+        deferred.take(),
+        Some(ExecRequest::Takeover { round: 1 })
+    ));
+    assert!(!poll.start_if_due(|| background_queue_idle(&rx, &mut deferred)));
+    assert!(matches!(
+        deferred.take(),
+        Some(ExecRequest::Takeover { round: 2 })
+    ));
+    assert!(poll.start_if_due(|| background_queue_idle(&rx, &mut deferred)));
+    assert!(!poll.start_if_due(|| panic!("未到期不应检查队列")));
+    drop(tx);
+    let mut closing = TapePoll::new();
+    assert!(!closing.start_if_due(|| background_queue_idle(&rx, &mut deferred)));
+}
+
+#[test]
+fn consumed_tape_alert_keeps_its_persistence_retry() {
+    let mut poll = TapePoll::new();
+    poll.pending = Some((
+        DriveReadOwner {
+            drive: "TD8".into(),
+            claim: crate::managed_catalog::DeviceClaim { node: 1, round: 11 },
+            volume: uuid::Uuid::new_v4(),
+        },
+        "T00001L8".into(),
+        TapeMonitorSample {
+            drive_serial: "TD8".into(),
+            observed_at: "2026-12-30T00:00:00Z".into(),
+            write_protected: None,
+            data: None,
+            index: None,
+            alerts: Some(vec![1]),
+            errors: vec![],
+        },
+    ));
+    assert!(poll.start_if_due(|| panic!("持久化已读取的告警不应再申请采样")));
+    assert_eq!(poll.pending.unwrap().2.alerts, Some(vec![1]));
 }
