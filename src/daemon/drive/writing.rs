@@ -4840,6 +4840,28 @@ pub(crate) async fn fixture_paged_worker_cohort(
                         robot(),
                     )
                 };
+                let waiting_on_drive = |claim| {
+                    catalog.changer_waits_for_drive(
+                        &serial,
+                        route,
+                        claim,
+                        Duration::from_millis(250),
+                    )
+                };
+                assert!(waiting_on_drive(changer).await.unwrap());
+                assert!(
+                    !waiting_on_drive(DeviceClaim { node: 1, ..changer })
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !waiting_on_drive(DeviceClaim {
+                        round: changer.round + 1,
+                        ..changer
+                    })
+                    .await
+                    .unwrap()
+                );
                 let waiting = Box::pin(poll()).await.unwrap();
                 assert!(waiting.contains(&opcode::PERSISTENT_RESERVE_IN));
                 assert!(
@@ -4867,6 +4889,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                     .await
                     .unwrap()
                     .unwrap();
+                assert!(!waiting_on_drive(changer).await.unwrap());
                 assert!(pending.settled);
                 assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
                 assert_eq!(

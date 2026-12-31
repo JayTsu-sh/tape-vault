@@ -3,6 +3,8 @@
 use super::*;
 use crate::daemon::discovery::DriveProbeKind;
 use crate::daemon::executor::DeviceKind;
+use crate::daemon::permission::DeviceActivityState;
+use crate::managed_catalog::DeviceClaim;
 use crate::scsi::cdb::opcode::{READ_6, READ_POSITION, WRITE_6, WRITE_ATTRIBUTE};
 use crate::scsi::device::ScsiResult;
 
@@ -25,6 +27,16 @@ pub(in crate::daemon) enum Evidence {
 #[derive(Default, Debug)]
 pub(in crate::daemon) struct Schedule(Mutex<State>);
 
+// A fresh idle report and a full open are prerequisites for asking FDB.
+// The reply applies to one interval only. Nothing is published to Raft.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum DriveWait {
+    #[default]
+    Inactive,
+    MayCheck,
+    Confirmed,
+}
+
 #[derive(Default, Debug)]
 struct State {
     role: Option<Role>,
@@ -39,9 +51,20 @@ struct State {
     last_check: Option<(Instant, u64)>,
     opening_epoch: u64,
     owner_limit: Duration,
+    idle_changer: Option<DeviceActivityState>,
+    drive_wait: DriveWait,
+    next_lookup: Option<Instant>,
 }
 
 impl State {
+    fn within_wait_window(&self, at: Instant, now: Instant) -> bool {
+        !self.urgent
+            && now.saturating_duration_since(at) < self.limit
+            && self
+                .last_tick
+                .is_some_and(|t| now.saturating_duration_since(t) < self.limit)
+    }
+
     fn maximum_delay(&self, device: DeviceKind) -> Duration {
         if device == DeviceKind::Changer {
             self.owner_limit.min(Duration::from_secs(2))
@@ -52,6 +75,7 @@ impl State {
 }
 
 impl Schedule {
+    #[cfg(test)]
     pub(in crate::daemon) fn update(
         &self,
         role: Option<Role>,
@@ -59,7 +83,32 @@ impl Schedule {
         validity: Duration,
         now: Instant,
     ) {
+        self.update_scoped(role, busy, validity, now, None);
+    }
+
+    pub(in crate::daemon) fn update_scoped(
+        &self,
+        role: Option<Role>,
+        busy: Option<bool>,
+        validity: Duration,
+        now: Instant,
+        changer: Option<&DeviceActivityState>,
+    ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = changer.filter(|a| {
+            !a.busy
+                && busy == Some(false)
+                && matches!(role, Some(Role::Serving(r) | Role::Standby(r)) if r == a.round)
+        });
+        if state.idle_changer.as_ref() != idle
+            || state.role != role
+            || state
+                .last_tick
+                .is_none_or(|at| now.saturating_duration_since(at) >= state.limit)
+        {
+            state.drive_wait = DriveWait::Inactive;
+            state.idle_changer = idle.cloned();
+        }
         if state.role != role {
             state.role = role;
             state.last_data = None;
@@ -77,6 +126,8 @@ impl Schedule {
     /// owner left, when the scheduling role was already unknown.
     pub(in crate::daemon) fn assignment_changed(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.drive_wait = DriveWait::Inactive;
+        state.idle_changer = None;
         state.role = None;
         state.busy = None;
         state.last_data = None;
@@ -151,6 +202,8 @@ impl Schedule {
         } else if device == DeviceKind::Drive {
             // A quiet FDB-only poll must not restart the idle timer.
             Self::poll_interval(&state, now)
+        } else if state.drive_wait == DriveWait::Confirmed && !state.urgent {
+            state.limit
         } else {
             Duration::from_millis(250)
         };
@@ -161,7 +214,7 @@ impl Schedule {
     pub(in crate::daemon) fn defer(&self, now: Instant, device: DeviceKind) -> bool {
         let current = crate::daemon::discovery::sg_probe_epoch();
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !Self::busy_is_current(&state) {
+        if state.drive_wait == DriveWait::Inactive && !Self::busy_is_current(&state) {
             return false;
         }
         let Some((at, epoch)) = state.last_check else {
@@ -169,6 +222,11 @@ impl Schedule {
         };
         if current != Some(epoch) || epoch != crate::daemon::discovery::sg_disruption() {
             state.urgent = true;
+            return false;
+        }
+        // A pending idle delay uses the very same SG snapshot as a busy
+        // delay. Invalidate it before either branch can skip an open.
+        if !Self::busy_is_current(&state) {
             return false;
         }
         match state.role {
@@ -182,6 +240,60 @@ impl Schedule {
             }
             None => false,
         }
+    }
+
+    // Keep idle polling bounded by validity/4 and one second. Use the
+    // timestamp of the actual full open, never the end of the FDB read.
+    pub(in crate::daemon) fn defer_drive_wait(
+        &self,
+        now: Instant,
+        lookup: impl FnOnce(DeviceClaim) -> bool,
+    ) -> bool {
+        let (activity, at, epoch) = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (Some(idle), Some((at, epoch))) = (s.idle_changer.clone(), s.last_check) else {
+                return false;
+            };
+            if !s.within_wait_window(at, now) {
+                return false;
+            }
+            match s.drive_wait {
+                DriveWait::Inactive => return false,
+                DriveWait::Confirmed => return true,
+                DriveWait::MayCheck => {}
+            }
+            if s.next_lookup.is_some_and(|t| now < t) {
+                return false;
+            }
+            s.next_lookup = Some(now + SLOW);
+            (idle, at, epoch)
+        };
+        let Ok(node) = u8::try_from(activity.node) else {
+            return false;
+        };
+        if !lookup(DeviceClaim {
+            node,
+            round: activity.round,
+        }) {
+            return false;
+        }
+        let current = crate::daemon::discovery::sg_probe_epoch();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now().max(now);
+        if !s.within_wait_window(at, now)
+            || s.drive_wait != DriveWait::MayCheck
+            || s.idle_changer.as_ref() != Some(&activity)
+            || s.last_check != Some((at, epoch))
+            || current != Some(epoch)
+            || epoch != crate::daemon::discovery::sg_disruption()
+        {
+            return false;
+        }
+        s.drive_wait = DriveWait::Confirmed;
+        if let Some(Role::Standby(round)) = s.role {
+            s.standby_wait = Some(round);
+        }
+        true
     }
 
     // Accept a positive report and clear the standby interlock in one
@@ -208,6 +320,9 @@ impl Schedule {
         state.last_check = Some((Instant::now(), state.opening_epoch));
         if evidence == Evidence::Full {
             state.standby_wait = None;
+            if state.idle_changer.is_some() {
+                state.drive_wait = DriveWait::MayCheck;
+            }
         }
         true
     }
@@ -256,6 +371,7 @@ impl Schedule {
         // Clear before open, so a racing error during the probe is retained.
         let busy = Self::busy_is_current(&state) && state.standby_wait.is_none();
         state.last_check = None;
+        state.drive_wait = DriveWait::Inactive;
         state.opening_epoch = crate::daemon::discovery::sg_disruption();
         state.urgent = false;
         busy
@@ -499,6 +615,94 @@ mod tests {
             assert!(!s.ready_to_fence());
             s.begin_probe();
             s.checked(Evidence::Full);
+            assert!(s.ready_to_fence());
+        }
+    }
+
+    #[test]
+    fn changer_wait_only_spaces_real_opens_with_fresh_idle_and_fdb() {
+        use crate::daemon::permission::DeviceActivityState;
+        for role in [Role::Standby(42), Role::Serving(42)] {
+            let s = Schedule::default();
+            let validity = Duration::from_secs(6);
+            let activity = DeviceActivityState {
+                node: 1,
+                instance: 3,
+                round: 42,
+                sequence: 2,
+                busy: false,
+            };
+            let update = |a: &DeviceActivityState| {
+                s.update_scoped(Some(role), Some(a.busy), validity, Instant::now(), Some(a))
+            };
+            update(&activity);
+            assert!(!s.defer_drive_wait(Instant::now(), |_| panic!("startup")));
+            s.begin_probe();
+            assert!(s.checked(Evidence::Full));
+            let at = s.0.lock().unwrap().last_check.unwrap().0;
+            let poll = Duration::from_millis(250);
+            assert!(s.defer_drive_wait(at + poll, |owner| {
+                assert_eq!(owner.node, 1);
+                assert_eq!(owner.round, 42);
+                true
+            }));
+            assert!(s.defer_drive_wait(at + 2 * poll, |_| panic!("no repeat FDB within a check")));
+            assert_eq!(
+                s.sleep_budget(at + 3 * poll, poll, DeviceKind::Changer),
+                poll
+            );
+            assert!(!s.defer_drive_wait(at + SLOW, |_| panic!("deadline")));
+            assert_eq!(s.ready_to_fence(), matches!(role, Role::Serving(_)));
+            update(&DeviceActivityState {
+                sequence: 4,
+                ..activity
+            });
+            assert!(!s.defer_drive_wait(at + 3 * poll, |_| panic!("another idle interval")));
+            s.begin_probe();
+            assert!(s.checked(Evidence::Full));
+            assert!(s.ready_to_fence());
+        }
+    }
+
+    #[test]
+    fn changer_wait_cannot_outlive_a_fault_or_an_interrupted_lookup() {
+        use crate::daemon::permission::DeviceActivityState;
+        let activity = DeviceActivityState {
+            node: 1,
+            instance: 3,
+            round: 42,
+            sequence: 2,
+            busy: false,
+        };
+        for reason in 0..5 {
+            let s = Schedule::default();
+            let role = Some(Role::Standby(42));
+            let set_idle = |a: &DeviceActivityState| {
+                s.update_scoped(
+                    role,
+                    Some(false),
+                    Duration::from_secs(6),
+                    Instant::now(),
+                    Some(a),
+                )
+            };
+            set_idle(&activity);
+            s.begin_probe();
+            assert!(s.checked(Evidence::Full));
+            assert!(!s.defer_drive_wait(Instant::now(), |_| {
+                match reason {
+                    0 => return false,
+                    1 => s.expedite(),
+                    2 => s.assignment_changed(),
+                    3 => set_idle(&DeviceActivityState {
+                        sequence: 4,
+                        ..activity
+                    }),
+                    _ => s.update(role, None, Duration::from_secs(6), Instant::now()),
+                }
+                true
+            }));
+            assert!(!s.defer_drive_wait(Instant::now(), |_| panic!("retry during stale interval")));
             assert!(s.ready_to_fence());
         }
     }

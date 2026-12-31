@@ -1485,7 +1485,21 @@ impl Worker {
                     let mut last_placement = None;
                     while !stop.load(Ordering::Acquire) {
                         if recheck.requires_check()
-                            || !schedule.defer(Instant::now(), DeviceKind::Changer)
+                            || (!schedule.defer(Instant::now(), DeviceKind::Changer)
+                                && !schedule.defer_drive_wait(Instant::now(), |owner| {
+                                    let start = Instant::now();
+                                    let budget = Duration::from_millis(50);
+                                    futures_executor::block_on(
+                                        control.catalog.changer_waits_for_drive(
+                                            &control.serial,
+                                            control.route,
+                                            owner,
+                                            budget,
+                                        ),
+                                    )
+                                    .unwrap_or(false)
+                                        && start.elapsed() < budget
+                                }))
                         {
                             schedule.begin_probe();
                             let observation = recheck.observe(

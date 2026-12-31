@@ -70,8 +70,16 @@ fn only_pending_drive_home_can_wait_without_inventory() {
     job.adopting = false;
     let mut wait = |value: &Value| {
         job.execution = Some(MoveExecution::parse(value.clone(), &job.request).unwrap());
-        job.drive_preflight()
-            .is_some_and(|check| check.nominated.is_none())
+        let expected = job
+            .drive_preflight()
+            .is_some_and(|check| check.nominated.is_none());
+        let mut task = json!({"status":"running","request":job.request.value(),"owner_epoch":41,
+            "execution":value});
+        assert_eq!(waiting_for_drive(&task, 41).unwrap().is_some(), expected);
+        assert!(!waiting_for_drive(&task, 42).unwrap().is_some());
+        task["status"] = json!("succeeded");
+        assert!(!waiting_for_drive(&task, 41).unwrap().is_some());
+        expected
     };
     assert!(wait(&execution), "drive is closing its indexes");
     execution["cancel_requested"] = json!(true);

@@ -159,6 +159,51 @@ fn matching_checkpoint(
     Ok(intent.command == Some(command) && moving_intent(task, prior)? == Some(intent))
 }
 
+// This hint is weaker than a MOVE intent. The original changer still
+// polls the task, checks PR, and samples both endpoints before dispatch.
+fn waiting_for_drive(task: &Value, round: u64) -> Result<Option<ManagementRequest>> {
+    if task["request"]["change"]["kind"] != "media-move"
+        || task["request"]["change"]["destination"] != "homeslot"
+        || task["owner_epoch"] != round
+        || task["status"] != "running"
+    {
+        return Ok(None);
+    }
+    let request = ManagementRequest::parse(task["request"].clone())?;
+    let execution = MoveExecution::parse(task["execution"].clone(), &request)?;
+    Ok(execution
+        .drive_preflight(false)
+        .is_some_and(|check| check.nominated.is_none())
+        .then_some(request))
+}
+
+impl ManagedCatalog {
+    /// Read only the current gate and its one task, never the move queue.
+    pub(crate) async fn changer_waits_for_drive(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: DeviceClaim,
+        budget: std::time::Duration,
+    ) -> Result<bool> {
+        let tr = self.db.create_trx()?;
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(
+            budget.as_millis().clamp(1, 250) as i32,
+        ))?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let Some(task) = pending_at(&tr, ns, serial).await? else {
+            return Ok(false);
+        };
+        let Some(request) = waiting_for_drive(&task, owner.round)? else {
+            return Ok(false);
+        };
+        Ok(ready_changer_at(&tr, ns, serial).await? == Some(owner)
+            && shared_ie::drive_return_binding_at(&tr, serial, &request)
+                .await?
+                .is_none())
+    }
+}
+
 pub(in crate::managed_catalog) async fn pending_probe_intent(
     tr: &Transaction,
     ns: Uuid,
@@ -907,22 +952,27 @@ impl ChangerMove {
         if self.drive_return.is_some() {
             return None; // shared I/E has its own authorization and samples
         }
-        let e = self.execution.as_ref()?;
-        let nominated = e.unload_check_command();
+        self.execution.as_ref()?.drive_preflight(self.adopting)
+    }
+}
+
+impl MoveExecution {
+    fn drive_preflight(&self, adopting: bool) -> Option<DrivePreflight<'_>> {
+        let nominated = self.unload_check_command();
         let eligible = if nominated.is_some() {
-            e.phase == MovePhase::Prepared
+            self.phase == MovePhase::Prepared
         } else {
-            !self.adopting
-                && e.plan.source.kind == MoveLocationKind::Drive
-                && e.plan.destination.kind == MoveLocationKind::Storage
-                && matches!(e.phase, MovePhase::Prepared | MovePhase::Unloading)
-                && !e.unload_settled()
-                && !e.stopping_preflight()
-                && e.error.is_none()
-                && e.unload_rejection.is_none()
+            !adopting
+                && self.plan.source.kind == MoveLocationKind::Drive
+                && self.plan.destination.kind == MoveLocationKind::Storage
+                && matches!(self.phase, MovePhase::Prepared | MovePhase::Unloading)
+                && !self.unload_settled()
+                && !self.stopping_preflight()
+                && self.error.is_none()
+                && self.unload_rejection.is_none()
         };
         eligible.then_some(DrivePreflight {
-            plan: &e.plan,
+            plan: &self.plan,
             nominated,
         })
     }
