@@ -66,6 +66,26 @@ pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
 }
 
 type OpenDrive = dyn Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync;
+
+/// Check the actor mailbox immediately before optional work. Leave the
+/// first arrival in the existing slot for the next dispatch turn.
+fn background_queue_idle(
+    requests: &mpsc::Receiver<ExecRequest>,
+    deferred: &mut Option<ExecRequest>,
+) -> bool {
+    if deferred.is_some() {
+        return false;
+    }
+    match requests.try_recv() {
+        Ok(request) => {
+            *deferred = Some(request);
+            false
+        }
+        Err(mpsc::TryRecvError::Empty) => true,
+        Err(mpsc::TryRecvError::Disconnected) => false,
+    }
+}
+
 const RELEASE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 已配置驱动器的请求入口和运行状态。
@@ -130,6 +150,21 @@ pub fn spawn_drive_actor_with_handle(
     options: DriveActorOptions,
     open: impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
 ) -> Result<(LibraryRuntime, DriveHandle, std::thread::JoinHandle<()>)> {
+    spawn_drive_actor_with_probe(control, drive, node, files, events, options, (None, open))
+}
+
+pub(super) fn spawn_drive_actor_with_probe(
+    control: DeviceCatalog,
+    drive: String,
+    node: u8,
+    files: Arc<FileService>,
+    events: mpsc::Sender<NodeInput>,
+    options: DriveActorOptions,
+    (periodic, open): (
+        Option<super::discovery::PeriodicDriveProbe>,
+        impl Fn() -> Result<Box<dyn ScsiTransport + Send>> + Send + Sync + 'static,
+    ),
+) -> Result<(LibraryRuntime, DriveHandle, std::thread::JoinHandle<()>)> {
     let scope = scope(&control.serial, &drive)?;
     let scoped = scoped_sender(scope.clone(), events)?;
     let (exec, requests) = mpsc::channel();
@@ -171,8 +206,9 @@ pub fn spawn_drive_actor_with_handle(
                 writable: options.writable,
                 shared_ie: options.shared_ie,
             }
-            .run(
+            .run_with_probe(
                 Arc::new(open),
+                periodic,
                 requests,
                 ready,
                 #[cfg(test)]
@@ -1276,16 +1312,8 @@ impl Worker {
             }
             active.rejection_check = Instant::now() + Duration::from_secs(3);
         }
-        let _activity = if matches!(
-            recall.phase,
-            RecallPhase::Moved { .. } | RecallPhase::Threading { .. }
-        ) || matches!(recall.phase, RecallPhase::Offered { .. })
-            && plan.eviction.is_some()
-        {
-            Some(permit.begin_device_activity(active.claim.round)?)
-        } else {
-            None
-        };
+        // Even an empty offer and an unthreading check issue PR and TUR.
+        let _activity = permit.begin_device_activity(active.claim.round)?;
         reservation::verify_holder(&active.device, active.claim.reservation())?;
         match &recall.phase {
             RecallPhase::Offered { .. } if plan.eviction.is_some() => {
@@ -1375,7 +1403,6 @@ impl Worker {
                     identity: old.media_identity,
                     volume: old.volume,
                 });
-                let _activity = permit.begin_device_activity(active.claim.round)?;
                 verify_identity(&active.device, mount)?;
                 TapeDrive::new(&active.device).test_unit_ready_once()?;
                 if read_label_only(&active.device)?.volume_uuid != old.volume {
@@ -1503,9 +1530,21 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(test)]
     fn run(
         self,
         open: Arc<OpenDrive>,
+        requests: mpsc::Receiver<ExecRequest>,
+        ready: mpsc::Sender<std::io::Result<()>>,
+        #[cfg(test)] initial: Option<(Arc<Permission>, ActiveDrive)>,
+    ) {
+        self.run_with_probe(open, None, requests, ready, initial)
+    }
+
+    fn run_with_probe(
+        self,
+        open: Arc<OpenDrive>,
+        mut periodic: Option<super::discovery::PeriodicDriveProbe>,
         requests: mpsc::Receiver<ExecRequest>,
         ready: mpsc::Sender<std::io::Result<()>>,
         #[cfg(test)] initial: Option<(Arc<Permission>, ActiveDrive)>,
@@ -1530,7 +1569,7 @@ impl Worker {
                 let drive = self.drive.clone();
                 let node = self.node;
                 move |stop| {
-                    let eligible_open = move || {
+                    let allowed = move || {
                         if !futures_executor::block_on(control.catalog.drive_path_write_eligible(
                             &control.serial,
                             control.route,
@@ -1541,9 +1580,13 @@ impl Worker {
                         {
                             return Err(unavailable("驱动器或当前节点路径处于写入故障隔离状态"));
                         }
-                        open()
+                        Ok(())
                     };
-                    schedule.run(&stop, &eligible_open, &events)
+                    let eligible_open = move |busy| match periodic.as_mut() {
+                        Some(probe) => probe(busy),
+                        None => open().map(|_| super::discovery::DriveProbeKind::Full),
+                    };
+                    schedule.run(&stop, allowed, eligible_open, &events)
                 }
             });
         let probe = match probe {
@@ -1747,17 +1790,7 @@ impl Worker {
                             && permit.allows(drive.claim.round, Phase::Serving)
                             && let Err(error) = runtime.block_on(Box::pin(
                                 self.checkpoint_ip_maintenance_if_due(drive, permit, false, || {
-                                    if deferred.is_some() {
-                                        return false;
-                                    }
-                                    match requests.try_recv() {
-                                        Ok(request) => {
-                                            deferred = Some(request);
-                                            false
-                                        }
-                                        Err(mpsc::TryRecvError::Empty) => true,
-                                        Err(mpsc::TryRecvError::Disconnected) => false,
-                                    }
+                                    background_queue_idle(&requests, &mut deferred)
                                 }),
                             ))
                         {
@@ -1838,7 +1871,9 @@ impl Worker {
                     if let Some((drive, permit)) = active.as_mut().zip(permission.as_deref())
                         && !drive.ordinary_io_blocked()
                         && permit.allows(drive.claim.round, Phase::Serving)
-                        && let Err(error) = runtime.block_on(self.poll_tape(drive, permit))
+                        && let Err(error) = runtime.block_on(self.poll_tape(drive, permit, || {
+                            background_queue_idle(&requests, &mut deferred)
+                        }))
                     {
                         log::debug!("驱动器 {} 磁带监控待核验：{error}", self.drive);
                     }
@@ -1847,7 +1882,7 @@ impl Worker {
             };
             match request {
                 ExecRequest::AttachPermission { permission: permit } if permission.is_none() => {
-                    let _ = permit.drive_probe.set(schedule.clone());
+                    let _ = permit.device_probe.set(schedule.clone());
                     self.files.set_permission(permit.clone());
                     permission = Some(permit);
                 }
