@@ -43,6 +43,15 @@ def polled_unload(writer_epoch=None):
     return trace
 
 
+def planned_return():
+    trace = polled_unload()
+    trace[2]["response"]["execution"]["plan"] = dict(
+        barcode="vol", home_address=1007, source=dict(kind="drive", address=1, drive_serial="disk"),
+        destination=dict(kind="storage", address=1007, drive_serial=None),
+        map=dict(storage_start=1001, storage_count=8, dt_start=1, dt_count=2))
+    return trace
+
+
 def full_pair():
     dp = [cmd(-.5, locate(1), "forced_dp", ms="250"),
           cmd(-.25, LEADING_MARK, "forced_dp", ms="250"),
@@ -118,6 +127,60 @@ class ReturnTiming(unittest.TestCase):
                 del event["response"]["execution"]["unload"][field]
             self.assertIsNone(report.measure("B-write", trace, tail())["unload_role"])
 
+    def test_execution_plan_matches_original_drive_volume_and_home(self):
+        trace = planned_return()
+        plan = trace[2]["response"]["execution"]["plan"]
+        self.assertTrue(report.measure("B-read", trace, tail())["unload_settled"])
+        for invalid in (dict(source=dict(plan["source"], address=2)),
+                        dict(source=dict(plan["source"], address=True)),
+                        dict(source=dict(plan["source"], drive_serial=None)),
+                        dict(source=dict(plan["source"], kind="storage")),
+                        dict(destination=dict(plan["destination"], address=1008)),
+                        dict(destination=dict(plan["destination"], kind="drive")),
+                        dict(home_address=1008), dict(volume="other"), dict(barcode="other")):
+            trace[2]["response"]["execution"]["plan"] = dict(plan, **invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                report.measure("B-read", trace, tail())
+        trace[2]["response"]["execution"]["plan"] = plan
+        trace[3]["response"]["execution"]["plan"] = dict(plan, source=dict(plan["source"], drive_serial="other"))
+        with self.assertRaises(ValueError):
+            report.measure("B-read", trace, tail())
+
+    def test_receipt_cannot_name_a_different_move_unload_or_volume(self):
+        trace = planned_return()
+        receipt = trace[-2]["response"]["result"]
+        receipt.update(move_command="original-move", unload_command="original-unload", volume="v")
+        self.assertTrue(report.measure("B-read", trace, tail())["unload_settled"])
+        for field in ("move_command", "unload_command", "volume"):
+            trace[-2]["response"]["result"] = dict(receipt, **{field: "other"})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report.measure("B-read", trace, tail())
+
+    def test_endpoint_locations_match_drive_and_actual_slot_in_original_map(self):
+        trace = planned_return()
+        start, finish = (trace[i]["response"]["tape"] for i in (0, -1))
+        start.update(location_kind="drive", location=dict(address=1, barcode="vol", element_type=4, home_slot=None))
+        finish.update(location_kind="homeslot", location=dict(address=1007, barcode="vol", element_type=2, home_slot=7))
+        self.assertTrue(report.measure("B-read", trace, tail())["unload_settled"])
+        for tape, wrong_kind, slot in ((start, "homeslot", 7), (finish, "drive", 8)):
+            for obj, field, bad in ((tape, "location_kind", wrong_kind), (tape["location"], "barcode", "other"),
+                                    (tape["location"], "address", 2), (tape["location"], "element_type", 3),
+                                    (tape["location"], "home_slot", slot)):
+                saved, obj[field] = obj[field], bad
+                with self.subTest(field=field, kind=wrong_kind), self.assertRaises(ValueError):
+                    report.measure("B-read", trace, tail())
+                obj[field] = saved
+        elements = trace[2]["response"]["execution"]["plan"]["map"]
+        elements["storage_count"] = 6
+        with self.assertRaises(ValueError):
+            report.measure("B-read", trace, tail())
+        for field in ("from", "address"):
+            trace = events()
+            owner = trace[-2]["response"]["result"] if field == "from" else trace[0]["response"]["tape"]
+            owner[field] = True
+            with self.assertRaises(ValueError):
+                report.measure("B-read", trace, tail())
+
     def test_settled_unload_cannot_precede_the_device_completion(self):
         stages = dict(all=dict(total=2, s=10.25), unload=dict(total=2, s=4.25))
         capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
@@ -131,14 +194,27 @@ class ReturnTiming(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.measure("B-read", wrong, tail(), capture)
 
+    def test_unsettled_poll_started_after_move_contradicts_the_trace(self):
+        stages = dict(all=dict(total=2, s=10.25), unload=dict(total=2, s=4.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        trace = polled_unload()
+        trace[4]["response"] = trace[3]["response"]
+        trace[4]["start_ns"] = 7_900_000_000  # 请求在 MOVE 之前，响应在其之后。
+        self.assertIsNone(report.measure("B-read", trace, tail(), capture)["unload_settled"])
+        trace[4]["start_ns"] = 8_100_000_000
+        with self.assertRaises(ValueError):
+            report.measure("B-read", trace, tail(), capture)
+
     def test_debt_scenarios_measure_only_final_pair_and_keep_maintenance_separate(self):
         for key in ('A1', 'A2', 'A3'):
             dp, ip = full_pair()
             work = ip if key == "A2" else dp + ip
-            rows = [cmd(-2, VCR, "dp")] + work + tail()
+            commit = [LEADING_MARK, bytes.fromhex("0a0000004000"), TRAILING_MARK, SYNC, VCR, *WRITE_VCI, *VCI]
+            rows = [cmd(-10+i, c, "dp") for i, c in enumerate(commit)] + work + tail()
             if key != "A2":
                 wrong = [dict(r) for r in rows]
-                wrong[2]['cdb_hex'], wrong[3]['cdb_hex'] = wrong[3]['cdb_hex'], wrong[2]['cdb_hex']
+                i = len(commit) + 1
+                wrong[i]['cdb_hex'], wrong[i+1]['cdb_hex'] = wrong[i+1]['cdb_hex'], wrong[i]['cdb_hex']
                 with self.assertRaises(ValueError):
                     report.measure(key, events(), wrong)
             result = report.measure(key, events(), rows)
@@ -189,6 +265,11 @@ class ReturnTiming(unittest.TestCase):
         for first in (dp, [POSITION, *dp], dp[1:]):
             raw = admission + first + prepare + commit + pair + finish
             self.assertEqual(measure(raw)["index_writes"], 1)
+        for first in (dp[2:], [POSITION, dp[0], *dp[2:]], [POSITION, *dp[1:]]):
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                measure(admission + first + prepare + commit + pair + finish)
+        with self.assertRaises(ValueError):
+            measure(admission + [POSITION, *dp[:-1]] + prepare[1:] + commit + pair + finish)
         prefix = admission + dp + prepare
         for bad in (commit[1:], commit[:3] + commit[4:], commit[:7] + commit[8:],
                     commit[:9] + commit[-1:]):
@@ -197,6 +278,24 @@ class ReturnTiming(unittest.TestCase):
         for bad in (pair[1:], pair[:3] + pair[4:], pair + finish[:-1]):
             with self.assertRaises(ValueError):
                 measure(prefix + commit + bad + finish)
+
+    def test_periodic_commit_requires_ordered_marks_barrier_and_exact_vci_without_final_pr(self):
+        record = bytes.fromhex("0a0000004000")
+        raw = [LEADING_MARK, record, TRAILING_MARK, POSITION, SYNC, VCR, *WRITE_VCI, *VCI]
+        for phase, field in (("firstdp", "first_periodic"), ("dp", "periodic")):
+            def measure(sequence):
+                rows = [cmd(-20+i, c, phase) for i, c in enumerate(sequence)]
+                return report.measure("A2", events(), rows + full_pair()[1] + tail())[field]
+
+            self.assertIsNone(measure(raw)["dp_end"])
+            for invalid in (raw[:2] + [SYNC, POSITION, TRAILING_MARK] + raw[5:],
+                            raw[:6] + [b"\x8d" + bytes(15)] + raw[7:],
+                            raw[:-2] + list(reversed(VCI)), raw[:1] + [bytes.fromhex("0a0008000100")] + raw[2:]):
+                with self.subTest(phase=phase), self.assertRaises(ValueError):
+                    measure(invalid)
+            for omitted in (0, 1, 2, 4, 5, 6, 7, 8, 9):
+                with self.subTest(phase=phase, omitted=omitted), self.assertRaises(ValueError):
+                    measure(raw[:omitted] + raw[omitted+1:])
 
     def test_periodic_end_measures_both_dp_flushes_with_direct_vcr_on_either_side(self):
         def flush(phase, start, end):
@@ -212,10 +311,12 @@ class ReturnTiming(unittest.TestCase):
         for name, late in (("first_periodic", False), ("periodic", True)):
             self.assertEqual(data[name]["dp_end"], dict(vcr_after_position=late,
                              locate_s=0.12, from_vci_readback_s=4.0))
-        for broken in (second[:-1], second[:-2] + second[-1:], second[:11] + second[12:],
-                       second[1:], second[:2] + second[4:]):
+        for broken in (second[:-1], second[:-2] + second[-1:], second[:11] + second[12:]):
             self.assertIsNone(report.measure("A1", events(), broken + dp + ip + tail())
                               ["periodic"]["dp_end"])
+        for broken in (second[1:], second[:2] + second[4:], [second[5]]):
+            with self.assertRaises(ValueError):
+                report.measure("A1", events(), broken + dp + ip + tail())
 
         keys = cmd(-6, bytes.fromhex("5e000000000000040000"), "dp")
         holder = cmd(-5, bytes.fromhex("5e010000000000040000"), "dp")
@@ -646,13 +747,19 @@ class ReturnTiming(unittest.TestCase):
                       forced_dp=dict(total=len(dp), s=1.5), ip=dict(total=len(ip), s=5),
                       unload=dict(total=2, s=3.75))
         capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
-        self.assertIsNone(report.measure("A3", events(), rows, capture)["periodic"])
+        # 归槽前的独立定位可以早于 POST，首个写标记不能早于 POST。
+        trace = events()
+        trace[0]["elapsed_s"] = .1
+        trace[1]["start_ns"] = 125_000_000
+        self.assertIsNone(report.measure("A3", trace, rows, capture)["periodic"])
+        with self.assertRaises(ValueError):
+            report.measure("A3", events(), rows, capture)
         for broken in ([dict(rows[0], phase="forced_dp"), dict(rows[1], phase="dp")] + rows[2:],
                        [dict(rows[0], offset_s=".501")] + rows[1:],
                        [dict(rows[0], offset_s="NaN")] + rows[1:]):
             with self.assertRaises(ValueError):
-                report.measure("A3", events(), broken, capture)
+                report.measure("A3", trace, broken, capture)
         stages["forced_dp"]["s"] += .25
         stages["ip"]["s"] -= .25
         with self.assertRaises(ValueError):
-            report.measure("A3", events(), rows, capture)
+            report.measure("A3", trace, rows, capture)

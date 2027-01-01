@@ -6,11 +6,12 @@ import re
 import sys
 from uuid import UUID
 
+from tape_audit_cli import AuditError, diagnostic, json_lines, local_file
 from tape_unload_audit import (
     CHECK, FULL_STATUS, GOOD, LOAD, POLL_QUERIES, POSITION, RESTORE_MODE, TEST_READY,
     UNLOAD, VCR as SERVICE_VCR, captured_command, locate, parse_trace,
 )
-from tape_write_report import MIB, local_file
+from tape_write_report import MIB
 
 LOG = bytes.fromhex("4d005400000000100000")
 LOADS = bytes.fromhex("8c000000000000000003000010000000")
@@ -21,7 +22,7 @@ SAMPLE = (FULL_STATUS, LOG, LOADS, VENDOR, SAMPLE_VCR, LOG, FULL_STATUS)
 
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise AuditError(message)
 
 
 def number(raw):
@@ -106,7 +107,7 @@ def snapshot(responses):
     try:
         volume = UUID(vci[32:68].decode("ascii"))
     except ValueError as error:
-        raise ValueError("IP 卷 UUID 无效") from error
+        raise AuditError("IP 卷 UUID 无效") from error
     require(volume.int and str(volume).encode() == vci[32:68], "卷 UUID 无效")
     return Snapshot(drive, medium, power, vendor, serial, generation, vci, before)
 
@@ -171,8 +172,7 @@ def unique_fields(pairs):
 
 def cycle(address, files):
     capture, trace = files
-    rows = [json.loads(line, object_pairs_hook=unique_fields)
-            for line in local_file(capture, MIB).read_text().splitlines()]
+    rows = json_lines(capture, MIB, object_pairs_hook=unique_fields)
     require(len(rows) == 2*len(SAMPLE), "每次装载须采集两组完整数据")
     with local_file(trace, 128*MIB).open() as stream:
         commands = parse_trace(stream, address)
@@ -226,11 +226,8 @@ def main(args):
     try:
         first_cap, first_trace, second_cap, second_trace = map(Path, files)
         report = compare(address, (first_cap, first_trace), (second_cap, second_trace))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        print("无法读取本地采集文件，请检查路径、编码和 JSON 行。", file=sys.stderr)
-        return 2
-    except ValueError as error:
-        print(f"无法核对装载采样，{error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        print(f"无法核对装载采样，{diagnostic(error)}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2))
     return 2 if CHECK in report["load_status"] or any(report["label_read_checks"]) else 0

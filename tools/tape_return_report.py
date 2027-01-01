@@ -1,5 +1,4 @@
 """按原归槽任务复核归槽阶段耗时。输入为脱离设备的命令和客户端记录。"""
-import argparse
 import csv
 import json
 from dataclasses import dataclass
@@ -8,18 +7,18 @@ from collections import Counter
 from pathlib import Path
 from typing import Optional
 
+from tape_audit_cli import AuditError, AuditParser, diagnostic, json_lines, local_file
 from tape_unload_audit import (
     GOOD, UNLOAD, SYNC, VCI, VCR, CHECK, CDB_LENGTHS, WRITE_VCI, QUERIES, INDEX_READ,
     LEADING_MARK, TRAILING_MARK, DRIVE_INQUIRIES, locate, index_record,
     FULL_STATUS, TEST_READY, POLL_QUERIES, POSITION, MODE_DEVICE, filemark_status_matches,
-    fixed_home_moves,
+    checked_dp_window, fixed_home_moves,
 )
-from tape_write_report import local_file
 
 
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise AuditError(message)
 
 
 @dataclass(frozen=True)
@@ -31,13 +30,18 @@ class ClientWindow:
     operation: str
     unload_role: Optional[str]
     first_settled: Optional[Decimal]
+    last_unsettled_request: Optional[Decimal]
 
 
-def unload_evidence(tasks, scenario, volume):
+def unload_evidence(tasks, scenario, volume, result):
     """终态通常已删除 unload。只使用能绑定原卷和原命令的轮询证据。"""
     binding = {"volume": volume}
-    role = settled = None
-    for task, responded in tasks:
+    for field, key in (("move_command", "move"), ("unload_command", "command")):
+        if field in result:
+            require(isinstance(result[field], str) and result[field], "回执中的命令身份无效")
+            binding[key] = result[field]
+    role = settled = last_unsettled = None
+    for task, requested, responded in tasks:
         step = task.get("execution")
         if step is None:
             continue
@@ -69,7 +73,54 @@ def unload_evidence(tasks, scenario, volume):
                     "原退带结清状态回退或搬带早于结清")
             if bound and state and settled is None:
                 settled = responded
-    return role, settled
+            if not state:
+                last_unsettled = requested
+    return role, settled, last_unsettled
+
+
+def same_address(first, *others):
+    return type(first) is int and 0 <= first < 65536 and all(type(v) is int and v == first for v in others)
+
+
+def check_plan(plan, change, result):
+    source, destination = plan.get("source"), plan.get("destination")
+    require(plan.get("barcode") == change["barcode"]
+            and plan.get("volume", change["volume"]) == change["volume"]
+            and same_address(plan.get("home_address"), result["home_address"])
+            and isinstance(source, dict) and source.get("kind") == "drive"
+            and same_address(source.get("address"), result["from"])
+            and isinstance(destination, dict) and destination.get("kind") == "storage"
+            and same_address(destination.get("address"), result["to"])
+            and destination.get("drive_serial") is None,
+            "搬带计划与原卷、驱动器或归位槽不符")
+    if "drive_serial" in source:
+        require(isinstance(source["drive_serial"], str) and source["drive_serial"].strip(),
+                "原计划的驱动器身份无效")
+    if "map" in plan:
+        elements = plan["map"]
+        require(isinstance(elements, dict), "原计划的元素地址表无效")
+        for kind, address in (("dt", result["from"]), ("storage", result["to"])):
+            base, count = elements.get(kind + "_start"), elements.get(kind + "_count")
+            require(type(base) is int and type(count) is int
+                    and 0 <= base <= address < base + count <= 65536, "搬带地址超出原计划的元素范围")
+        # 库存槽号从 1 起算，不能直接拿它和 MOVE 元素地址比较。
+        return result["to"] - elements["storage_start"] + 1
+
+
+def check_location(tape, kind, slot=None):
+    require(tape.get("location_kind", kind) == kind, "库存位置类型与归槽方向不符")
+    if "location" not in tape:
+        return
+    location = tape["location"]
+    drive = kind == "drive"
+    require(isinstance(location, dict) and location.get("barcode") == tape["barcode"]
+            and same_address(location.get("address"), tape["address"])
+            and location.get("element_type") == (4 if drive else 2), "库存位置与原卷或元素地址不符")
+    home = location.get("home_slot")
+    if drive:
+        require(home is None, "归槽前原卷不在驱动器")
+    else:
+        require(type(home) is int and home > 0 and (slot is None or slot == home), "实际槽号与归位槽不符")
 
 
 def client(events, scenario):
@@ -97,6 +148,7 @@ def client(events, scenario):
     succeeded = None
     result = None
     observations = []
+    plan = None
     for event in tasks:
         at = Decimal(event["start_ns"] - first["start_ns"]) / 10**9
         if event["method"] == "POST":
@@ -110,8 +162,13 @@ def client(events, scenario):
                     and task.get("epoch", request["epoch"]) == request["epoch"],
                     "归槽身份不一致")
             require(task["status"] in ("queued", "running", "succeeded"), "归槽未完成")
+            step = task.get("execution")
+            if isinstance(step, dict) and "plan" in step:
+                require(isinstance(step["plan"], dict) and (plan is None or plan == step["plan"]),
+                        "原搬带计划无效或已改变")
+                plan = step["plan"]
             responded = at + Decimal(str(event["elapsed_s"]))
-            observations.append((task, responded))
+            observations.append((task, at, responded))
             if succeeded is not None:
                 require(task["status"] == "succeeded" and task["result"] == result,
                         "原任务成功后状态或回执变化")
@@ -121,11 +178,15 @@ def client(events, scenario):
     require(succeeded is not None, "原任务未完成")
     require(start["barcode"] == finish["barcode"] == change["barcode"] == result["barcode"]
             and start["volume_uuid"] == finish["volume_uuid"] == change["volume"]
-            and start["address"] == result["from"] != result["to"]
-            and finish["address"] == result["to"] == result["home_address"], "归位槽或磁带不符")
+            and result.get("volume", change["volume"]) == change["volume"]
+            and same_address(start["address"], result["from"]) and result["from"] != result["to"]
+            and same_address(finish["address"], result["to"], result["home_address"]), "归位槽或磁带不符")
+    slot = check_plan(plan, change, result) if plan is not None else None
+    check_location(start, "drive")
+    check_location(finish, "homeslot", slot)
     total = Decimal(previous - first["start_ns"]) / 10**9 + elapsed
-    role, settled = unload_evidence(observations, scenario, change["volume"])
-    return ClientWindow(total, submitted, succeeded, result, request["operation"], role, settled)
+    role, settled, pending = unload_evidence(observations, scenario, change["volume"], result)
+    return ClientWindow(total, submitted, succeeded, result, request["operation"], role, settled, pending)
 
 
 class Command:
@@ -204,6 +265,16 @@ def complete_final_pr(commands):
     return end < len(commands)
 
 
+def check_periodic_commit(raw):
+    """不依赖收尾计时，独立核对单记录 DP 提交和两区属性写回。"""
+    actions = [c for c in raw if c != POSITION]
+    writes = [c for c in actions if c[0] in (0x0a, 0x10, 0x8d)]
+    require(len(writes) == 6 and writes[0] == LEADING_MARK, "周期 DP 提交不完整或有多余写入")
+    start = actions.index(LEADING_MARK)
+    commit = [LEADING_MARK, index_record(writes[1]), TRAILING_MARK, SYNC, VCR, *WRITE_VCI, *VCI]
+    require(actions[start:start+len(commit)] == commit, "周期 DP 标记、索引、屏障或双分区属性核验顺序不符")
+
+
 def periodic_timing(commands):
     """分别计量双次下刷，只有完整的连续 DP 收尾可用于比较 VCR 顺序。"""
     summary = maintenance(commands)
@@ -212,14 +283,13 @@ def periodic_timing(commands):
     summary["dp_end"] = None
     lane = [c for c in commands if c.raw not in JOINT_PR]
     raw = [c.raw for c in lane]
-    if (summary["index_writes"] != 1 or not complete_final_pr(commands)
-            or raw.count(SYNC) != 1 or raw.count(VCR) != 2):
+    check_periodic_commit(raw)
+    if not complete_final_pr(commands) or raw.count(VCR) != 2:
         return summary
     start = raw.index(SYNC)
     if (start < 4 or raw[start-4] != LEADING_MARK or raw[start-3][0] != 0x0a
             or raw[start-2:start+7] != [TRAILING_MARK, POSITION, SYNC, VCR, *WRITE_VCI, POSITION, *VCI]):
         return summary
-    index_record(raw[start-3])
     end = raw[start+7:]
     late = end == [locate(1), POSITION, VCR]
     if late or end == [VCR, locate(1), POSITION]:
@@ -440,15 +510,15 @@ def check_ip_only(commands):
     admission = [TEST_READY, MODE_DEVICE, VCR, VCR, *VCI]
     start = len(admission)
     require(raw[:start] == admission, "A2 的 IP 覆盖或归槽准入核验不完整")
-    if raw[start] == POSITION:
-        start += 1
-    in_place = raw[start] == INDEX_READ
+    opening = next((c for c in lane[start:] if c.raw != POSITION), None)
+    require(opening is not None, "A2 缺少首次 DP 核验")
+    first, _ = checked_dp_window(lane, opening)
     seek = next((c for c in raw[start:] if c[:4] == locate(1, 4)[:4]), None)
     require(seek is not None, "A2 缺少本代 DP Full 定位")
     block = int.from_bytes(seek[4:12], "big")
     require(4 <= block <= 2**32-4, "A2 的 DP Full 起点不合法")
-    phase = commands[commands.index(lane[start]):]
-    fixed_home_moves(phase, block, in_place)
+    phase = commands[commands.index(first):]
+    fixed_home_moves(phase, block, opening.raw == INDEX_READ)
 
 
 def joint_timing(scenario, dp, ip, periodic):
@@ -619,7 +689,7 @@ def measure(scenario, events, rows, capture=None):
             if command.raw[0] == 0xa5:
                 moves.append(command)
         elif row["device"] != "TD8":
-            raise ValueError("存在未归属的前台设备命令")
+            raise AuditError("存在未归属的前台设备命令")
         elif row["phase"] == "firstdp":
             first_periodic.append(command)
         elif row["phase"] == "dp":
@@ -647,11 +717,18 @@ def measure(scenario, events, rows, capture=None):
         require(sum(counts.values()) == stages["all"]["total"] and all(
             counts[k] == v["total"] for k, v in stages.items() if k != "all"),
             "跟踪截断或阶段记录不一致")
-        require(start + window.submitted - TOLERANCE <= unload.start
+        submitted = start + window.submitted
+        require(all(c.start >= submitted - TOLERANCE for c in drive if c.raw[0] in (0x0a, 0x10, 0x8d)),
+                "强制索引写入、文件标记或属性写入早于原归槽请求")
+        require(submitted - TOLERANCE <= unload.start
                 and move.end <= start + window.succeeded + TOLERANCE
                 and drive[0].start >= start - TOLERANCE, "退带或搬带超出原请求至首次成功响应窗口")
         require(window.first_settled is None or unload.end <= start + window.first_settled + TOLERANCE,
                 "原退带结清响应早于设备完成")
+        # 轮询可能跨越 MOVE，只能用请求起点排除搬带后仍未结清的记录。
+        require(window.last_unsettled_request is None
+                or start + window.last_unsettled_request <= move.start + TOLERANCE,
+                "搬带开始后的查询仍显示原退带未结清")
         require(abs(Decimal(str(stages["unload"]["s"])) - (start + total - unload.start))
                 <= TOLERANCE, "退带样本窗口错误")
         client_to_drive = float(max(0, drive[0].start - start))
@@ -697,14 +774,13 @@ def measure(scenario, events, rows, capture=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=["A1", "A2", "A3", "B-read", "B-write"])
-    parser.add_argument("events", type=Path)
-    parser.add_argument("commands", type=Path)
+    parser = AuditParser(description=__doc__)
+    parser.add_argument("scenario", choices=["A1", "A2", "A3", "B-read", "B-write"], help="原归槽任务场景")
+    parser.add_argument("events", type=Path, metavar="批次.move.events", help="客户端首尾库存、请求和轮询记录")
+    parser.add_argument("commands", type=Path, metavar="批次.csv", help="设备命令表，同目录还需同批次 JSON")
     args = parser.parse_args()
     try:
-        with local_file(args.events, 16 << 20).open() as stream:
-            events = [json.loads(line) for line in stream]
+        events = json_lines(args.events, 16 << 20)
         stem = args.commands.stem
         require(args.events.name == stem + ".move.events", "任务文件名称不匹配")
         with local_file(args.commands.with_suffix(".json"), 16 << 20).open() as stream:
@@ -713,8 +789,8 @@ def main():
         with local_file(args.commands, 64 << 20).open() as stream:
             output = measure(args.scenario, events, csv.DictReader(stream), capture)
         print(json.dumps(output, ensure_ascii=False, allow_nan=False))
-    except (ArithmeticError, OSError, KeyError, ValueError, TypeError, IndexError, csv.Error) as e:
-        parser.error(f"归槽样本无效 {e}")
+    except (ArithmeticError, OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, csv.Error) as error:
+        parser.exit(2, f"归槽样本无效，{diagnostic(error)}\n")
 
 
 if __name__ == "__main__":
