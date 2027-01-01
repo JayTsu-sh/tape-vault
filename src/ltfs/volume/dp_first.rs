@@ -31,37 +31,41 @@ pub(crate) struct PendingIpRead<'a> {
 }
 
 impl<'a> LtfsVolume<'a> {
-    // On a cold v7 mount the IP can be either the original Full or the
-    // already written target. Only the actual complete construct decides
-    // which VCI is credible. Never let a generic scan discard a conflict.
-    pub(crate) fn mount_ordinary_ip_copy(
+    // A cold mount can find the original heads, the new DP with the old
+    // IP, or the completed pair. A fresh hint can still describe the exact
+    // original, but must never precede the corresponding physical write.
+    pub(crate) fn mount_ordinary_maintenance(
         device: &'a dyn ScsiTransport,
         key: ReservationKey,
         expected_ip: CommittedIndexConstruct,
         base: CommittedIndexConstruct,
-        sealed_target: Option<CommittedIndexConstruct>,
+        sealed: Option<&DeferredCheckpointDescription>,
     ) -> Result<Self> {
         Self::guarded_recovery_mount(device, key, |probe| {
             let data = read_data_label(probe)?;
             let label = verify_label_pair(read_index_label(probe)?, data)?;
-            let (_, hints) = checked_hints(probe, expected_ip, base, None, sealed_target)?;
-            let ip_generation = hints[0].as_ref().map(|hint| hint.generation);
+            let (_, hints) = checked_hints(probe, expected_ip, base, None, sealed)?;
+            let [ip_hint, dp_hint] = hints
+                .each_ref()
+                .map(|hint| hint.as_ref().map(|v| v.generation));
             let evidence = MountEvidence::ReadLabel(
                 label,
                 Some(recovery::MountPreflight::CheckedHints(hints)),
             );
             let mounted = Self::mount_checking_ip(device, probe, evidence, |_, _, _| Ok(()))?;
-            let actual = mounted
+            let ip = mounted
                 .retained_deferred_ip()
-                .ok_or(TapeError::ReadIntegrity("同代追平缺少完整 IP"))?;
-            if mounted.committed_construct != base
-                || (actual != expected_ip && Some(actual) != sealed_target)
-                // Old IP cannot be preceded by a target VCI. A physically
-                // verified target may still have its exact original VCI.
-                || (actual == expected_ip && ip_generation.is_some_and(|generation| generation != actual.generation))
+                .ok_or(TapeError::ReadIntegrity("维护恢复缺少完整 IP"))?;
+            let dp = mounted.committed_construct;
+            if (dp != base && Some(dp) != sealed.map(|plan| plan.dp))
+                || (ip != expected_ip
+                    && Some(ip) != sealed.map(DeferredCheckpointDescription::target_ip))
+                || (dp.incremental && ip != expected_ip)
+                || ip_hint.is_some_and(|generation| generation > ip.generation)
+                || dp_hint.is_some_and(|generation| generation > dp.generation)
             {
                 return Err(TapeError::ReadIntegrity(
-                    "同代追平实读索引与原计划或新鲜 VCI 冲突",
+                    "维护实读索引与原计划或新鲜 VCI 冲突",
                 ));
             }
             Ok(mounted)
@@ -293,7 +297,7 @@ pub(super) fn checked_hints(
     old_ip: CommittedIndexConstruct,
     base: CommittedIndexConstruct,
     direct: Option<[u8; 4]>,
-    sealed_target: Option<CommittedIndexConstruct>,
+    sealed: Option<&DeferredCheckpointDescription>,
 ) -> Result<(Option<Bytes>, [Option<VolumeCoherencyInfo>; 2])> {
     let mam = Mam::with_partition(device, 0);
     let vcr = if let Some(baseline) = direct {
@@ -319,9 +323,15 @@ pub(super) fn checked_hints(
         if !crate::ltfs::mam::vcr_matches(&vci.vcr, &vcr) {
             continue;
         }
+        let target = sealed.map(|plan| {
+            if partition == 0 {
+                plan.target_ip()
+            } else {
+                plan.dp
+            }
+        });
         if vci.volume_uuid != base.volume_uuid
-            || !(expected.matches_vci(&vci)
-                || (partition == 0 && sealed_target.is_some_and(|target| target.matches_vci(&vci))))
+            || !(expected.matches_vci(&vci) || target.is_some_and(|head| head.matches_vci(&vci)))
         {
             return Err(TapeError::ReadIntegrity("新鲜 VCI 与 FDB 原索引冲突"));
         }

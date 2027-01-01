@@ -159,6 +159,46 @@ pub(super) fn no_mutations(commands: &[SimCommandTiming]) {
     )));
 }
 
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，原写驱末次发令后的卷隔离阻止 v6 结清"]
+fn sg_a1_original_writer_checks_isolation_at_settlement() {
+    run_body_fixture(BodyCase::IncrementalIsolation(
+        ordinary_home::Isolation::Volume,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，空闲 DP Full 末次发令后的卷隔离阻止提升卷头"]
+fn idle_dp_full_checks_isolation_at_settlement() {
+    run_body_fixture(BodyCase::IncrementalIsolation(
+        ordinary_home::Isolation::Idle,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，接管恢复 v6 时末次发令后的原写驱隔离阻止结清"]
+fn sg_a1_takeover_checks_isolation_at_settlement() {
+    run_body_fixture(BodyCase::IncrementalIsolation(
+        ordinary_home::Isolation::Takeover,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，缺尾时挂载后的卷隔离阻止封存增量转 Full 计划"]
+fn sg_a1_missing_tail_checks_isolation_at_seal() {
+    run_body_fixture(BodyCase::IncrementalIsolation(
+        ordinary_home::Isolation::Seal,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，接管 v6 实读期间原写驱隔离阻止补写属性"]
+fn sg_a1_takeover_checks_isolation_before_repair() {
+    run_body_fixture(BodyCase::IncrementalIsolation(
+        ordinary_home::Isolation::Resume,
+    ));
+}
+
 pub(super) struct Fixture<'a> {
     pub catalog: &'a ManagedCatalog,
     pub serial: &'a str,
@@ -1151,6 +1191,7 @@ pub(super) enum Writer {
     Continuous,
     Reopened,
     Conflict,
+    ReplayVci(u8),
     ChangedVcr,
     Moved,
 }
@@ -1247,7 +1288,139 @@ pub(super) async fn reject_changed_writer(
     );
 }
 
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，v6 重放写成功后 IP 属性回读冲突不得重写"]
+fn sg_a1_replay_rejects_conflicting_ip_vci_after_good_writes() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(Writer::ReplayVci(0)));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，v6 重放写成功后 DP 属性回读冲突不得重写"]
+fn sg_a1_replay_rejects_conflicting_dp_vci_after_good_writes() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(Writer::ReplayVci(1)));
+}
+
+async fn replay_vci_conflict(
+    fixture: Fixture<'_>,
+    old: &crate::scsi::onboarding_test_fixture::SimCartridge,
+    plan: &[u8],
+    partition: u8,
+) {
+    use crate::ltfs::mam::{ATTR_VCI, VolumeCoherencyInfo, vcr_matches};
+
+    let Fixture {
+        catalog: c,
+        serial,
+        route,
+        epoch,
+        reservation,
+        library,
+        barcode,
+        settled,
+    } = fixture;
+    let volume = settled.volume_uuid;
+    let key = active_volume::deferred_maintenance_key(volume);
+    #[derive(Clone, Copy, Debug)]
+    enum Readback {
+        ForeignVolume,
+        Generation,
+        Block,
+        Original,
+        Valid,
+    }
+    use Readback::*;
+    // Reopen the sealed plan at the cut before the first DP write.
+    let original = VolumeCoherencyInfo::decode(&old.mam[&(partition, ATTR_VCI)].1).unwrap();
+    for field in [ForeignVolume, Generation, Block, Original, Valid] {
+        assert!(library.with_cartridge_mut(barcode, |cart| *cart = old.clone()));
+        let mut replay = library.drive(0).fixture_sg_epoch();
+        replay.fixture_set_execution_guard(Some((101, 43)));
+        let media = library.clone();
+        let id = barcode.to_owned();
+        let original = original.clone();
+        let writes = AtomicUsize::new(0);
+        let readback_seen = Arc::new(AtomicBool::new(false));
+        let once = readback_seen.clone();
+        replay.before_command = Some(Box::new(move |cmd| {
+            if cmd[0] == opcode::WRITE_ATTRIBUTE {
+                writes.fetch_add(1, Ordering::SeqCst);
+            }
+            if cmd[0] == opcode::READ_ATTRIBUTE
+                && cmd[7] == partition
+                && cmd[8..10] == ATTR_VCI.to_be_bytes()
+                && writes.load(Ordering::SeqCst) == 2
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                if matches!(field, Valid) {
+                    return;
+                }
+                assert!(media.with_cartridge_mut(&id, |cart| {
+                    let (_, raw) = cart.mam.get_mut(&(partition, ATTR_VCI)).unwrap();
+                    let mut hint = VolumeCoherencyInfo::decode(raw).unwrap();
+                    assert!(vcr_matches(&hint.vcr, &cart.vcr.to_be_bytes()));
+                    assert_eq!(hint.generation, settled.generation + 1);
+                    match field {
+                        ForeignVolume => hint.volume_uuid = Uuid::new_v4(),
+                        Generation => hint.generation += 1,
+                        Block => hint.block += 1,
+                        Original => {
+                            hint.generation = original.generation;
+                            hint.block = original.block;
+                        }
+                        Valid => unreachable!(),
+                    }
+                    *raw = hint.encode().unwrap();
+                }));
+            }
+        }));
+        replay.start_timing(std::time::Instant::now());
+        let result = Box::pin(c.checkpoint_ip_for_unload(
+            serial,
+            route,
+            epoch,
+            volume,
+            reservation,
+            &replay,
+            true,
+            || true,
+        ))
+        .await;
+        let trace = replay.finish_timing();
+        assert!(readback_seen.load(Ordering::SeqCst));
+        let writes: Vec<_> = trace
+            .iter()
+            .filter(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE)
+            .map(|cmd| (cmd.cdb[7], cmd.status))
+            .collect();
+        assert_eq!(
+            writes,
+            [(0, Some(0)), (1, Some(0))],
+            "回读 {field:?} 时不得重写"
+        );
+        if matches!(field, Valid) {
+            let done = result.unwrap().unwrap();
+            assert_eq!(done.index.generation, settled.generation + 1);
+            assert!(done.unload_end.is_none());
+            continue;
+        }
+        assert!(matches!(
+            result,
+            Err(crate::error::TapeError::ReadIntegrity(_))
+        ));
+        assert!(!trace.iter().any(|cmd| cmd.cdb[0] == opcode::LOAD_UNLOAD));
+        let tr = c.db.create_trx().unwrap();
+        assert_eq!(tr.get(&key, false).await.unwrap().as_deref(), Some(plan));
+        assert_eq!(
+            active_volume::deferred_ip_debt_at(&tr, volume)
+                .await
+                .unwrap(),
+            Some(settled)
+        );
+    }
+}
+
 pub(super) async fn writer_conflict(
+    fault: Writer,
     fixture: Fixture<'_>,
     drive: &SimTransport,
     session: Box<crate::ltfs::volume::VolumeSession>,
@@ -1316,6 +1489,9 @@ pub(super) async fn writer_conflict(
             .unwrap()
             .to_vec();
     assert_eq!((plan.len(), plan[32]), (355, 6));
+    if let Writer::ReplayVci(partition) = fault {
+        return Box::pin(replay_vci_conflict(fixture, &old, &plan, partition)).await;
+    }
     // Same v6 plan, but process exit occurred before the first DP write.
     // The takeover must verify IP EOD independently even with a valid
     // barrier VCR. Without one it must recheck both physical labels.
@@ -1458,6 +1634,75 @@ pub(super) async fn writer_conflict(
         cart.partitions[0].objects = old.partitions[0].objects.clone();
         cart.partitions[1].objects[2] = old.partitions[1].objects[2].clone();
     }));
+    // The DP was appended, the original IP is intact. A fresh hint from
+    // another volume or an impossible generation cannot authorize repair.
+    let pending = library.cartridge(barcode).unwrap();
+    let tail = volume_write_binding::append_tail_key(route.route.namespace, volume);
+    let before =
+        c.db.create_trx()
+            .unwrap()
+            .get(&tail, false)
+            .await
+            .unwrap()
+            .unwrap();
+    for (partition, foreign) in [(0, true), (1, true), (0, false), (1, false)] {
+        assert!(library.with_cartridge_mut(barcode, |cart| *cart = pending.clone()));
+        let other = library.drive(0);
+        let mam = crate::ltfs::mam::Mam::with_partition(&other, partition);
+        let mut hint = mam.read_vci_deferred().unwrap().unwrap();
+        hint.vcr = mam.read_vcr_deferred().unwrap().unwrap().to_vec();
+        if foreign {
+            hint.volume_uuid = Uuid::new_v4();
+        } else if partition == 0 {
+            // A target VCI cannot precede the physical IP overwrite.
+            hint.generation = settled.generation + 1;
+        } else {
+            hint.block += 1;
+        }
+        mam.write_vci_deferred(&hint).unwrap();
+        let stored = mam.read_vci_deferred().unwrap().unwrap();
+        assert!(crate::ltfs::mam::vcr_matches(&stored.vcr, &hint.vcr));
+        assert_eq!(
+            (stored.volume_uuid, stored.block, stored.generation),
+            (hint.volume_uuid, hint.block, hint.generation)
+        );
+        assert_eq!(library.cartridge(barcode).unwrap().vcr, pending.vcr);
+        let retry = library.drive(0).fixture_sg_epoch();
+        retry.fixture_set_execution_guard(Some((101, 44)));
+        retry.start_timing(std::time::Instant::now());
+        let result = Box::pin(c.checkpoint_ip_for_unload(
+            serial,
+            route,
+            epoch,
+            volume,
+            reservation,
+            &retry,
+            true,
+            || true,
+        ))
+        .await;
+        assert!(
+            result.is_err(),
+            "v6 不得覆盖冲突的新鲜 VCI，分区 {partition}，异卷 {foreign}"
+        );
+        no_mutations(&retry.finish_timing());
+        let tr = c.db.create_trx().unwrap();
+        assert_eq!(
+            tr.get(&key, false).await.unwrap().as_deref(),
+            Some(plan.as_slice())
+        );
+        assert_eq!(
+            tr.get(&tail, false).await.unwrap().as_deref(),
+            Some(before.as_ref())
+        );
+        assert_eq!(
+            active_volume::deferred_ip_debt_at(&tr, volume)
+                .await
+                .unwrap(),
+            Some(settled)
+        );
+    }
+    assert!(library.with_cartridge_mut(barcode, |cart| *cart = pending.clone()));
     // The repaired IP already exists on the last verification mount.
     // Replacing its label must still prevent MAM repair and settlement.
     let mut repair = library.drive(0).fixture_sg_epoch();
@@ -1521,6 +1766,16 @@ pub(super) async fn writer_conflict(
         library.with_cartridge_mut(barcode, |cart| cart.partitions[0].objects[2] =
             old.partitions[0].objects[2].clone())
     );
+    // Both targets are now physically present. With a stable VCR, the
+    // exact original hints can legitimately remain until MAM is repaired.
+    for partition in [0, 1] {
+        let other = library.drive(0);
+        let mam = crate::ltfs::mam::Mam::with_partition(&other, partition);
+        let mut hint = mam.read_vci_deferred().unwrap().unwrap();
+        assert!(hint.generation <= settled.generation);
+        hint.vcr = mam.read_vcr_deferred().unwrap().unwrap().to_vec();
+        mam.write_vci_deferred(&hint).unwrap();
+    }
     let next = library.drive(0).fixture_sg_epoch();
     next.fixture_set_execution_guard(Some((101, 45)));
     next.start_timing(std::time::Instant::now());

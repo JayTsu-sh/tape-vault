@@ -638,6 +638,27 @@ async fn maintenance_for_writer_at(
     }))
 }
 
+// Only physical maintenance needs this extra check. Classifying work and
+// probing due times must not acquire execution rights. Strict sources
+// already check isolation when loading their context in this transaction.
+async fn require_maintenance_write_at(
+    tr: &Transaction,
+    context: &Context,
+    epoch: u64,
+) -> Result<()> {
+    require_quiet(tr, context).await?;
+    if context.origin.is_none() {
+        volume_write_binding::require_execution_at(
+            tr,
+            context.namespace,
+            context.base.volume_uuid,
+            epoch,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn require_quiet(tr: &Transaction, context: &Context) -> Result<()> {
     let volume = context.base.volume_uuid;
     control::node_attempts::require_no_node_pending_at(tr, volume).await?;
@@ -772,13 +793,6 @@ async fn ordinary_ip_retained_eod_at(
         }
         eod
     };
-    volume_write_binding::require_execution_at(
-        tr,
-        context.namespace,
-        context.base.volume_uuid,
-        epoch,
-    )
-    .await?;
     Ok(Some(eod))
 }
 
@@ -816,18 +830,6 @@ async fn body_layout_at(
     epoch: u64,
 ) -> Result<BodyLayout> {
     let current_eod = ordinary_ip_retained_eod_at(tr, context, epoch, true).await?;
-    // A current tail already checked execution in this transaction. A
-    // missing or stale one requires the same isolation check for A2, even
-    // after the last device command and before publishing the receipt.
-    if !context.base.incremental && current_eod.is_none() {
-        volume_write_binding::require_execution_at(
-            tr,
-            context.namespace,
-            context.base.volume_uuid,
-            epoch,
-        )
-        .await?;
-    }
     let original = context.body.as_ref().ok_or(CatalogError::Incomplete)?;
     let members = Box::pin(super::super::original_checkpoint_members(
         tr,
@@ -1530,7 +1532,9 @@ impl ManagedCatalog {
             {
                 return Err(catalog(CatalogError::Incomplete));
             }
-            require_quiet(&tr, &context).await.map_err(catalog)?;
+            require_maintenance_write_at(&tr, &context, epoch)
+                .await
+                .map_err(catalog)?;
             // An idle SG promotion can read both original partitions in the
             // same order as a fresh return, without borrowing its writer.
             let fresh_incremental = (ordinary_home || idle_sg)
@@ -1674,9 +1678,21 @@ impl ManagedCatalog {
                     .create_trx()
                     .map_err(CatalogError::from)
                     .map_err(catalog)?;
-                ordinary_ip_retained_eod_at(&tr, &context, epoch, false)
+                let tail = ordinary_ip_retained_eod_at(&tr, &context, epoch, false)
                     .await
-                    .map_err(catalog)?
+                    .map_err(catalog)?;
+                // This capability probe uses a separate read version.
+                if tail.is_some() {
+                    volume_write_binding::require_execution_at(
+                        &tr,
+                        context.namespace,
+                        volume_id,
+                        epoch,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                }
+                tail
             };
             if let Some(dp_eod) = dp_eod {
                 if !admit() {
@@ -1854,16 +1870,13 @@ impl ManagedCatalog {
                     _ => None,
                 },
             )?,
-            None if copy_layout.is_some() => (
-                LtfsVolume::mount_ordinary_ip_copy(
+            None if copy_layout.is_some() || sealed_label.is_some() => (
+                LtfsVolume::mount_ordinary_maintenance(
                     device,
                     reservation,
                     context.original.retained_ip,
                     committed(context.base),
-                    context
-                        .stored
-                        .as_ref()
-                        .map(|plan| plan.description.target_ip()),
+                    context.stored.as_ref().map(|plan| &plan.description),
                 )?,
                 None,
             ),
@@ -1955,7 +1968,9 @@ impl ManagedCatalog {
                 if fresh.as_ref() != Some(&context) {
                     return Err(catalog(CatalogError::Incomplete));
                 }
-                require_quiet(&tr, &context).await.map_err(catalog)?;
+                require_maintenance_write_at(&tr, &context, epoch)
+                    .await
+                    .map_err(catalog)?;
                 request
                     .recheck_copy_at(&tr, &context, strict_scope, volume.recovery().dp.eod)
                     .await
@@ -1972,7 +1987,11 @@ impl ManagedCatalog {
                     plan.proof == PlanProof::OrdinaryHome,
                 )?
             } else if plan.description.base.incremental && plan.description.updates_ip() {
-                volume.recover_incremental_home_pair(&recorded, &context.original)?
+                volume.recover_incremental_home_pair(
+                    &recorded,
+                    &context.original,
+                    sealed_label.is_some(),
+                )?
             } else {
                 volume.recover_completed_deferred_checkpoint(&recorded)?
             };
@@ -2057,7 +2076,9 @@ impl ManagedCatalog {
                 {
                     return Err(catalog(CatalogError::Incomplete));
                 }
-                require_quiet(&tr, &context).await.map_err(catalog)?;
+                require_maintenance_write_at(&tr, &context, epoch)
+                    .await
+                    .map_err(catalog)?;
                 if fresh_incremental {
                     volume_write_binding::require_review_tail_at(
                         &tr,
@@ -2102,7 +2123,11 @@ impl ManagedCatalog {
             // plan still requires both labels if the final VCR is unusable.
             let fresh_incremental_home = ordinary_home && fresh_incremental;
             let receipt = if fresh_incremental_home || plan.writer_label().is_some() {
-                volume.commit_incremental_home_pair(&sealed, fresh_incremental_home)?
+                volume.commit_incremental_home_pair(
+                    &sealed,
+                    fresh_incremental_home,
+                    plan.writer_label().map(|_| &context.original.retained_ip),
+                )?
             } else {
                 volume.commit_continuous_deferred_checkpoint(&sealed, true)?
             };
@@ -2158,7 +2183,9 @@ impl ManagedCatalog {
             if fresh.as_ref() != Some(context) {
                 return Err(catalog(CatalogError::Incomplete));
             }
-            require_quiet(&tr, context).await.map_err(catalog)?;
+            require_maintenance_write_at(&tr, context, epoch)
+                .await
+                .map_err(catalog)?;
             request
                 .recheck_copy_at(&tr, context, retained_scope, dp_eod)
                 .await
@@ -2208,7 +2235,9 @@ impl ManagedCatalog {
             if fresh != expected {
                 return Err(catalog(CatalogError::Incomplete));
             }
-            require_quiet(&tr, &fresh).await.map_err(catalog)?;
+            require_maintenance_write_at(&tr, &fresh, epoch)
+                .await
+                .map_err(catalog)?;
             request
                 .recheck_copy_at(&tr, &fresh, retained_scope, dp_eod)
                 .await
@@ -2290,7 +2319,9 @@ impl ManagedCatalog {
             if fresh.stored.as_ref() != Some(&plan) {
                 return Err(catalog(CatalogError::Incomplete));
             }
-            require_quiet(&tr, &fresh).await.map_err(catalog)?;
+            require_maintenance_write_at(&tr, &fresh, epoch)
+                .await
+                .map_err(catalog)?;
             request
                 .recheck_copy_at(&tr, &fresh, strict_scope, receipt.dp_eod())
                 .await

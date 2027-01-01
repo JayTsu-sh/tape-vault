@@ -193,7 +193,7 @@ impl PreparedIpCatchup<'_, '_> {
             Some(self.original),
             None,
             self.transport,
-            false,
+            FullReadback::Standard,
         )
     }
 }
@@ -275,7 +275,10 @@ enum PairVerification {
 enum ContinuousReadback<'a> {
     End,
     Pair,
-    IncrementalHome { newly_sealed: bool },
+    IncrementalHome {
+        newly_sealed: bool,
+        old_ip: Option<&'a CommittedIndexConstruct>,
+    },
     PagedHome(&'a mut PagedCheckpointSession),
 }
 
@@ -4881,12 +4884,19 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         sealed: &crate::managed_catalog::SealedDeferredCheckpoint,
         newly_sealed: bool,
+        old_ip: Option<&CommittedIndexConstruct>,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let description = sealed.prepared().description();
         if !description.base.incremental || !description.updates_ip() {
             return Err(TapeError::ReadIntegrity("归槽缺少原增量及双区完整索引计划"));
         }
-        self.commit_continuous_inner(sealed, ContinuousReadback::IncrementalHome { newly_sealed })
+        self.commit_continuous_inner(
+            sealed,
+            ContinuousReadback::IncrementalHome {
+                newly_sealed,
+                old_ip,
+            },
+        )
     }
 
     #[cfg(feature = "fdb")]
@@ -4917,16 +4927,19 @@ impl<'a> LtfsVolume<'a> {
         let baseline = self.commit_prepared_deferred_checkpoint(prepared)?;
         let post_write_medium = self.device.medium_change_token();
         let post_write_session = self.device.session_epoch();
-        let incremental_home = matches!(
+        let fresh_incremental_home = matches!(
             readback,
-            ContinuousReadback::IncrementalHome { newly_sealed: true }
+            ContinuousReadback::IncrementalHome {
+                newly_sealed: true,
+                ..
+            }
         ) && baseline.is_some();
-        let verify_home_pair =
-            incremental_home || matches!(readback, ContinuousReadback::PagedHome(_));
+        let paged_home = matches!(readback, ContinuousReadback::PagedHome(_));
+        let combine_ip_eod = fresh_incremental_home || paged_home;
         // Take the lease after both index and MAM writes but before either
         // readback. Only an all-handle lease excludes foreign motion after
         // the last physical EOD read. SG must still seek again after FDB.
-        let dp_lease = if incremental_home
+        let dp_lease = if fresh_incremental_home
             && post_write_medium.is_some()
             && self.device.supports_single_medium_mutation()
         {
@@ -4957,7 +4970,7 @@ impl<'a> LtfsVolume<'a> {
             self.drive.deferred_position(0, ip_end)?;
             // A fresh home pair verifies the actual IP EOD with its
             // mandatory record readback before leaving IP.
-            if !verify_home_pair {
+            if !combine_ip_eod {
                 self.drive.deferred_locate(0, None)?;
                 self.drive.deferred_position(0, ip_end)?;
             }
@@ -4988,15 +5001,24 @@ impl<'a> LtfsVolume<'a> {
                 description,
                 reservation,
                 None,
-                if matches!(readback, ContinuousReadback::IncrementalHome { .. }) {
-                    FullReadback::IncrementalHome
-                } else {
-                    FullReadback::Standard
+                match readback {
+                    ContinuousReadback::IncrementalHome { old_ip, .. } => old_ip
+                        .copied()
+                        .map_or(FullReadback::IncrementalHome, FullReadback::OrdinaryHome),
+                    _ => FullReadback::Standard,
                 },
             );
         };
-        if verify_home_pair {
-            if incremental_home {
+        let incremental_pair = matches!(readback, ContinuousReadback::IncrementalHome { .. });
+        let expected_medium = if incremental_pair || paged_home {
+            // Replaying a sealed plan still requires the independent IP
+            // EOD seek above. Pin its resulting session for VCI readback.
+            let readback_session = if combine_ip_eod {
+                post_write_session
+            } else {
+                self.device.session_epoch()
+            };
+            if incremental_pair {
                 crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
                 self.check_deferred_handle()?;
             }
@@ -5016,17 +5038,13 @@ impl<'a> LtfsVolume<'a> {
                     return Err(TapeError::ReadIntegrity("归槽新写入的 VCI 回读不同"));
                 }
             }
-            if incremental_home {
+            if incremental_pair {
                 self.require_checkpoint_vcr(&vcr)?;
                 crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
                 self.check_deferred_handle()?;
             }
-        } else {
-            self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr.clone()))?;
-        }
-        let expected_medium = if verify_home_pair {
             if post_write_medium != self.device.medium_change_token()
-                || self.device.session_epoch() != post_write_session
+                || self.device.session_epoch() != readback_session
             {
                 return Err(TapeError::ReadIntegrity(
                     "归槽新索引属性回读期间设备或介质改变",
@@ -5034,6 +5052,7 @@ impl<'a> LtfsVolume<'a> {
             }
             post_write_medium
         } else {
+            self.repair_deferred_checkpoint_vci(description, reservation, Some(vcr.clone()))?;
             self.device.medium_change_token()
         };
         let dp = recovery::IndexCandidate {
@@ -5071,9 +5090,9 @@ impl<'a> LtfsVolume<'a> {
                 &dp,
                 reservation,
                 Some(&vcr),
-                if incremental_home && prepared.checks_ip_before_overwrite() {
+                if fresh_incremental_home && prepared.checks_ip_before_overwrite() {
                     PairVerification::OriginalWriter
-                } else if matches!(readback, ContinuousReadback::PagedHome(_)) {
+                } else if paged_home {
                     PairVerification::LabelsAndIndexes
                 } else {
                     PairVerification::Indexes
@@ -5157,7 +5176,7 @@ impl<'a> LtfsVolume<'a> {
                 at: AttestedEnd::Data,
                 dp_revision,
             })
-        } else if incremental_home && medium.is_none() && self.device.has_sg_session_epoch() {
+        } else if fresh_incremental_home && medium.is_none() && self.device.has_sg_session_epoch() {
             state
                 .checkpoint_end(self.recovery.dp.eod)
                 .check(self.device)?;
@@ -5290,7 +5309,11 @@ impl<'a> LtfsVolume<'a> {
             Some(original),
             None,
             None,
-            require_final_label_pair,
+            if require_final_label_pair {
+                FullReadback::OrdinaryHome(original.retained_ip)
+            } else {
+                FullReadback::Standard
+            },
         )
     }
 
@@ -5301,7 +5324,13 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
     ) -> Result<VerifiedDeferredCheckpoint> {
-        self.recover_completed_deferred_checkpoint_inner(recorded, None, None, None, false)
+        self.recover_completed_deferred_checkpoint_inner(
+            recorded,
+            None,
+            None,
+            None,
+            FullReadback::Standard,
+        )
     }
 
     #[cfg(feature = "fdb")]
@@ -5309,6 +5338,7 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
         original: &DeferredIncrementalProof,
+        sealed_writer: bool,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let plan = recorded.description();
         if !plan.base.incremental
@@ -5323,7 +5353,11 @@ impl<'a> LtfsVolume<'a> {
             None,
             Some(original.retained_ip),
             None,
-            true,
+            if sealed_writer {
+                FullReadback::OrdinaryHome(original.retained_ip)
+            } else {
+                FullReadback::IncrementalHome
+            },
         )
     }
 
@@ -5336,7 +5370,7 @@ impl<'a> LtfsVolume<'a> {
         retained_transport: Option<
             &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
         >,
-        require_final_label_pair: bool,
+        readback: FullReadback,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let description = recorded.description();
         let reservation = recorded.reservation();
@@ -5377,18 +5411,20 @@ impl<'a> LtfsVolume<'a> {
         // current guard. Check that exact observation, never a replacement.
         let mut remounted = if retained_transport.is_some() || home_ip.is_some() {
             None
-        } else if let Some(original) = catchup.filter(|_| require_final_label_pair) {
+        } else if let Some(original) =
+            catchup.filter(|_| matches!(readback, FullReadback::OrdinaryHome(_)))
+        {
             // The first mount resolved old vs completed IP. A second mount
             // cannot substitute the other construct before the first barrier.
             let actual = self
                 .retained_deferred_ip()
                 .ok_or(TapeError::ReadIntegrity("普通 IP 追平缺少原挂载证明"))?;
-            let current = Self::mount_ordinary_ip_copy(
+            let current = Self::mount_ordinary_maintenance(
                 device,
                 reservation,
                 original.retained_ip,
-                description.dp,
-                Some(description.target_ip()),
+                description.base,
+                Some(description),
             )?;
             if current.retained_deferred_ip() != Some(actual) {
                 return Err(TapeError::ReadIntegrity("普通 IP 追平复挂载期间实物改变"));
@@ -5535,11 +5571,6 @@ impl<'a> LtfsVolume<'a> {
         }
         // Recovered ordinary home plans may have sealed before reading
         // either label. Check both again on the independent final mount.
-        let readback = match (require_final_label_pair, catchup) {
-            (true, Some(original)) => FullReadback::OrdinaryHome(original.retained_ip),
-            (true, None) => FullReadback::IncrementalHome,
-            (false, _) => FullReadback::Standard,
-        };
         let verified =
             self.verify_full_with_barrier_vcr(description, reservation, None, readback)?;
         check_lane()?;
@@ -5915,12 +5946,12 @@ impl<'a> LtfsVolume<'a> {
             FullReadback::IncrementalHome | FullReadback::OrdinaryHome(_)
         );
         let mut observed = if let FullReadback::OrdinaryHome(old_ip) = readback {
-            Self::mount_ordinary_ip_copy(
+            Self::mount_ordinary_maintenance(
                 self.device,
                 reservation,
                 old_ip,
-                description.dp,
-                Some(description.target_ip()),
+                description.base,
+                Some(description),
             )?
         } else {
             Self::mount_recovery_labels(self.device, reservation, require_home_labels)?
@@ -6333,9 +6364,11 @@ impl<'a> LtfsVolume<'a> {
             };
             let actual = mam.read_vci_deferred()?;
             if !actual.as_ref().is_some_and(same) {
-                if let Some(old_ip) = ordinary_old_ip
+                let previous =
+                    ordinary_old_ip.map(|ip| if partition == 0 { ip } else { description.base });
+                if let Some(previous) = previous
                     && let Some(current) = actual.as_ref().filter(|vci| fresh(vci))
-                    && (partition != 0 || !old_ip.matches_vci(current))
+                    && !previous.matches_vci(current)
                 {
                     return Err(TapeError::ReadIntegrity(
                         "普通 IP 追平新鲜 VCI 与已核验索引冲突",

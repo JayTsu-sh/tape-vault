@@ -10,7 +10,7 @@ from typing import Optional
 
 from tape_audit_cli import AuditError, AuditParser, diagnostic, json_lines, local_file
 from tape_unload_audit import (
-    GOOD, UNLOAD, SYNC, VCI, VCR, CHECK, CDB_LENGTHS, WRITE_VCI, QUERIES, INDEX_READ,
+    GOOD, LOAD, UNLOAD, SYNC, VCI, VCR, CHECK, CDB_LENGTHS, WRITE_VCI, QUERIES, INDEX_READ,
     LEADING_MARK, TRAILING_MARK, DRIVE_INQUIRIES, locate, index_record, check_index_writes,
     FULL_STATUS, TEST_READY, POLL_QUERIES, POSITION, MODE_DEVICE, LABEL_READ,
     index_read_statuses, has_multi_index_read, positioned_dp_statuses,
@@ -540,8 +540,6 @@ def writer_ip_check(scenario, dp):
 
 def check_writer_history(history, head):
     """IncrementalHead 沿前驱指针直接读数据和尾标记，整链读完才复核 EOD。"""
-    if not history:
-        return
     require(len(history) >= 5 and [c.raw for c in history[-2:]] == [locate(1), POSITION],
             "原增量的历史索引缺少末端定位和查位")
     limit = int.from_bytes(head[4:12], "big")  # 历史尾标记必须在当前起始标记之前。
@@ -571,12 +569,14 @@ def check_writer_admission(commands, periodic, initial):
     if raw[start:start+1] == [TEST_READY]:
         start += 1
     require(raw[start:start+3] == [initial, *VCI], "缺少原写驱准入 VCI 复核")
-    # 原增量在准入后及封存前分别核对，中途可实读 DP 的历史构造。
+    # 两次同址核对之间，增量重放至少要实读一份前驱，再返回 DP 卷尾。
     first = start + 3
     require(SPACE_EOD in raw and first < len(raw), "缺少封存前 DP 核验")
     size = 2 + (len(periodic.writes)+2)*2 + 2
     last = raw.index(SPACE_EOD) - 1 - size
     require(last >= first + size and raw[first] == raw[last], "缺少同址原增量实读")
+    if periodic.opening is not None:
+        require(raw[first] == periodic.opening, "A1 与周期实读的 DP 增量起点不一致")
     statuses = []
     for pos in (first, last):
         stop = pos + size - 2
@@ -619,7 +619,7 @@ def check_ip_only(commands, periodic):
                      dp_writes=periodic.writes if periodic else None)
 
 
-def joint_timing(scenario, dp, ip, periodic):
+def joint_timing(scenario, dp, ip, periodic, *, uninterrupted, same_dp):
     """各分区从首次索引 WRITE 开始计到零计数屏障返回。"""
     def commit(commands, target, prepare, trailer):
         if target == locate(1):
@@ -680,7 +680,10 @@ def joint_timing(scenario, dp, ip, periodic):
         initial = samples[0].raw if samples else VCR
         if initial == LIST_VCR:
             require(scenario == "A1", "列表准入仅适用 A1 原写驱")
-        if initial == LIST_VCR or (labels and periodic and periodic.writes):
+            require(uninterrupted, "周期 DP 后有其他前台命令，不能借用原周期直接 VCR 基准")
+        if labels:
+            require(same_dp, "周期 DP 后有装卸或写入，无法核对原写驱的增量准入")
+        if initial == LIST_VCR or (labels and periodic.writes):
             check_writer_admission(original, periodic, initial)
         complete = (labels and readback and
                     sequence == [initial, recheck, SPACE_EOD, SYNC, VCR, recheck,
@@ -710,6 +713,17 @@ TOLERANCE = Decimal(".00001")
 def is_drive_probe(row):
     return (row["source"] == "bg" and row["status"] == GOOD
             and bytes.fromhex(row["cdb_hex"]) in DRIVE_INQUIRIES)
+
+
+def changes_dp(row):
+    """只有装卸、写记录或非零文件标记可以切断与周期 DP 的关联。"""
+    raw = bytes.fromhex(row["cdb_hex"])
+    require(row["source"] == "fg" and raw and len(raw) == CDB_LENGTHS.get(raw[0] >> 5),
+            "周期 DP 与归槽之间的驱动器命令无效")
+    if raw in (LOAD, UNLOAD) or (raw[0] in (0x0a, 0x10) and any(raw[2:5])):
+        require(row["status"] == GOOD, "周期 DP 之后的装卸或写入未确认")
+        return True
+    return False
 
 
 def return_rows(rows, start, capture, joint, return_only_end):
@@ -791,7 +805,7 @@ def measure(scenario, events, rows, capture=None):
     drive, moves, first_periodic, periodic, forced_dp = [], [], [], [], []
     counts = Counter()
     return_commands = {}
-    contiguous_dp = True
+    uninterrupted = same_dp = True
     start = return_only_end = None
     joint = scenario in ("A1", "A3")
     if capture is not None:
@@ -804,11 +818,13 @@ def measure(scenario, events, rows, capture=None):
     for row in return_rows(rows, start, capture, joint, return_only_end):
         counts[row["phase"]] += 1
         require(row["source"] in ("fg", "bg"), "命令来源未知")
-        if (periodic and not drive and row["device"] == "TD8"
-                and row["phase"] not in ("dp", "forced_dp" if joint else "ip")):
-            # 即使另标阶段，也不能让走带或写入隐藏在周期基准和归槽之间。
-            if not is_drive_probe(row):
-                contiguous_dp = False
+        if (scenario in ("A1", "A2") and periodic and not drive and row["device"] == "TD8"
+                and row["phase"] not in ("dp", "forced_dp" if joint else "ip") and not is_drive_probe(row)):
+            # 前台命令阻止列表准入借用会话 VCR。只读 GET 即使改变带位，
+            # 也不改变 A1 原增量或 A2 同代 Full 的起点和记录边界。
+            uninterrupted = False
+            if changes_dp(row):
+                same_dp = False
         if row["phase"] not in ("firstdp", "dp", "forced_dp", "ip", "unload"):
             continue
         if row["phase"] in ("forced_dp", "ip", "unload"):
@@ -899,9 +915,10 @@ def measure(scenario, events, rows, capture=None):
         if forced_dp:
             require(drive[:len(forced_dp)] == forced_dp, "联合提交的 DP 命令不连续")
             ip = drive[len(forced_dp):]
-            forced["joint"] = joint_timing(scenario, forced_dp, ip, periodic_report if contiguous_dp else None)
+            forced["joint"] = joint_timing(scenario, forced_dp, ip, periodic_report,
+                                           uninterrupted=uninterrupted, same_dp=same_dp)
         else:
-            check_ip_only(drive, periodic_report if contiguous_dp else None)
+            check_ip_only(drive, periodic_report if same_dp else None)
     forced["final_dp_eod_recheck"] = any(c.raw == SPACE_EOD for c in drive[len(forced_dp):])
     forced["observed_partition_changes"] = max(0, len(partition_path(drive)) - 1)
     return dict(scenario=scenario, operation=window.operation, scenario_source="operator",

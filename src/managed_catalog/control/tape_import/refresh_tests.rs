@@ -3957,6 +3957,7 @@ enum BodyCase {
     IdleIncrementalSgPreflight,
     CommonIncrementalHome(bool),
     IncrementalWriterHome(incremental_home::Writer),
+    IncrementalIsolation(ordinary_home::Isolation),
     IncrementalHomeFault(incremental_home::HomeFault),
     IncrementalHomeUnload(IncrementalHome),
     CommonDpFull,
@@ -4378,15 +4379,21 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::IncrementalHomeFault(fault) => Some(fault),
         _ => None,
     };
+    let isolation = match case {
+        BodyCase::IncrementalIsolation(fault) => Some(fault),
+        _ => None,
+    };
     let writer = match case {
         BodyCase::IncrementalWriterHome(writer) => Some(writer),
         _ if multi_writer => Some(incremental_home::Writer::Continuous),
         _ => None,
     };
-    let writer_home = writer.is_some();
+    let writer_home =
+        writer.is_some() || isolation.is_some_and(|fault| fault != ordinary_home::Isolation::Idle);
     let stale_writer = writer == Some(incremental_home::Writer::Reopened);
     let idle_preflight = case == BodyCase::IdleIncrementalSgPreflight;
     let idle_sg = idle_preflight
+        || isolation == Some(ordinary_home::Isolation::Idle)
         || case == BodyCase::IdleIncrementalSg
         || (multi_record.is_some() && !multi_writer);
     let incremental_sg_home = case == BodyCase::CommonIncrementalHome(true);
@@ -4397,6 +4404,8 @@ async fn run_body_execution(case: BodyCase) {
     };
     let follow_v7 = worker_home == Some(IncrementalHome::AfterV7);
     let recovered_writer = worker_home == Some(IncrementalHome::RecoveredWriter);
+    let interrupted_v7 = worker_home == Some(IncrementalHome::InterruptedV7);
+    let takeover = recovered_writer || interrupted_v7;
     use incremental_home::Vcr;
     let ordinary_copy = match case {
         BodyCase::OrdinaryHome(scenario) => Some(scenario),
@@ -4407,7 +4416,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PeriodicSgFull(vcr) => vcr,
         _ => Vcr::Valid,
     };
-    let case = if periodic_sg || ordinary_copy.is_some() || follow_v7 {
+    let case = if periodic_sg || ordinary_copy.is_some() || follow_v7 || interrupted_v7 {
         BodyCase::CommonDpFull
     } else if idle_sg || incremental_home || home_fault.is_some() || worker_home.is_some() {
         BodyCase::CommonHot
@@ -4471,7 +4480,7 @@ async fn run_body_execution(case: BodyCase) {
         );
     let sg_epoch = ordinary_copy.is_some()
         || follow_v7
-        || recovered_writer
+        || takeover
         || idle_sg
         || periodic_sg
         || writer_home
@@ -4835,23 +4844,24 @@ async fn run_body_execution(case: BodyCase) {
         } else {
             library.load_into_drive(barcode, 0).unwrap();
         }
-        let device = if recovered_writer || matches!(
-            case,
-            BodyCase::WorkerSingleton(_)
-                | BodyCase::PagedWorkerCohort(..)
-                | BodyCase::WorkerCopy(..)
-                | BodyCase::WorkerLabel(..)
-                | BodyCase::WorkerConditions
-                | BodyCase::WorkerSharedPacked(..)
-                | BodyCase::WorkerRename
-                | BodyCase::WorkerDeleteRecreate
-                | BodyCase::SharedLifecycle
-                | BodyCase::SharedDeferredPublish
-                | BodyCase::SharedDeferredCheckpoint(_)
-                | BodyCase::CapacitySwap(..)
-                | BodyCase::WorkerRange
-                | BodyCase::ColdRangeResume(_)
-        ) {
+        let device = if takeover
+            || matches!(
+                case,
+                BodyCase::WorkerSingleton(_)
+                    | BodyCase::PagedWorkerCohort(..)
+                    | BodyCase::WorkerCopy(..)
+                    | BodyCase::WorkerLabel(..)
+                    | BodyCase::WorkerConditions
+                    | BodyCase::WorkerSharedPacked(..)
+                    | BodyCase::WorkerRename
+                    | BodyCase::WorkerDeleteRecreate
+                    | BodyCase::SharedLifecycle
+                    | BodyCase::SharedDeferredPublish
+                    | BodyCase::SharedDeferredCheckpoint(_)
+                    | BodyCase::CapacitySwap(..)
+                    | BodyCase::WorkerRange
+                    | BodyCase::ColdRangeResume(_)
+            ) {
             library.drive_as(0, 1)
         } else {
             library.drive(0)
@@ -4935,7 +4945,7 @@ async fn run_body_execution(case: BodyCase) {
         fence(&device, reservation).unwrap();
         // This fixture seeds the original drive owner directly. Include its
         // confirmed FC port pair for the normal successor fence protocol.
-        let initial_port = (sg_joint || recovered_writer).then(|| {
+        let initial_port = (sg_joint || takeover).then(|| {
             use crate::scsi::reservation::{FcPrNexus, read_fc_registration_evidence};
             let path = FcPrNexus::try_read(&device).unwrap().unwrap();
             assert!(
@@ -4945,7 +4955,9 @@ async fn run_body_execution(case: BodyCase) {
             );
             path
         });
-        if let Some(scenario) = multi_record {
+        if interrupted_v7 {
+            multi_record::seed(&device, reservation, multi_record::Case::TwoOldRecords);
+        } else if let Some(scenario) = multi_record {
             multi_record::seed(&device, reservation, scenario);
         }
         let mut volume = LtfsVolume::mount(&device).unwrap();
@@ -10566,8 +10578,8 @@ async fn run_body_execution(case: BodyCase) {
             return;
         }
         // The restart case needs the original confirmed FC path through the
-        // incremental checkpoint. Its real successor fences the drive below.
-        if group && hot && !recovered_writer {
+        // periodic checkpoint. Its real successor fences the drive below.
+        if group && hot && !takeover {
             // An actual reset loses PR and position. Only the new claim can
             // recover the original FDB head and proceed with the batch below.
             drop(volume);
@@ -18006,12 +18018,16 @@ async fn run_body_execution(case: BodyCase) {
                     if final_vcr == Vcr::Missing {
                         incremental_home::omit_final_vcr(&device);
                     }
-                    if follow_v7 {
-                        // Date the original plan before sealing it, so the next ordinary
-                        // periodic turn is due for a Full without sleeping five minutes.
-                        let first = volume.prepare_periodic_deferred_checkpoint(
-                            "2020-01-02T00:00:00.000000000Z".into(), true,
-                        ).unwrap();
+                    if follow_v7 || interrupted_v7 {
+                        let first = if interrupted_v7 {
+                            // The two-record seed is fresh. Select DP Full explicitly.
+                            volume.prepare_deferred_checkpoint(crate::ltfs::label::ltfs_time_now(), false, false)
+                        } else {
+                            // Date the first Full so the next periodic turn is also due.
+                            volume.prepare_periodic_deferred_checkpoint(
+                                "2020-01-02T00:00:00.000000000Z".into(), true,
+                            )
+                        }.unwrap();
                         c.seal_deferred_full_checkpoint(&next, route, epoch, &first).await.unwrap();
                     }
                     let checkpoint = Box::pin(c.checkpoint_continuous_deferred_body_policy(
@@ -18159,7 +18175,7 @@ async fn run_body_execution(case: BodyCase) {
                     );
                     // Replaying a checkpoint performs a real recovery mount.
                     // Keep that invalidation in the separate stale-writer case.
-                    if idle_sg || recovered_writer || follow_v7 || (writer_home && !stale_writer) { continue; }
+                    if idle_sg || takeover || follow_v7 || (writer_home && !stale_writer) { continue; }
                     assert_eq!(
                         Box::pin(c.checkpoint_published_deferred_body(
                             leader,
@@ -18200,14 +18216,21 @@ async fn run_body_execution(case: BodyCase) {
                         let record = ordinary_home::v7_history(&tr, settled).await;
                         Some((record, ordinary_home::original_receipt(&c, route, &next).await))
                     } else { None };
+                    let original = if interrupted_v7 {
+                        Some(ordinary_home::original_receipt(&c, route, &next).await)
+                    } else { None };
                     Box::pin(crate::daemon::drive::fixture_incremental_gap(
                         crate::daemon::executor::DeviceCatalog {
                             catalog: std::sync::Arc::new(c.clone()), serial:serial.clone(),route,storage:Default::default(),
                         },
                         owner.clone(),epoch,pool.id,barcode,
                         crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
-                        &library, scenario,
+                        &library, scenario, &next,
                     )).await;
+                    if let Some(receipt) = original {
+                        assert_eq!(ordinary_home::original_receipt(&c, route, &next).await, receipt);
+                        assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), settled);
+                    }
                     if recovered_writer || follow_v7 {
                         let head = c.observed_active_volume_index(&serial, volume_id).await.unwrap();
                         assert!(!head.incremental);
@@ -18248,10 +18271,12 @@ async fn run_body_execution(case: BodyCase) {
                 }
                 if let Some(scenario) = ordinary_copy {
                     Box::pin(ordinary_home::direct(home_fixture, &device, &intents[1], scenario)).await;
+                } else if let Some(fault) = isolation {
+                    Box::pin(ordinary_home::late_isolation(home_fixture, &device, fault, original_writer)).await;
                 } else if let Some(fault @ (incremental_home::Writer::ChangedVcr | incremental_home::Writer::Moved)) = writer {
                     Box::pin(incremental_home::reject_changed_writer(home_fixture, &device, original_writer.unwrap(), fault)).await;
-                } else if writer == Some(incremental_home::Writer::Conflict) {
-                    Box::pin(incremental_home::writer_conflict(home_fixture, &device, original_writer.unwrap())).await;
+                } else if let Some(fault @ (incremental_home::Writer::Conflict | incremental_home::Writer::ReplayVci(_))) = writer {
+                    Box::pin(incremental_home::writer_conflict(fault, home_fixture, &device, original_writer.unwrap())).await;
                 } else if let Some(fault) = home_fault {
                     Box::pin(incremental_home::recover_interruption(home_fixture, fault)).await;
                 } else if idle_preflight {
@@ -18370,7 +18395,8 @@ async fn run_body_execution(case: BodyCase) {
                 }
                 // After actual PR takeover the former initiator is fenced.
                 let successor;
-                let reader = if ordinary_copy == Some(ordinary_home::Case::LateDrive) {
+                let reader = if ordinary_copy == Some(ordinary_home::Case::Isolation(ordinary_home::Isolation::Takeover))
+                    || matches!(isolation, Some(ordinary_home::Isolation::Takeover | ordinary_home::Isolation::Resume)) {
                     successor = library.drive_as(0, 2);
                     &successor
                 } else {

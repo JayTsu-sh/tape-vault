@@ -110,11 +110,19 @@ fn ordinary_a2_settled_v7_allows_append_and_versioned_get_before_home() {
     run_body_fixture(BodyCase::IncrementalHomeUnload(IncrementalHome::AfterV7));
 }
 
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，双记录 v7 实读后中断，原任务换届接管归槽并按版本回读"]
+fn ordinary_a2_takeover_after_final_readback_resumes_original_home() {
+    run_body_fixture(BodyCase::IncrementalHomeUnload(
+        IncrementalHome::InterruptedV7,
+    ));
+}
+
 pub(super) async fn original_receipt(
     c: &ManagedCatalog,
     route: ActiveLibraryRoute,
     intent: &crate::managed_catalog::ActiveFileIntent,
-) -> crate::managed_catalog::CommitReceipt {
+) -> (crate::managed_catalog::CommitReceipt, Vec<u8>) {
     let crate::managed_catalog::UploadReceiptOutcome::Committed(original) = c
         .active_upload_receipt(&intent.request(), route, 1 << 20)
         .await
@@ -127,7 +135,14 @@ pub(super) async fn original_receipt(
         (intent.file_id, 1)
     );
     assert_eq!(original.receipt.operation_id, intent.operation_id);
-    original.receipt
+    let key = crate::managed_catalog::upload_receipts::record_key(
+        intent.namespace,
+        intent.request_epoch,
+        intent.operation_id,
+    );
+    let tr = c.db.create_trx().unwrap();
+    let raw = tr.get(&key, false).await.unwrap().unwrap();
+    (original.receipt, raw.to_vec())
 }
 
 pub(super) async fn v7_history(
@@ -162,6 +177,105 @@ pub(super) async fn v7_history(
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn fixture_settled_v7(&self, full: ActiveIndexIdentity, sealed: &[u8]) {
+        let tr = self.db.create_trx().unwrap();
+        assert!(
+            active_volume::deferred_ip_debt_at(&tr, full.volume_uuid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tr.get(
+                &active_volume::deferred_maintenance_key(full.volume_uuid),
+                false
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(v7_history(&tr, full).await, sealed);
+    }
+
+    pub(crate) async fn fixture_interrupted_v7(
+        &self,
+        full: ActiveIndexIdentity,
+        original: &crate::managed_catalog::ActiveFileIntent,
+        trace: &[SimCommandTiming],
+        before: &SimCartridge,
+        after: &SimCartridge,
+    ) -> Vec<u8> {
+        use crate::tape::commands::BATCH_RECORD_BYTES;
+        assert_dp_first(trace, full, &before.partitions[1].objects);
+        assert!(after.partitions[1].objects == before.partitions[1].objects);
+        let lengths = multi_record::assert_pair(after, full);
+        assert_eq!(
+            ip_readback::assert_final_full_readback(trace, full.location.start_block, false),
+            lengths.map(|n| [0, BATCH_RECORD_BYTES, n - BATCH_RECORD_BYTES, 0])
+        );
+        let mut writes = Vec::new();
+        let mut attributes = Vec::new();
+        let mut marks = 0;
+        for cmd in trace {
+            match cmd.cdb[0] {
+                opcode::WRITE_6 => {
+                    assert_eq!(cmd.status, Some(0));
+                    writes.push(cmd.transferred_bytes.unwrap());
+                }
+                opcode::WRITE_ATTRIBUTE => {
+                    assert_eq!(cmd.status, Some(0));
+                    attributes.push(cmd.cdb[7]);
+                }
+                opcode::WRITE_FILEMARKS_6 if cmd.cdb != cdb::write_filemarks(0) => {
+                    assert_eq!(cmd.status, Some(0));
+                    assert_eq!(cmd.cdb[2..5], [0, 0, 1]);
+                    marks += 1;
+                }
+                opcode::LOAD_UNLOAD => panic!("结清之前不得退带"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            writes,
+            [BATCH_RECORD_BYTES, lengths[0] - BATCH_RECORD_BYTES]
+        );
+        assert_eq!(attributes, [0, 1]);
+        assert_eq!(marks, 2);
+        let tr = self.db.create_trx().unwrap();
+        let volume = full.volume_uuid;
+        let tail = tr
+            .get(
+                &volume_write_binding::append_tail_key(original.namespace, volume),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            volume_write_binding::current_append_eod(&tail, original.owner_epoch, full).unwrap(),
+            Some(before.partitions[1].objects.len() as u64)
+        );
+        assert_eq!(
+            active_volume::deferred_ip_debt_at(&tr, volume)
+                .await
+                .unwrap(),
+            Some(full)
+        );
+        for key in [
+            active_volume::deferred_maintenance_history_key(full),
+            active_volume::deferred_ip_catchup_history_key(full),
+        ] {
+            assert!(tr.get(&key, false).await.unwrap().is_none());
+        }
+        let sealed = tr
+            .get(&active_volume::deferred_maintenance_key(volume), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((sealed.len(), sealed[32]), (323, 7));
+        sealed.to_vec()
+    }
+
     pub(crate) fn fixture_assert_ordinary_home(
         trace: &[SimCommandTiming],
         full: ActiveIndexIdentity,
@@ -223,9 +337,7 @@ pub(super) enum Case {
     StableRecovery,
     MissingMember,
     MissingTail,
-    LateSeal,
-    LateDrive,
-    LateVolume,
+    Isolation(Isolation),
     Controller,
     Reset,
 }
@@ -275,19 +387,19 @@ fn ordinary_a2_missing_tail_keeps_independent_mount() {
 #[test]
 #[ignore = "隔离 FDB，缺失卷尾时挂载后到达的隔离阻止封存"]
 fn ordinary_a2_missing_tail_checks_isolation_at_seal() {
-    run_body_fixture(BodyCase::OrdinaryHome(Case::LateSeal));
+    run_body_fixture(BodyCase::OrdinaryHome(Case::Isolation(Isolation::Seal)));
 }
 
 #[test]
 #[ignore = "隔离 FDB，接管恢复 v7 时末次发令后迟到的原写驱隔离阻止结清"]
 fn ordinary_a2_takeover_stale_tail_checks_isolation_at_settlement() {
-    run_body_fixture(BodyCase::OrdinaryHome(Case::LateDrive));
+    run_body_fixture(BodyCase::OrdinaryHome(Case::Isolation(Isolation::Takeover)));
 }
 
 #[test]
 #[ignore = "隔离 FDB，缺失卷尾时末次发令后的卷隔离阻止结清"]
 fn ordinary_a2_missing_tail_checks_isolation_at_settlement() {
-    run_body_fixture(BodyCase::OrdinaryHome(Case::LateVolume));
+    run_body_fixture(BodyCase::OrdinaryHome(Case::Isolation(Isolation::Volume)));
 }
 
 #[test]
@@ -336,11 +448,8 @@ pub(super) async fn direct(
             || true,
         ))
     };
-    if matches!(
-        scenario,
-        Case::LateSeal | Case::LateDrive | Case::LateVolume
-    ) {
-        return Box::pin(late_isolation(fixture, device, scenario)).await;
+    if let Case::Isolation(fault) = scenario {
+        return Box::pin(late_isolation(fixture, device, fault, None)).await;
     }
     if matches!(scenario, Case::StableVcr | Case::StableRecovery) {
         use crate::scsi::onboarding_test_fixture::SimQuirks;
@@ -1137,13 +1246,27 @@ async fn recover(
         .unwrap();
 }
 
-// Pause the public operation when it yields to FDB after finishing the
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Isolation {
+    Seal,
+    Resume,
+    Takeover,
+    Volume,
+    Idle,
+}
+
+// Pause the public operation when it yields to FDB after the mount or
 // physical pair. No production hook, device command or extra catalog key.
-async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
-    let takeover = scenario == Case::LateDrive;
-    let before_seal = scenario == Case::LateSeal;
+pub(super) async fn late_isolation(
+    f: Fixture<'_>,
+    device: &SimTransport,
+    fault: Isolation,
+    mut session: Option<Box<crate::ltfs::volume::VolumeSession>>,
+) {
+    let takeover = matches!(fault, Isolation::Takeover | Isolation::Resume);
+    let before_seal = fault == Isolation::Seal;
+    use crate::managed_catalog::DeviceClaim;
     use crate::managed_catalog::drive_ownership::{current, owner_key, store};
-    use crate::managed_catalog::{DeviceClaim, WriteFault};
     use crate::scsi::reservation::{FenceOutcome, fence_expected};
     use std::task::Poll;
 
@@ -1155,10 +1278,10 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
         reservation,
         library,
         barcode,
-        settled: full,
+        settled: base,
     } = f;
     let ns = route.route.namespace;
-    let volume = full.volume_uuid;
+    let volume = base.volume_uuid;
     let tail = volume_write_binding::append_tail_key(ns, volume);
     let pending = active_volume::deferred_maintenance_key(volume);
     let tr = c.db.create_trx().unwrap();
@@ -1166,13 +1289,22 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
         .await
         .unwrap();
     drop(tr);
-    let successor;
+    let mut successor;
     let (writer_epoch, key, drive, version) = if takeover {
-        // The old writer sealed v7 but never overwrote the IP.
+        // v6 has both indices on tape but no VCI. v7 has not overwritten IP.
         let before = library.cartridge(barcode).unwrap();
-        assert!(library.with_cartridge_mut(barcode, |cart| change_block_size(cart, 1)));
+        if base.incremental {
+            device.inject(Fault {
+                opcode: opcode::WRITE_ATTRIBUTE,
+                action: FaultAction::HostError(3),
+                after: 0,
+                remaining: 1,
+            });
+        } else {
+            assert!(library.with_cartridge_mut(barcode, |cart| change_block_size(cart, 1)));
+        }
         assert!(
-            Box::pin(c.checkpoint_ip_for_unload(
+            Box::pin(c.checkpoint_ip_for_unload_in_session(
                 serial,
                 route,
                 epoch,
@@ -1180,12 +1312,15 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
                 reservation,
                 device,
                 true,
+                session.take(),
                 || true,
             ))
             .await
             .is_err()
         );
-        assert!(library.with_cartridge_mut(barcode, |cart| *cart = before));
+        if !base.incremental {
+            assert!(library.with_cartridge_mut(barcode, |cart| *cart = before));
+        }
         let mut next = original.clone();
         next.claim = DeviceClaim {
             node: 2,
@@ -1206,7 +1341,35 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
         tr.commit().await.unwrap();
         let new_epoch = c.bind_volume_writer(serial, route, &next).await.unwrap();
         assert!(new_epoch > epoch);
-        (new_epoch, key, &successor, 7)
+        if fault == Isolation::Resume {
+            // The post-mount check is read-only. Commit the isolation before
+            // that transaction obtains its read version.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let once = AtomicBool::new(false);
+            let catalog = c.clone();
+            let serial = serial.to_owned();
+            let owner = original.clone();
+            successor.before_command = Some(Box::new(move |cmd| {
+                if cmd[0] == opcode::READ_6 && !once.swap(true, Ordering::SeqCst) {
+                    futures_executor::block_on(report_isolation(
+                        &catalog, &serial, route, &owner, epoch, true,
+                    ));
+                }
+            }));
+        }
+        (
+            new_epoch,
+            key,
+            &successor,
+            if base.incremental { 6 } else { 7 },
+        )
+    } else if base.incremental && !before_seal {
+        (
+            epoch,
+            reservation,
+            device,
+            if fault == Isolation::Idle { 4 } else { 6 },
+        )
     } else {
         let tr = c.db.create_trx().unwrap();
         tr.clear(&tail);
@@ -1215,30 +1378,56 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
     };
     let tr = c.db.create_trx().unwrap();
     let saved_tail = tr.get(&tail, false).await.unwrap();
-    assert_eq!(saved_tail.is_some(), takeover);
+    assert_eq!(
+        saved_tail.is_some(),
+        takeover || (base.incremental && !before_seal)
+    );
     if let Some(raw) = &saved_tail {
         assert_eq!(
-            volume_write_binding::current_append_eod(raw, writer_epoch, full).unwrap(),
-            None
+            volume_write_binding::current_append_eod(raw, writer_epoch, base)
+                .unwrap()
+                .is_some(),
+            !takeover
         );
     }
     drop(tr);
     let start = drive.command_log().len();
-    let boundary = if before_seal {
+    let after_mount = before_seal || fault == Isolation::Resume;
+    let boundary = if after_mount {
         opcode::READ_6
     } else {
         opcode::WRITE_ATTRIBUTE
     };
-    let mut work = Box::pin(c.checkpoint_ip_for_unload(
-        serial,
-        route,
-        writer_epoch,
-        volume,
-        key,
-        drive,
-        true,
-        || true,
-    ));
+    let mut work = Box::pin(async {
+        if fault == Isolation::Idle {
+            c.checkpoint_deferred_maintenance_at(
+                serial,
+                route,
+                writer_epoch,
+                volume,
+                key,
+                drive,
+                false,
+                || true,
+                chrono::Utc::now() + chrono::Duration::seconds(301),
+            )
+            .await
+        } else {
+            c.checkpoint_ip_for_unload_in_session(
+                serial,
+                route,
+                writer_epoch,
+                volume,
+                key,
+                drive,
+                true,
+                session,
+                || true,
+            )
+            .await
+            .map(|done| done.map(|completion| completion.index))
+        }
+    });
     std::future::poll_fn(|cx| {
         assert!(
             work.as_mut().poll(cx).is_pending(),
@@ -1257,8 +1446,14 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
             .iter()
             .filter(|&&op| op == opcode::WRITE_ATTRIBUTE)
             .count(),
-        if before_seal { 0 } else { 2 }
+        if after_mount { 0 } else { 2 }
     );
+    if takeover && base.incremental {
+        assert!(
+            !issued[start..].contains(&opcode::WRITE_6),
+            "接管不得重写 v6 索引"
+        );
+    }
     let tr = c.db.create_trx().unwrap();
     let plan = tr.get(&pending, false).await.unwrap();
     assert_eq!(
@@ -1266,6 +1461,77 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
         (!before_seal).then_some(version)
     );
     drop(tr);
+    if fault != Isolation::Resume {
+        report_isolation(c, serial, route, &original, epoch, takeover).await;
+    }
+    let result = work.await;
+
+    if base.incremental {
+        // A second attempt under the still-active restriction must leave
+        // the original plan untouched before even remounting the volume.
+        assert!(
+            Box::pin(c.checkpoint_ip_for_unload(
+                serial,
+                route,
+                writer_epoch,
+                volume,
+                key,
+                drive,
+                true,
+                || true,
+            ))
+            .await
+            .is_err()
+        );
+    }
+    let tr = c.db.create_trx().unwrap();
+    assert_eq!(
+        active_volume::deferred_ip_debt_at(&tr, volume)
+            .await
+            .unwrap(),
+        Some(base),
+        "实读后出现隔离，不得结清"
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        c.observed_active_volume_index(serial, volume)
+            .await
+            .unwrap(),
+        base
+    );
+    assert_eq!(drive.command_log().len(), issued.len());
+    assert_eq!(
+        tr.get(&pending, false).await.unwrap().as_deref(),
+        plan.as_deref()
+    );
+    assert_eq!(
+        tr.get(&tail, false).await.unwrap().as_deref(),
+        saved_tail.as_deref()
+    );
+    let mut target = base;
+    if base.incremental {
+        target.generation += 1;
+    }
+    assert!(
+        tr.get(
+            &active_volume::deferred_maintenance_history_key(target),
+            false
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+async fn report_isolation(
+    c: &ManagedCatalog,
+    serial: &str,
+    route: ActiveLibraryRoute,
+    original: &crate::managed_catalog::drive_ownership::DriveReadOwner,
+    epoch: u64,
+    takeover: bool,
+) {
+    use crate::managed_catalog::WriteFault;
     let error = TapeMonitorError {
         operation: "write".into(),
         cdb: vec![10, 0, 0, 0, 0, 0],
@@ -1281,7 +1547,7 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
     c.record_write_isolation(
         serial,
         route,
-        &original,
+        original,
         Some(epoch),
         Uuid::new_v4(),
         if takeover {
@@ -1294,33 +1560,4 @@ async fn late_isolation(f: Fixture<'_>, device: &SimTransport, scenario: Case) {
     )
     .await
     .unwrap();
-    let result = work.await;
-
-    let tr = c.db.create_trx().unwrap();
-    assert_eq!(
-        active_volume::deferred_ip_debt_at(&tr, volume)
-            .await
-            .unwrap(),
-        Some(full),
-        "实读后出现隔离，不得结清"
-    );
-    assert!(result.is_err());
-    assert_eq!(drive.command_log().len(), issued.len());
-    assert_eq!(
-        tr.get(&pending, false).await.unwrap().as_deref(),
-        plan.as_deref()
-    );
-    assert_eq!(
-        tr.get(&tail, false).await.unwrap().as_deref(),
-        saved_tail.as_deref()
-    );
-    assert!(
-        tr.get(
-            &active_volume::deferred_maintenance_history_key(full),
-            false
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
 }

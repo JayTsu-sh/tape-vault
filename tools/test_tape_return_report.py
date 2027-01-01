@@ -107,6 +107,55 @@ def a2_home(dp_records=2, ip_records=3):
     return raw
 
 
+class A1WriterWindow(unittest.TestCase):
+    def measure(self, gap, *, periodic_block=21, records=2, predecessor=True, initial=VCR):
+        period = periodic_index(FULL_WRITE, TAIL_WRITE)
+        if periodic_block is not None:
+            period = period[:-3] + read_index(1, periodic_block, 2)[:-2]
+        original = read_index(1, 21, records)
+        history = [locate(1, 15), INDEX_READ, INDEX_READ, locate(1), POSITION] if predecessor else []
+        end = [initial, report.SPACE_EOD, POSITION]
+        dp = [TEST_READY, initial, *VCI, *original, *history, *original, *end,
+              locate(1), LEADING_MARK, TAIL_WRITE, TRAILING_MARK, SYNC,
+              POSITION, VCR, locate(1, 2), report.LABEL_READ, locate(0, 2), report.LABEL_READ,
+              *read_index(0, 4, 1), initial]
+        ip = [locate(0, 4), LEADING_MARK, TAIL_WRITE, TRAILING_MARK, SYNC, VCR,
+              *WRITE_VCI, POSITION, *VCI, VCR, *read_index(0, 4, 1), *read_index(1, 41, 1), *end]
+        rows = (index_rows(period, "dp") + gap + index_rows(dp, "forced_dp", 3)
+                + index_rows(ip, start=5) + [cmd(8, UNLOAD), dict(tail()[1], offset_s="10")])
+        stages = dict(all=dict(total=len(rows), s=12.25), dp=dict(total=len(period), s=1),
+                      get=dict(total=len(gap), s=1), forced_dp=dict(total=len(dp), s=3),
+                      ip=dict(total=len(ip), s=3), unload=dict(total=2, s=4.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        return report.measure("A1", events(), rows, capture)["forced"]["joint"]
+
+    def test_direct_vcr_keeps_periodic_increment_after_queries_or_get(self):
+        for raw in ([FULL_STATUS], [locate(1, 17), bytes.fromhex("080100000400")], [SYNC]):
+            gap = index_rows(raw, "get", 1)
+            with self.subTest(gap=raw):
+                self.assertEqual(self.measure(gap)["writer_crossings"], 2)
+                with self.assertRaisesRegex(ValueError, "DP 增量起点不一致"):
+                    self.measure(gap, periodic_block=22)
+            for bad in (dict(predecessor=False), dict(records=1), dict(records=3),
+                        dict(periodic_block=None, records=1)):
+                with self.subTest(gap=raw, change=bad), self.assertRaises(ValueError):
+                    self.measure(gap, **bad)
+
+    def test_listed_admission_cannot_borrow_vcr_across_foreground_commands(self):
+        # 仅查卷尾而未逐记录复读的周期收尾具有直接 VCR 基准。
+        args = dict(periodic_block=None, initial=report.LIST_VCR)
+        probe = dict(cmd(1, audit.INQUIRY_SERIAL, "get"), source="bg")
+        self.assertIn("admission", self.measure([probe], **args)["vcr_recheck_s"])
+        for raw in ([FULL_STATUS], [locate(1, 17), bytes.fromhex("080100000400")]):
+            with self.subTest(gap=raw), self.assertRaises(ValueError):
+                self.measure(index_rows(raw, "get", 1), **args)
+
+    def test_original_writer_cannot_reuse_periodic_increment_after_load_or_write(self):
+        for raw in ([UNLOAD, audit.LOAD], [TAIL_WRITE], [LEADING_MARK, FULL_STATUS]):
+            with self.subTest(gap=raw), self.assertRaises(ValueError):
+                self.measure(index_rows(raw, "get", 1))
+
+
 class A2LoadWindow(unittest.TestCase):
     def layout(self, prior, *, label_first=False):
         home = a2_home()
@@ -196,6 +245,33 @@ class ReturnTiming(unittest.TestCase):
                 self.assertEqual(measure(44, writes)["periodic"]["index_writes"], len(writes))
                 with self.assertRaises(ValueError):
                     measure(42, writes)
+
+    def test_a2_get_keeps_periodic_dp_identity_and_record_boundaries(self):
+        get = [locate(1, 37), bytes.fromhex("080100000400")]
+
+        def measure(block=44, records=2, gap=get, writes=(FULL_WRITE, TAIL_WRITE)):
+            periodic = periodic_index(*writes)[:-3] + read_index(1, block, len(writes))[:-2]
+            dp = index_rows(periodic, "dp")
+            if writes[-1] == FULL_WRITE:
+                dp[-4]["status"] = GOOD
+            between = index_rows(gap, "get", 1)
+            ip = index_rows(a2_home(records), start=4)
+            rows = dp + between + ip + [cmd(8, UNLOAD), dict(tail()[1], offset_s="10")]
+            stages = dict(all=dict(total=len(rows), s=12.25), dp=dict(total=len(dp), s=1),
+                          get=dict(total=len(between), s=1), ip=dict(total=len(ip), s=6),
+                          unload=dict(total=2, s=4.25))
+            capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+            return report.measure("A2", events(), rows, capture)["forced"]
+
+        self.assertEqual(measure()["index_writes"], 3)
+        for change in (dict(block=42, records=3), dict(block=42), dict(records=3),
+                       dict(writes=(FULL_WRITE, FULL_WRITE))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                measure(**change)
+        # A new load or an intervening write has its own DP boundary.
+        for gap in ([UNLOAD, audit.LOAD], [TAIL_WRITE]):
+            with self.subTest(gap=gap):
+                self.assertEqual(measure(block=42, gap=gap)["index_writes"], 3)
 
     def test_a2_distinguishes_dp_old_ip_and_both_new_ip_reads(self):
         forced = report.measure("A2", events(), index_rows(a2_home()) + tail())["forced"]
@@ -980,7 +1056,8 @@ class ReturnTiming(unittest.TestCase):
                   SYNC, VCR, *WRITE_VCI, POSITION, *VCI, VCR, locate(1), POSITION, FULL_STATUS]
         original = [locate(1, 21), POSITION, *records]
         initial = [*original, locate(1), POSITION]
-        admission = [TEST_READY, listed, *VCI, *initial, *original, *end]
+        history = [locate(1, 15), INDEX_READ, INDEX_READ, locate(1), POSITION]
+        admission = [TEST_READY, listed, *VCI, *initial, *history, *original, *end]
         fresh = run(admission, period=period)
         self.assertEqual(fresh["listed_vcr_reads"], 4)
         self.assertEqual(fresh["joint"]["writer_crossings"], 2)
@@ -993,13 +1070,13 @@ class ReturnTiming(unittest.TestCase):
             for at in (-1.5, -1.790):
                 with self.assertRaises(ValueError):
                     run(admission, period=period, extra=[cmd(at, injected, 'hot', ms="1")])
-        for invalid in ([listed, *end], [listed, *reversed(VCI), *initial, *original, *end],
-                        [locate(1), listed, *VCI, *initial, *original, *end],
+        for invalid in ([listed, *end], [listed, *reversed(VCI), *initial, *history, *original, *end],
+                        [locate(1), listed, *VCI, *initial, *history, *original, *end],
                         [listed, *VCI, *original, *end],
-                        [listed, *VCI, *initial, locate(1, 15), *original[1:], *end],
+                        [listed, *VCI, *initial, *history, locate(1, 16), *original[1:], *end],
                         [TEST_READY, listed, *VCI, *end],
-                        [TEST_READY, listed, *VCI, *initial, *original[:-2], *end],
-                        [TEST_READY, listed, *VCI, *initial, *original, locate(1, 2), *end]):
+                        [TEST_READY, listed, *VCI, *initial, *history, *original[:-2], *end],
+                        [TEST_READY, listed, *VCI, *initial, *history, *original, locate(1, 2), *end]):
             with self.assertRaises(ValueError):
                 run(invalid, period=period)
         for bad in ([listed, *end], [VCR, locate(0), *end], [VCR, *end[:2], VCR, *end[3:]]):
@@ -1017,8 +1094,13 @@ class ReturnTiming(unittest.TestCase):
                *read_index(0, 4, 1), listed]
         new = [*WRITE_VCI, POSITION, *VCI, VCR, *read_index(0, 4, 1), *read_index(1, 41, 1), *end]
 
-        def measure(last_write, status, block=21, history=(), initial=listed, pair=VCI, records=2, without_space=False):
+        history = [locate(1, 15), INDEX_READ, INDEX_READ, locate(1), POSITION]
+
+        def measure(last_write, status, block=21, history=history, initial=listed, pair=VCI, records=2,
+                    without_space=False, periodic_block=None):
             period = periodic_index(*([FULL_WRITE] * (records-1)), last_write)
+            if periodic_block is not None:
+                period = period[:-3] + read_index(1, periodic_block, records)[:-2]
             original = read_index(1, block, records)
             admission = [TEST_READY, initial, *pair, *original, *history, *original, *end]
             before = index_rows(admission, "forced_dp", -1)
@@ -1045,9 +1127,17 @@ class ReturnTiming(unittest.TestCase):
             with self.subTest(block=block), self.assertRaises(ValueError):
                 measure(TAIL_WRITE, CHECK, block)
         # 历史构造直接定位首条数据记录，读至尾标记。整条链结束后回查 DP EOD。
-        history = [locate(1, 15), INDEX_READ, INDEX_READ, locate(1), POSITION]
         earlier = [locate(1, 10), INDEX_READ, INDEX_READ]
+        for sample in (listed, VCR):
+            with self.subTest(initial=sample), self.assertRaises(ValueError):
+                measure(TAIL_WRITE, CHECK, history=[], initial=sample)
         self.assertNotIn("admission", measure(TAIL_WRITE, CHECK, history=history, initial=VCR)["vcr_recheck_s"])
+        # 两次准入均指向 21，周期实读的起始标记也必须与之相同。
+        for records in (1, 2):
+            with self.subTest(records=records):
+                measure(TAIL_WRITE, CHECK, initial=VCR, records=records, periodic_block=21)
+                with self.assertRaises(ValueError):
+                    measure(TAIL_WRITE, CHECK, initial=VCR, records=records, periodic_block=22)
         with self.assertRaises(ValueError):
             measure(FULL_WRITE, CHECK, history=history, initial=VCR)
         with self.assertRaises(ValueError):
