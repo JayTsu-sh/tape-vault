@@ -28,12 +28,12 @@ fn before_full_partitions(trace: &[SimCommandTiming]) -> Vec<u8> {
     path
 }
 
-pub(super) fn assert_new_pair(trace: &[SimCommandTiming]) {
+pub(super) fn assert_new_pair(trace: &[SimCommandTiming], records: usize) {
     // New full pair, including the two durability barriers. The final
     // construct read verifies the IP EOD before the return to DP.
     let commands: Vec<_> = trace.iter().map(|cmd| &cmd.cdb).collect();
     let count = |op| commands.iter().filter(|c| c[0] == op).count();
-    assert_eq!(count(opcode::WRITE_6), 2);
+    assert_eq!(count(opcode::WRITE_6), 2 * records);
     assert_eq!(count(opcode::WRITE_FILEMARKS_6), 6);
     assert_eq!(count(opcode::WRITE_ATTRIBUTE), 2);
     let written = commands
@@ -57,6 +57,10 @@ pub(super) fn assert_new_pair(trace: &[SimCommandTiming]) {
 }
 
 pub(super) fn assert_old_ip_read(trace: &[SimCommandTiming], sg: bool) {
+    assert_old_ip_records(trace, sg, 1);
+}
+
+fn assert_old_ip_records(trace: &[SimCommandTiming], sg: bool, records: usize) {
     if sg {
         assert_eq!(
             before_full_partitions(trace),
@@ -131,10 +135,12 @@ pub(super) fn assert_old_ip_read(trace: &[SimCommandTiming], sg: bool) {
         .iter()
         .rev()
         .filter(|c| c.cdb[0] == opcode::READ_6)
-        .take(3)
+        .take(records + 2)
         .map(|c| c.transferred_bytes.unwrap())
         .collect();
-    assert!(matches!(ip_reads.as_slice(), [0, n, 0] if *n > 0));
+    assert_eq!(ip_reads.len(), records + 2);
+    assert_eq!((ip_reads[0], ip_reads[records + 1]), (0, 0));
+    assert!(ip_reads[1..=records].iter().all(|n| *n > 0));
     assert_eq!(
         trace[..to_dp]
             .iter()
@@ -146,7 +152,7 @@ pub(super) fn assert_old_ip_read(trace: &[SimCommandTiming], sg: bool) {
     );
 }
 
-fn no_mutations(commands: &[SimCommandTiming]) {
+pub(super) fn no_mutations(commands: &[SimCommandTiming]) {
     assert!(!commands.iter().any(|r| matches!(
         r.cdb[0],
         opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE | opcode::LOAD_UNLOAD
@@ -164,7 +170,11 @@ pub(super) struct Fixture<'a> {
     pub settled: crate::managed_catalog::ActiveIndexIdentity,
 }
 
-pub(super) async fn idle_dp_full(fixture: Fixture<'_>, device: &SimTransport) {
+pub(super) async fn idle_dp_full(
+    fixture: Fixture<'_>,
+    device: &SimTransport,
+    multi_record: Option<super::multi_record::Case>,
+) {
     let Fixture {
         catalog: c,
         serial,
@@ -193,14 +203,21 @@ pub(super) async fn idle_dp_full(fixture: Fixture<'_>, device: &SimTransport) {
     .unwrap()
     .unwrap();
     let trace = device.finish_timing();
-    assert_old_ip_read(&trace, true);
+    assert_old_ip_records(
+        &trace,
+        true,
+        multi_record.map_or(1, super::multi_record::Case::old_records),
+    );
     let first_mark = trace
         .iter()
         .position(|c| c.cdb[0] == opcode::WRITE_FILEMARKS_6)
         .unwrap();
     assert_periodic_end(&trace[first_mark..], Vcr::Valid);
     let count = |op| trace.iter().filter(|c| c.cdb[0] == op).count();
-    assert_eq!(count(opcode::WRITE_6), 1);
+    assert_eq!(
+        count(opcode::WRITE_6),
+        if multi_record.is_some() { 2 } else { 1 }
+    );
     let marks: Vec<_> = trace
         .iter()
         .filter(|c| c.cdb[0] == opcode::WRITE_FILEMARKS_6)
@@ -246,6 +263,11 @@ pub(super) async fn idle_dp_full(fixture: Fixture<'_>, device: &SimTransport) {
             .is_err()
     );
     drop(tr);
+
+    if let Some(scenario) = multi_record {
+        super::multi_record::catch_up(&fixture, device, full, scenario).await;
+        return;
+    }
 
     // The original return must copy this exact Full to IP without another DP write.
     let pair = Box::pin(c.checkpoint_ip_for_unload_in_session(

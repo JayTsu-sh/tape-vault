@@ -197,7 +197,7 @@ pub(super) fn assert_final_full_readback(
     trace: &[SimCommandTiming],
     dp_start: u64,
     missing_baseline: bool,
-) {
+) -> [Vec<usize>; 2] {
     let barrier = trace
         .iter()
         .rposition(|cmd| cmd.cdb == cdb::write_filemarks(0) && cmd.status == Some(0))
@@ -221,24 +221,30 @@ pub(super) fn assert_final_full_readback(
     let dp = cdb::locate_16(1, dp_start - 1, true, false);
     let ip_end = cdb::locate_eod_16(0);
     let dp_end = cdb::locate_eod_16(1);
-    for (start, end) in [
+    let readbacks = [
         (ip.as_slice(), ip_end.as_slice()),
         (dp.as_slice(), dp_end.as_slice()),
-    ] {
+    ]
+    .map(|(start, end)| {
         let begin = tail.iter().position(|r| r.cdb == start).unwrap();
         let eod = tail.iter().position(|r| r.cdb == end).unwrap();
         let reads = &tail[begin + 1..eod];
-        let records = reads.iter().filter(|r| r.cdb[0] == opcode::READ_6).count();
-        assert!(records >= 3, "opening mark, XML and closing mark");
+        let records: Vec<_> = reads
+            .iter()
+            .filter(|r| r.cdb[0] == opcode::READ_6)
+            .map(|r| r.transferred_bytes.unwrap())
+            .collect();
+        assert!(records.len() >= 3, "opening mark, XML and closing mark");
         assert_eq!(
             reads
                 .iter()
                 .filter(|r| r.cdb[0] == opcode::READ_POSITION)
                 .count(),
-            records + 1
+            records.len() + 1
         );
         assert_eq!(tail[eod + 1].cdb[0], opcode::READ_POSITION);
-    }
+        records
+    });
     if missing_baseline {
         assert!(
             !trace[barrier + 1..]
@@ -246,7 +252,7 @@ pub(super) fn assert_final_full_readback(
                 .any(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE)
         );
         assert_eq!(locates, [dp, dp_end, ip, ip_end, dp_end]);
-        return;
+        return readbacks;
     }
     assert_eq!(locates, [ip, ip_end, dp, dp_end]);
     let end = tail
@@ -255,4 +261,5 @@ pub(super) fn assert_final_full_readback(
         .unwrap();
     let last_vcr = tail.iter().rposition(|cmd| vcr_read(&cmd.cdb)).unwrap();
     assert!(last_vcr > end, "final VCR must also cover the return to DP");
+    readbacks
 }

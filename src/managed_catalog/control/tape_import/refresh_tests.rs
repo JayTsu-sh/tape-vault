@@ -1,5 +1,6 @@
 mod incremental_home;
 mod ip_readback;
+mod multi_record;
 mod paged_publication;
 
 use ip_readback::{IpFault, IpOutcome};
@@ -3951,6 +3952,7 @@ enum BodyCase {
     MixedWrite(u8),
     CommonHot,
     IdleIncrementalSg,
+    MultiRecord(multi_record::Case),
     IdleIncrementalSgPreflight,
     CommonIncrementalHome(bool),
     IncrementalWriterHome(incremental_home::Writer),
@@ -4365,18 +4367,26 @@ async fn assert_migrated_shared_versions(
 }
 
 async fn run_body_execution(case: BodyCase) {
+    let multi_record = match case {
+        BodyCase::MultiRecord(scenario) => Some(scenario),
+        _ => None,
+    };
+    let multi_writer = multi_record == Some(multi_record::Case::IncrementalHome);
     let home_fault = match case {
         BodyCase::IncrementalHomeFault(fault) => Some(fault),
         _ => None,
     };
     let writer = match case {
         BodyCase::IncrementalWriterHome(writer) => Some(writer),
+        _ if multi_writer => Some(incremental_home::Writer::Continuous),
         _ => None,
     };
     let writer_home = writer.is_some();
     let stale_writer = writer == Some(incremental_home::Writer::Reopened);
     let idle_preflight = case == BodyCase::IdleIncrementalSgPreflight;
-    let idle_sg = idle_preflight || case == BodyCase::IdleIncrementalSg;
+    let idle_sg = idle_preflight
+        || case == BodyCase::IdleIncrementalSg
+        || (multi_record.is_some() && !multi_writer);
     let incremental_sg_home = case == BodyCase::CommonIncrementalHome(true);
     let incremental_home = writer_home || matches!(case, BodyCase::CommonIncrementalHome(_));
     let worker_home = match case {
@@ -4926,6 +4936,9 @@ async fn run_body_execution(case: BodyCase) {
             );
             path
         });
+        if let Some(scenario) = multi_record {
+            multi_record::seed(&device, reservation, scenario);
+        }
         let mut volume = LtfsVolume::mount(&device).unwrap();
         volume.set_reservation_guard(Some(reservation));
         let base = volume.verified_committed_index_construct().unwrap();
@@ -18208,7 +18221,11 @@ async fn run_body_execution(case: BodyCase) {
                 } else if idle_preflight {
                     Box::pin(incremental_home::check_preflight(home_fixture, &device, true)).await;
                 } else if idle_sg {
-                    Box::pin(incremental_home::idle_dp_full(home_fixture, &device)).await;
+                    Box::pin(incremental_home::idle_dp_full(home_fixture, &device, multi_record)).await;
+                    if multi_record == Some(multi_record::Case::LostSecondWrite) {
+                        std::fs::remove_dir_all(root).unwrap();
+                        return;
+                    }
                 } else if case == BodyCase::CommonHot {
                     use crate::scsi::cdb::opcode;
                     if incremental_home && !incremental_sg_home && !writer_home {
@@ -18262,22 +18279,29 @@ async fn run_body_execution(case: BodyCase) {
                         } else {
                             incremental_home::assert_retained_home(&trace);
                         }
-                        incremental_home::assert_new_pair(&trace);
+                        incremental_home::assert_new_pair(&trace, if multi_writer { 2 } else { 1 });
+                        if multi_writer {
+                            let cart = library.cartridge(barcode).unwrap();
+                            let eod = cart.partitions[1].objects.len() as u64;
+                            multi_record::assert_pair(&cart, full);
+                            c.verify_settled_writer_boundary(&serial, route, epoch, full, eod).await.unwrap();
+                            assert!(c.verify_settled_writer_boundary(&serial, route, epoch, full, eod - 1).await.is_err());
+                        }
                         let tr = c.db.create_trx().unwrap();
                         assert!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap().is_none());
                         assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), full);
                     }
                     let mut partition = None;
-                    let mut writes = [None; 2];
+                    let mut writes = [Vec::new(), Vec::new()];
                     let mut reads = [Vec::new(), Vec::new()];
                     for command in &trace {
                         match command.cdb[0] {
                             opcode::LOCATE_16 => partition = Some(command.cdb[3] as usize),
                             opcode::WRITE_6 => {
-                                writes[partition.unwrap()] = Some(command.requested_bytes);
+                                writes[partition.unwrap()].push(command.requested_bytes);
                                 reads.iter_mut().for_each(Vec::clear);
                             }
-                            opcode::READ_6 if writes.iter().all(Option::is_some) => {
+                            opcode::READ_6 if writes.iter().all(|part| !part.is_empty()) => {
                                 // Filemarks and short variable records both return CHECK
                                 // CONDITION. The strict reader validated their sense above.
                                 reads[partition.unwrap()].push(command.transferred_bytes.unwrap());
@@ -18285,8 +18309,11 @@ async fn run_body_execution(case: BodyCase) {
                             _ => {}
                         }
                     }
-                    for (records, written) in reads.iter().zip(writes) {
-                        assert_eq!(records, &[0, written.unwrap(), 0]);
+                    for (records, mut written) in reads.iter().zip(writes) {
+                        assert_eq!(written.len(), if multi_writer { 2 } else { 1 });
+                        written.insert(0, 0);
+                        written.push(0);
+                        assert_eq!(*records, written);
                     }
                 }
                 if case == BodyCase::CommonDpFull {
