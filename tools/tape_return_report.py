@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 from collections import Counter
+from math import ulp
 from pathlib import Path
 from typing import Optional
 
@@ -539,10 +540,28 @@ def check_ip_only(commands):
     admission = [TEST_READY, MODE_DEVICE, VCR, VCR, *VCI]
     start = len(admission)
     require(raw[:start] == admission, "A2 的 IP 覆盖或归槽准入核验不完整")
+    # 卷标前置的 SG 路径保留每次模式与带位检查。后续共用的历史动作核对
+    # 会略过这些查询，但仍须核验各文件标记状态和退带前的 PR。
+    if raw[start:start+2] == [locate(1, 2), LABEL_READ]:
+        marker = start + 2
+        require(marker < len(raw) and raw[marker][:4] == locate(1, 4)[:4],
+                "A2 读取卷标后缺少 DP Full 定位")
+        records = [POSITION, *([INDEX_READ, POSITION] * 3)]
+        dp = [raw[marker], *records, locate(1), POSITION]
+        ip = [locate(0, 4), *records, locate(0), POSITION]
+        checks = [
+            *dp, POSITION, SYNC, POSITION, *dp, locate(0, 2), LABEL_READ, *ip,
+            locate(0, 4), MODE_DEVICE, POSITION, LEADING_MARK, write, TRAILING_MARK,
+            POSITION, SYNC, POSITION, *ip, VCR,
+            VCI[0], WRITE_VCI[0], VCI[0], VCI[1], WRITE_VCI[1], VCI[1],
+            *ip, raw[marker], *records, *SG_DP_EXIT,
+        ]
+        require(raw[marker:] == checks, "A2 卷标后至退带的双区核验或 IP 覆盖顺序不符")
+        lane = lane[:start] + lane[marker:]
     opening = next((c for c in lane[start:] if c.raw != POSITION), None)
     require(opening is not None, "A2 缺少首次 DP 核验")
     first, _ = checked_dp_window(lane, opening)
-    seek = next((c for c in raw[start:] if c[:4] == locate(1, 4)[:4]), None)
+    seek = next((c.raw for c in lane[start:] if c.raw[:4] == locate(1, 4)[:4]), None)
     require(seek is not None, "A2 缺少本代 DP Full 定位")
     block = int.from_bytes(seek[4:12], "big")
     require(4 <= block <= 2**32-4, "A2 的 DP Full 起点不合法")
@@ -630,7 +649,7 @@ def is_drive_probe(row):
             and bytes.fromhex(row["cdb_hex"]) in DRIVE_INQUIRIES)
 
 
-def return_rows(rows, start, capture, joint):
+def return_rows(rows, start, capture, joint, return_only_end):
     """在过滤探测和早期阶段之前检查原始顺序及归槽边界。"""
     previous = None
     phase = None
@@ -649,6 +668,8 @@ def return_rows(rows, start, capture, joint):
     for row in rows:
         at = Decimal(row["offset_s"])
         require(at.is_finite() and (previous is None or at >= previous), "归槽命令时间倒退或无效")
+        if return_only_end is not None:
+            require(0 <= at < return_only_end, "命令发起时间超出归槽采集窗口")
         previous = at
         stage = row["phase"]
         if phase is None and stage not in ("forced_dp", "ip", "unload"):
@@ -680,6 +701,27 @@ def return_rows(rows, start, capture, joint):
         yield row
 
 
+def return_window(events, capture, total, joint):
+    """以客户端纳秒时间计时，兼容仅采集归槽时双精度秒相减的舍入。"""
+    stages = capture["stages"]
+    span = stages["all"]["s"]
+    end_offset = Decimal(str(span))
+    start = end_offset - total
+    if start < 0:
+        begin = events[0]["start_ns"] / 1e9
+        end = events[-1]["start_ns"] / 1e9 + events[-1]["elapsed_s"]
+        require(capture.get("begin") == begin and capture.get("end") == end
+                and span == capture["return"] == end - begin
+                and -start <= Decimal.from_float(ulp(end)), "归槽阶段时间无效")
+        phases = ("forced_dp", "ip", "unload") if joint else ("ip", "unload")
+        require(stages.keys() <= {"all", *phases}, "仅采集归槽时不能包含其他阶段")
+        if "ip" in stages:
+            require(sum(stages[p]["s"] for p in phases if p in stages) == span,
+                    "归槽阶段时长之和与采集窗口不符")
+        return Decimal(0), end_offset
+    return start, None
+
+
 def measure(scenario, events, rows, capture=None):
     window = client(events, scenario)
     total, result = window.total, window.result
@@ -687,15 +729,16 @@ def measure(scenario, events, rows, capture=None):
     counts = Counter()
     return_commands = {}
     contiguous_dp = True
-    start = None
+    start = return_only_end = None
+    joint = scenario in ("A1", "A3")
     if capture is not None:
-        start = Decimal(str(capture["stages"]["all"]["s"])) - total
+        start, return_only_end = return_window(events, capture, total, joint)
         for event in events[2:-1]:
             require(event["start_ns"] >= 0, "时间戳无效")
         for a, b in zip(events, events[1:]):
             require((b["start_ns"] - a["start_ns"]) / 1e9 - a["elapsed_s"] < 3,
                     "历史采集客户端间隔异常或丢失轮询")
-    for row in return_rows(rows, start, capture, scenario in ("A1", "A3")):
+    for row in return_rows(rows, start, capture, joint, return_only_end):
         counts[row["phase"]] += 1
         require(row["source"] in ("fg", "bg"), "命令来源未知")
         if periodic and not drive and row["device"] == "TD8" and row["phase"] not in ("dp", "forced_dp"):

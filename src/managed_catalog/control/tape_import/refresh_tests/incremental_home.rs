@@ -1,4 +1,4 @@
-//! Original IP evidence during a fresh A1 home return.
+//! Original IP evidence when promoting an incremental DP head to Full.
 use super::*;
 use crate::scsi::cdb::opcode;
 use crate::scsi::onboarding_test_fixture::{
@@ -164,7 +164,122 @@ pub(super) struct Fixture<'a> {
     pub settled: crate::managed_catalog::ActiveIndexIdentity,
 }
 
-pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport) {
+pub(super) async fn idle_dp_full(fixture: Fixture<'_>, device: &SimTransport) {
+    let Fixture {
+        catalog: c,
+        serial,
+        route,
+        epoch,
+        reservation,
+        library,
+        barcode,
+        settled,
+    } = fixture;
+    let volume = settled.volume_uuid;
+    let original = library.cartridge(barcode).unwrap();
+    device.start_timing(std::time::Instant::now());
+    let full = Box::pin(c.checkpoint_deferred_maintenance_at(
+        serial,
+        route,
+        epoch,
+        volume,
+        reservation,
+        device,
+        false,
+        || true,
+        chrono::Utc::now() + chrono::Duration::seconds(301),
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    let trace = device.finish_timing();
+    assert_old_ip_read(&trace, true);
+    let first_mark = trace
+        .iter()
+        .position(|c| c.cdb[0] == opcode::WRITE_FILEMARKS_6)
+        .unwrap();
+    assert_periodic_end(&trace[first_mark..], Vcr::Valid);
+    let count = |op| trace.iter().filter(|c| c.cdb[0] == op).count();
+    assert_eq!(count(opcode::WRITE_6), 1);
+    let marks: Vec<_> = trace
+        .iter()
+        .filter(|c| c.cdb[0] == opcode::WRITE_FILEMARKS_6)
+        .map(|c| c.cdb.as_slice())
+        .collect();
+    assert_eq!(
+        marks,
+        [
+            crate::scsi::cdb::write_filemarks_immediate(1),
+            crate::scsi::cdb::write_filemarks(1),
+            crate::scsi::cdb::write_filemarks(0),
+        ]
+    );
+    assert_eq!(count(opcode::WRITE_ATTRIBUTE), 2);
+    assert_eq!(count(opcode::LOAD_UNLOAD), 0);
+    assert_eq!(full.generation, settled.generation + 1);
+    assert!(!full.incremental);
+    let after = library.cartridge(barcode).unwrap();
+    assert_eq!(after.partitions[0].objects, original.partitions[0].objects);
+    assert_eq!(
+        full.location.start_block,
+        original.partitions[1].objects.len() as u64 + 1
+    );
+    let tr = c.db.create_trx().unwrap();
+    let history = tr
+        .get(
+            &active_volume::deferred_maintenance_history_key(full),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((history.len(), history[32]), (435, 4));
+    assert_eq!(
+        active_volume::deferred_ip_debt_at(&tr, volume)
+            .await
+            .unwrap(),
+        Some(full)
+    );
+    assert!(
+        volume_write_binding::require_settled_eviction(&tr, serial, volume, full)
+            .await
+            .is_err()
+    );
+    drop(tr);
+
+    // The original return must copy this exact Full to IP without another DP write.
+    let pair = Box::pin(c.checkpoint_ip_for_unload_in_session(
+        serial,
+        route,
+        epoch,
+        volume,
+        reservation,
+        device,
+        true,
+        None,
+        || true,
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(pair.index, full);
+    assert_eq!(
+        library.cartridge(barcode).unwrap().partitions[1].objects,
+        after.partitions[1].objects
+    );
+    let tr = c.db.create_trx().unwrap();
+    assert!(
+        active_volume::deferred_ip_debt_at(&tr, volume)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    volume_write_binding::require_settled_eviction(&tr, serial, volume, full)
+        .await
+        .unwrap();
+}
+
+pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport, idle: bool) {
     let Fixture {
         catalog: c,
         serial,
@@ -212,6 +327,64 @@ pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport)
             Some(settled)
         );
     };
+    let future = chrono::Utc::now() + chrono::Duration::seconds(301);
+    if idle {
+        for replacement in [None, Some((102, 42))] {
+            // Revoke the original grant between the FDB read and the first CDB.
+            // A failed qualification must never fall back to an ordinary mount.
+            let drive = library.drive(0).fixture_sg_epoch();
+            drive.fixture_set_execution_guard(Some((101, 42)));
+            let result = Box::pin(c.checkpoint_deferred_maintenance_at(
+                serial,
+                route,
+                epoch,
+                volume_id,
+                reservation,
+                &drive,
+                false,
+                || {
+                    drive.fixture_set_execution_guard(replacement);
+                    true
+                },
+                future,
+            ))
+            .await;
+            assert!(result.is_err());
+            assert!(drive.command_log().is_empty());
+            unchanged().await;
+        }
+    }
+    let preflight = async |drive: &SimTransport| {
+        let mut allowed = true;
+        let admit = || std::mem::take(&mut allowed);
+        if idle {
+            Box::pin(c.checkpoint_deferred_maintenance_at(
+                serial,
+                route,
+                epoch,
+                volume_id,
+                reservation,
+                drive,
+                false,
+                admit,
+                future,
+            ))
+            .await
+        } else {
+            Box::pin(c.checkpoint_ip_for_unload(
+                serial,
+                route,
+                epoch,
+                volume_id,
+                reservation,
+                drive,
+                true,
+                admit,
+            ))
+            .await
+            .map(|done| done.map(|completion| completion.index))
+        }
+    };
     for case in [
         Sg,
         WrongPartition,
@@ -240,6 +413,9 @@ pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport)
                 | ConflictingRecord
                 | LostToken
         );
+        if idle && controller {
+            continue;
+        }
         let mut drive = if controller {
             library.drive(0)
         } else {
@@ -372,18 +548,7 @@ pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport)
             }
         }
         drive.start_timing(std::time::Instant::now());
-        let mut allowed = true;
-        let outcome = Box::pin(c.checkpoint_ip_for_unload(
-            serial,
-            route,
-            epoch,
-            volume_id,
-            reservation,
-            &drive,
-            true,
-            || std::mem::take(&mut allowed),
-        ))
-        .await;
+        let outcome = preflight(&drive).await;
         let trial = drive.finish_timing();
         no_mutations(&trial);
         match case {
@@ -570,18 +735,7 @@ pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport)
             });
         }
         drive.start_timing(std::time::Instant::now());
-        let mut allowed = true;
-        let conflict = Box::pin(c.checkpoint_ip_for_unload(
-            serial,
-            route,
-            epoch,
-            volume_id,
-            reservation,
-            &drive,
-            true,
-            || std::mem::take(&mut allowed),
-        ))
-        .await;
+        let conflict = preflight(&drive).await;
         let stopped = drive.finish_timing();
         no_mutations(&stopped);
         unchanged().await;
@@ -635,6 +789,9 @@ pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport)
                 );
             }
         }
+    }
+    if idle {
+        return;
     }
     // An unrelated same-handle seek need not change the block, VCR or global
     // medium token. Test the two observations with the same interference.

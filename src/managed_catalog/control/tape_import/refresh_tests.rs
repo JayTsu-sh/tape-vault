@@ -3482,6 +3482,18 @@ fn common_checkpoint_hot_two_original_groups() {
 }
 
 #[test]
+#[ignore = "隔离 FDB 与模拟 SG，空闲增量转 DP Full 只往返 IP 一次，再同代追平"]
+fn idle_dp_full_sg_reads_both_partitions_in_one_round_trip() {
+    run_body_fixture(BodyCase::IdleIncrementalSg);
+}
+
+#[test]
+#[ignore = "隔离 FDB 与模拟 SG，空闲增量转 Full 在封存前让位并拒绝失权和证据冲突"]
+fn idle_dp_full_sg_checks_original_evidence_before_sealing() {
+    run_body_fixture(BodyCase::IdleIncrementalSgPreflight);
+}
+
+#[test]
 #[ignore = "隔离 FDB 与模拟介质，增量归槽先核验原 IP 再进入 DP"]
 fn common_checkpoint_incremental_home_verifies_old_ip_before_dp() {
     run_body_fixture(BodyCase::CommonIncrementalHome(false));
@@ -3938,6 +3950,8 @@ enum BodyCase {
     MixedFrontier,
     MixedWrite(u8),
     CommonHot,
+    IdleIncrementalSg,
+    IdleIncrementalSgPreflight,
     CommonIncrementalHome(bool),
     IncrementalWriterHome(incremental_home::Writer),
     IncrementalHomeFault(incremental_home::HomeFault),
@@ -4361,6 +4375,8 @@ async fn run_body_execution(case: BodyCase) {
     };
     let writer_home = writer.is_some();
     let stale_writer = writer == Some(incremental_home::Writer::Reopened);
+    let idle_preflight = case == BodyCase::IdleIncrementalSgPreflight;
+    let idle_sg = idle_preflight || case == BodyCase::IdleIncrementalSg;
     let incremental_sg_home = case == BodyCase::CommonIncrementalHome(true);
     let incremental_home = writer_home || matches!(case, BodyCase::CommonIncrementalHome(_));
     let worker_home = match case {
@@ -4376,7 +4392,7 @@ async fn run_body_execution(case: BodyCase) {
     };
     let case = if periodic_sg {
         BodyCase::CommonDpFull
-    } else if incremental_home || home_fault.is_some() || worker_home.is_some() {
+    } else if idle_sg || incremental_home || home_fault.is_some() || worker_home.is_some() {
         BodyCase::CommonHot
     } else {
         case
@@ -4437,6 +4453,7 @@ async fn run_body_execution(case: BodyCase) {
             )
         );
     let sg_epoch = recovered_writer
+        || idle_sg
         || periodic_sg
         || writer_home
         || sg_home
@@ -18112,7 +18129,7 @@ async fn run_body_execution(case: BodyCase) {
                     );
                     // Replaying a checkpoint performs a real recovery mount.
                     // Keep that invalidation in the separate stale-writer case.
-                    if recovered_writer || (writer_home && !stale_writer) { continue; }
+                    if idle_sg || recovered_writer || (writer_home && !stale_writer) { continue; }
                     assert_eq!(
                         Box::pin(c.checkpoint_published_deferred_body(
                             leader,
@@ -18188,10 +18205,14 @@ async fn run_body_execution(case: BodyCase) {
                     Box::pin(incremental_home::writer_conflict(home_fixture, &device, original_writer.unwrap())).await;
                 } else if let Some(fault) = home_fault {
                     Box::pin(incremental_home::recover_interruption(home_fixture, fault)).await;
+                } else if idle_preflight {
+                    Box::pin(incremental_home::check_preflight(home_fixture, &device, true)).await;
+                } else if idle_sg {
+                    Box::pin(incremental_home::idle_dp_full(home_fixture, &device)).await;
                 } else if case == BodyCase::CommonHot {
                     use crate::scsi::cdb::opcode;
                     if incremental_home && !incremental_sg_home && !writer_home {
-                        Box::pin(incremental_home::check_preflight(home_fixture, &device)).await;
+                        Box::pin(incremental_home::check_preflight(home_fixture, &device, false)).await;
                     }
                     let simulated_sg;
                     let drive = if incremental_sg_home {

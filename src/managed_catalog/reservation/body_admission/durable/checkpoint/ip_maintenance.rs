@@ -799,7 +799,7 @@ struct RetainedIpCatchupScope<'a, 'device> {
 
 #[derive(Clone, Copy)]
 struct MaintenanceRequest<'a> {
-    fresh_incremental_home: bool,
+    fresh_incremental: bool,
     serial: &'a str,
     route: ActiveLibraryRoute,
     epoch: u64,
@@ -1390,14 +1390,16 @@ impl ManagedCatalog {
     ) -> crate::error::Result<Option<MaintenanceCompletion>> {
         let force_ip = !matches!(purpose, MaintenancePurpose::Idle);
         let ordinary_home = matches!(purpose, MaintenancePurpose::OrdinaryHome(_));
+        let idle_sg = !force_ip && device.has_sg_session_epoch();
+        let execution = device.execution_guard();
         #[cfg(not(test))]
-        if device.execution_guard().is_none() {
+        if execution.is_none() {
             return Err(crate::error::TapeError::Refused {
                 reason: "周期 Full 检查点需要逐命令执行许可".into(),
             });
         }
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
-        let (context, fresh_incremental_home, incremental_layout) = {
+        let (context, incremental_layout) = {
             let tr = self
                 .db
                 .create_trx()
@@ -1421,13 +1423,15 @@ impl ManagedCatalog {
                 return Err(catalog(CatalogError::Incomplete));
             }
             require_quiet(&tr, &context).await.map_err(catalog)?;
-            let fresh_incremental_home = ordinary_home
+            // An idle SG promotion can read both original partitions in the
+            // same order as a fresh return, without borrowing its writer.
+            let incremental_layout = if (ordinary_home || idle_sg)
                 && context.stored.is_none()
                 && context.origin.is_none()
                 && context.base.incremental
                 && strict_scope.is_none()
-                && verified_mount.is_none();
-            let incremental_layout = if fresh_incremental_home {
+                && verified_mount.is_none()
+            {
                 Some(
                     Box::pin(incremental_layout_at(&tr, &context, epoch))
                         .await
@@ -1436,8 +1440,9 @@ impl ManagedCatalog {
             } else {
                 None
             };
-            (context, fresh_incremental_home, incremental_layout)
+            (context, incremental_layout)
         };
+        let fresh_incremental = incremental_layout.is_some();
         if strict_scope.is_none() && context.origin == Some(StrictOrigin::Mixed) {
             if !force_ip && context.stored.is_none() {
                 return Ok(None);
@@ -1618,8 +1623,18 @@ impl ManagedCatalog {
         if context.stored.is_none() && !admit() {
             return Ok(None);
         }
+        if fresh_incremental
+            && idle_sg
+            && (execution.is_none()
+                || device.execution_guard() != execution
+                || crate::scsi::transport::shared_medium_evidence(device)?.is_some())
+        {
+            return Err(crate::error::TapeError::ReadIntegrity(
+                "空闲 DP Full 原 SG 执行通道改变",
+            ));
+        }
         let request = MaintenanceRequest {
-            fresh_incremental_home,
+            fresh_incremental,
             serial,
             route,
             epoch,
@@ -1665,7 +1680,7 @@ impl ManagedCatalog {
         let sealed_label = context.stored.as_ref().and_then(|plan| plan.writer_label);
         let (mut volume, home_ip) = match verified_mount {
             Some(mounted) => (mounted, None),
-            None if fresh_incremental_home => LtfsVolume::mount_incremental_home(
+            None if fresh_incremental => LtfsVolume::mount_incremental_maintenance(
                 device,
                 reservation,
                 context.original.retained_ip,
@@ -1849,7 +1864,7 @@ impl ManagedCatalog {
                     return Err(catalog(CatalogError::Incomplete));
                 }
                 require_quiet(&tr, &context).await.map_err(catalog)?;
-                if fresh_incremental_home {
+                if fresh_incremental {
                     volume_write_binding::require_review_tail_at(
                         &tr,
                         context.namespace,
@@ -1891,6 +1906,7 @@ impl ManagedCatalog {
             // DP barrier. The sealed plan never authorizes a blind overwrite.
             // A takeover may have verified the old IP at mount. Its v6
             // plan still requires both labels if the final VCR is unusable.
+            let fresh_incremental_home = ordinary_home && fresh_incremental;
             let receipt = if fresh_incremental_home || plan.writer_label.is_some() {
                 volume.commit_incremental_home_pair(&sealed, fresh_incremental_home)?
             } else {
@@ -1910,7 +1926,7 @@ impl ManagedCatalog {
         description: DeferredCheckpointDescription,
     ) -> crate::error::Result<Option<(MaintenancePlan, RecordedDeferredCheckpoint)>> {
         let MaintenanceRequest {
-            fresh_incremental_home: _,
+            fresh_incremental: _,
             serial,
             route,
             epoch,
@@ -2014,7 +2030,7 @@ impl ManagedCatalog {
         receipt: VerifiedDeferredCheckpoint,
     ) -> crate::error::Result<Option<MaintenanceCompletion>> {
         let MaintenanceRequest {
-            fresh_incremental_home,
+            fresh_incremental,
             serial,
             route,
             epoch,
@@ -2049,7 +2065,7 @@ impl ManagedCatalog {
                 )?;
             }
             Some(witness)
-        } else if fresh_incremental_home || plan.writer_label.is_some() {
+        } else if fresh_incremental || plan.writer_label.is_some() {
             // Recovered v6 attempts also pin their own readback through FDB.
             // SG has no controller lease to export to UNLOAD, but must
             // still hold its original local permission at FDB settlement.
@@ -2131,7 +2147,7 @@ impl ManagedCatalog {
             index: settled.description().dp.into(),
             dp_only: !settled.description().updates_ip(),
             unload_end: end_witness
-                .filter(|_| context.stored.is_none())
+                .filter(|_| context.stored.is_none() && settled.description().updates_ip())
                 .and_then(|end| receipt.into_unload_end(end)),
         }))
     }

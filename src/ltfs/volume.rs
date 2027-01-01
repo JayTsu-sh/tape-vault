@@ -2162,7 +2162,7 @@ impl<'a> LtfsVolume<'a> {
     }
 
     #[cfg(feature = "fdb")]
-    pub(crate) fn mount_incremental_home(
+    pub(crate) fn mount_incremental_maintenance(
         device: &'a dyn crate::scsi::transport::ScsiTransport,
         reservation: crate::scsi::reservation::ReservationKey,
         expected: CommittedIndexConstruct,
@@ -4244,8 +4244,10 @@ impl<'a> LtfsVolume<'a> {
             .as_ref()
             .ok_or(TapeError::ReadIntegrity("周期 Full 检查点缺少原 IP"))?;
         let (device_epoch, execution_guard, guarded_handle) = if let Some(read) = &home_ip {
+            // DP-only maintenance has no subsequent IP overwrite. It must
+            // already have read the actual IP after the DP and both labels.
             if !base.incremental
-                || !checkpoint_ip
+                || (!checkpoint_ip && !matches!(read.order, HomeIpOrder::AfterDp))
                 || read.index != original.retained_ip
                 || match read.order {
                     HomeIpOrder::BeforeDp(token) => Some(token) != medium_token,

@@ -112,6 +112,48 @@ class ReturnTiming(unittest.TestCase):
         self.assertIsNone(unknown["client_to_drive_s"])
         self.assertIsNone(unknown["move_to_client_s"])
 
+    def test_return_only_capture_must_reproduce_rounding_of_both_wall_clock_stamps(self):
+        trace = events()
+        for event in trace:
+            event["start_ns"] += 1_750_000_000_000_000_000
+        # 客户端末次库存请求比整秒晚 9 ns，在采集器的秒时间戳中被舍去。
+        trace[-1]["start_ns"] += 9
+        rows = full_pair()[1] + tail()
+        stages = dict(all=dict(total=12, s=10.25), ip=dict(total=10, s=6), unload=dict(total=2, s=4.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, begin=1750000000.0, end=1750000010.25,
+                       **{"return": 10.25})
+        sample = report.measure("A2", trace, rows, capture)
+        self.assertEqual(sample["client_s"], 10.250000009)
+        self.assertEqual(sample["client_to_drive_s"], 1)
+        self.assertEqual(sample["move_to_client_s"], 1.750000009)
+        # 即使命令总数与 CSV 同步增加，归槽专用采集也不能包含先前的热写。
+        write = cmd(-.5, bytes.fromhex("0a0000004000"), "hot", ms="200")
+        mixed = dict(stages, all=dict(total=13, s=10.25), hot=dict(total=1, s=1))
+        with self.assertRaises(ValueError):
+            report.measure("A2", trace, [write] + rows, dict(capture, stages=mixed))
+        # 探测也按发起时刻归入采集窗口，不能借用设备分段的时间容差。
+        for at, phase in ((-.000001, "ip"), (10.25, "unload")):
+            probe = dict(cmd(at, report.DRIVE_INQUIRIES[0], phase), source="bg")
+            extra = dict(stages, all=dict(total=13, s=10.25))
+            extra[phase] = dict(stages[phase], total=stages[phase]["total"]+1)
+            broken = [probe] + rows if at < 0 else rows + [probe]
+            with self.subTest(at=at), self.assertRaises(ValueError):
+                report.measure("A2", trace, broken, dict(capture, stages=extra))
+        for invalid in (dict(begin=None), dict(end=1750000010.2500002),
+                        dict(begin=1750000001.0, end=1750000011.25),
+                        {"return": 10.249999999},
+                        dict(stages=dict(stages, hot=dict(total=0, s=0))),
+                        dict(stages=dict(stages, all=dict(total=12, s=10.249999999))),
+                        dict(stages=dict(stages, ip=dict(total=10, s=5.999999999)))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                report.measure("A2", trace, rows, dict(capture, **invalid))
+        # 两端转换成双精度秒后仍相差 10.25 秒，但误差 239 ns 已超过一个时钟间隔。
+        trace[0]["start_ns"] += 129
+        trace[-1]["start_ns"] += 359
+        capture.update(begin=1750000000.0000002, end=1750000010.2500002)
+        with self.assertRaises(ValueError):
+            report.measure("A2", trace, rows, capture)
+
     def test_role_comes_from_the_original_unload_even_when_the_receipt_omits_it(self):
         writer = (1 << 63) + 1
         for scenario, epoch, role in (("B-read", None, "reader"), ("B-write", writer, "writer")):
@@ -334,6 +376,57 @@ class ReturnTiming(unittest.TestCase):
         for bad in (pair[1:], pair[:3] + pair[4:], pair + finish[:-1]):
             with self.assertRaises(ValueError):
                 measure(prefix + commit + bad + finish)
+
+    def test_a2_dp_label_before_first_full_requires_the_same_full_across_the_barrier(self):
+        records = [POSITION, *([INDEX_READ, POSITION] * 3)]
+        dp = [locate(1, 44), *records, locate(1), POSITION]
+        ip = [locate(0, 4), *records, locate(0), POSITION]
+        label = [locate(1, 2), report.LABEL_READ]
+        ready = [TEST_READY, MODE_DEVICE, VCR, VCR, *VCI]
+        verify = [POSITION, SYNC, POSITION, *dp, locate(0, 2), report.LABEL_READ, *ip]
+        commit = [locate(0, 4), MODE_DEVICE, POSITION, LEADING_MARK, bytes.fromhex("0a0000004000"),
+                  TRAILING_MARK, POSITION, SYNC, POSITION, *ip, VCR]
+        pair = [VCI[0], WRITE_VCI[0], VCI[0], VCI[1], WRITE_VCI[1], VCI[1]]
+        finish = [*ip, *dp, VCR, FULL_STATUS, POSITION, report.SPACE_EOD, POSITION, VCR]
+
+        def measure(opening, rest=verify, end=finish, update=commit):
+            raw = ready + opening + rest + update + pair + end
+            rows = [cmd(i/32, c, "ip", ms="20") for i, c in enumerate(raw)]
+            for row in rows:
+                if row["cdb_hex"] in (INDEX_READ.hex(), report.LABEL_READ.hex()):
+                    row["status"] = CHECK
+            return report.measure("A2", events(), rows + tail())["forced"]
+
+        opening = [label[0], FULL_STATUS, label[1], *dp]
+        sample = measure(opening)
+        self.assertEqual(sample["index_writes"], 1)
+        self.assertEqual(sample["observed_partition_changes"], 2)
+        self.assertTrue(sample["final_dp_eod_recheck"])
+        for broken in ([label[0], *dp], [label[1], *dp], [locate(1, 3), label[1], *dp],
+                       label + label + dp, label + [VCR] + dp, label + dp[1:],
+                       label + [locate(1, 45)] + dp[1:], label + [dp[0]] + dp[2:],
+                       label + dp[:-1], label + dp[:2] + dp[3:]):
+            with self.subTest(opening=broken), self.assertRaises(ValueError):
+                measure(broken)
+        for broken in (verify[2:], verify[:3] + verify[4:],
+                       verify[:3] + dp + label + verify[3+len(dp):]):
+            with self.subTest(verify=broken), self.assertRaises(ValueError):
+                measure(opening, rest=broken)
+        for broken in (finish[:-2] + [VCR], finish[:-3] + [VCR], ip + [VCR, FULL_STATUS, POSITION, VCR]):
+            with self.subTest(finish=broken), self.assertRaises(ValueError):
+                measure(opening, end=broken)
+        # 旧 IP、写入和屏障、两次 IP 回读与最后一次 DP 实读都须在原处查位。
+        for segment, commands in (("rest", verify), ("update", commit), ("end", finish)):
+            for i, cdb in enumerate(commands):
+                if cdb in (POSITION, MODE_DEVICE, FULL_STATUS):
+                    with self.subTest(segment=segment, missing=i), self.assertRaises(ValueError):
+                        measure(opening, **{segment: commands[:i] + commands[i+1:]})
+                if cdb != POSITION or i+1 == len(commands):
+                    continue
+                swapped = commands.copy()
+                swapped[i], swapped[i+1] = swapped[i+1], swapped[i]
+                with self.subTest(segment=segment, position=i), self.assertRaises(ValueError):
+                    measure(opening, **{segment: swapped})
 
     def test_periodic_commit_requires_ordered_marks_barrier_and_exact_vci_without_final_pr(self):
         record = bytes.fromhex("0a0000004000")
