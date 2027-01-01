@@ -2,6 +2,7 @@
 import unittest
 
 import tape_return_report as report
+import tape_unload_audit as audit
 from tape_unload_audit import (
     GOOD, UNLOAD, VCR, VCI, SYNC, locate, WRITE_VCI, LEADING_MARK, TRAILING_MARK,
     FULL_STATUS, TEST_READY, POLL_QUERIES, POSITION, INDEX_READ, CHECK, MODE_DEVICE,
@@ -70,7 +71,159 @@ def full_pair():
     return dp, ip
 
 
+FULL_WRITE = bytes.fromhex("0a0008000000")
+TAIL_WRITE = bytes.fromhex("0a0000004000")
+
+
+def read_index(part, block, records):
+    return [locate(part, block), POSITION, *([INDEX_READ, POSITION] * (records+2)),
+            locate(part), POSITION]
+
+
+def index_rows(raw, phase="ip", start=0):
+    # TD8 请求 512 KiB，非末记录返回 GOOD，短尾记录及文件标记均可返回 CHECK。
+    rows = [cmd(start + i/128, c, phase, ms="5") for i, c in enumerate(raw)]
+    for i, c in enumerate(raw):
+        if c == INDEX_READ and (raw[i-2] != INDEX_READ or raw[i+4:i+5] != [INDEX_READ]):
+            rows[i]["status"] = CHECK
+    return rows
+
+
+def periodic_index(*writes):
+    return [LEADING_MARK, *writes, TRAILING_MARK, POSITION, SYNC, VCR,
+            *WRITE_VCI, POSITION, *VCI, VCR, locate(1), POSITION, FULL_STATUS]
+
+
+def a2_home(dp_records=2, ip_records=3):
+    dp = read_index(1, 44, dp_records)
+    old = read_index(0, 4, 1)
+    new = read_index(0, 4, ip_records)
+    raw = [TEST_READY, MODE_DEVICE, VCR, VCR, *VCI, locate(1, 2), report.LABEL_READ,
+           *dp, POSITION, SYNC, POSITION, *dp, locate(0, 2), report.LABEL_READ, *old,
+           locate(0, 4), MODE_DEVICE, POSITION, LEADING_MARK, *([FULL_WRITE] * (ip_records-1)),
+           TAIL_WRITE, TRAILING_MARK, POSITION, SYNC, POSITION, *new, VCR,
+           VCI[0], WRITE_VCI[0], VCI[0], VCI[1], WRITE_VCI[1], VCI[1],
+           *new, *dp, VCR, FULL_STATUS, POSITION, report.SPACE_EOD, POSITION, VCR]
+    return raw
+
+
+class A2LoadWindow(unittest.TestCase):
+    def layout(self, prior, *, label_first=False):
+        home = a2_home()
+        if not label_first:
+            del home[6:8]
+        raw = [audit.LOAD, *prior, locate(1, 40), bytes.fromhex("080100000400"), *home, UNLOAD]
+        lane = [audit.Command(i*100, i*100+90, 10, c, row["status"])
+                for i, (c, row) in enumerate(zip(raw, index_rows(raw)))]
+        return audit.layout(lane, 44)
+
+    def test_get_precedes_label_first_admission_with_or_without_prior_dp(self):
+        for prior in ([], read_index(1, 44, 2)[:-2]):
+            with self.subTest(prior=bool(prior)):
+                result = self.layout(prior, label_first=True)
+                self.assertEqual(result["prior_label_locates"]["dp"], 1)
+                self.assertEqual(result["start_ns"], (len(prior)+11)*100)
+
+    def test_multi_record_read_before_get_keeps_each_position(self):
+        prior = read_index(1, 44, 2)[:-2]
+        self.assertEqual(self.layout(prior)["prior_read_check_conditions"], 3)
+        for i, c in enumerate(prior):
+            if c == POSITION:
+                for replacement in ([], [POSITION, POSITION], [MODE_DEVICE, POSITION]):
+                    with self.subTest(at=i, replacement=replacement), self.assertRaises(ValueError):
+                        self.layout(prior[:i] + replacement + prior[i+1:])
+
+    def test_periodic_eod_must_be_complete_and_direct_get_keeps_dp_evidence(self):
+        prefix = [locate(1), POSITION, POSITION]
+        period = periodic_index(FULL_WRITE, TAIL_WRITE)
+        self.layout(prefix + period, label_first=True)
+        read = read_index(1, 44, 2)[:-2]
+        for prior in (period[:-2] + read, periodic_index(FULL_WRITE, FULL_WRITE),
+                      periodic_index(FULL_WRITE, FULL_WRITE, TAIL_WRITE)):
+            with self.subTest(prior=prior), self.assertRaises(ValueError):
+                self.layout(prefix + prior, label_first=True)
+
+    def test_periodic_writes_also_constrain_pre_get_readback(self):
+        read = read_index(1, 44, 2)[:-2]
+        prefix = [locate(1), POSITION, POSITION]
+        def sample(*writes):
+            return self.layout(prefix + periodic_index(*writes)[:-3] + read)
+
+        self.assertEqual(sample(FULL_WRITE, TAIL_WRITE)["prior_read_check_conditions"], 3)
+        for writes in ((FULL_WRITE, FULL_WRITE), (FULL_WRITE, FULL_WRITE, TAIL_WRITE), (TAIL_WRITE,)):
+            with self.subTest(writes=writes), self.assertRaises(ValueError):
+                sample(*writes)
+
+
 class ReturnTiming(unittest.TestCase):
+    def test_a2_positioned_single_record_reads_match_short_dp_and_ip_writes(self):
+        home = a2_home(1, 1)
+        del home[6:8]  # 无前置 DP 卷标
+        period = index_rows(periodic_index(TAIL_WRITE), "dp", -1)
+        rows = index_rows(home)
+        self.assertEqual(report.measure("A2", events(), period + rows + tail())["forced"]["index_writes"], 1)
+        written = home.index(TAIL_WRITE)
+        both_ip = rows.copy()
+        for i, c in enumerate(home):
+            if c == locate(1, 44) or (i > written and c == locate(0, 4)):
+                bad = rows.copy()
+                bad[i+4] = dict(rows[i+4], status=GOOD)
+                if c == locate(0, 4):
+                    both_ip[i+4] = bad[i+4]
+                with self.subTest(read=i), self.assertRaises(ValueError):
+                    report.measure("A2", events(), period + bad + tail())
+        with self.assertRaises(ValueError):
+            report.measure("A2", events(), period + both_ip + tail())
+
+    def test_a2_same_dp_matches_the_last_periodic_write(self):
+        def measure(*writes):
+            rows = index_rows(periodic_index(*writes), "dp", -1) + index_rows(a2_home())
+            return report.measure("A2", events(), rows + tail())
+
+        self.assertEqual(measure(FULL_WRITE, TAIL_WRITE)["forced"]["index_writes"], 3)
+        for writes in ((FULL_WRITE, FULL_WRITE, TAIL_WRITE), (FULL_WRITE, FULL_WRITE), (TAIL_WRITE,)):
+            with self.subTest(writes=writes), self.assertRaises(ValueError):
+                measure(*writes)
+
+    def test_a2_same_dp_matches_observed_periodic_opening(self):
+        def measure(block, writes):
+            period = periodic_index(*writes)[:-3] + read_index(1, block, len(writes))[:-2]
+            rows = index_rows(period, "dp", -1) + index_rows(a2_home(len(writes)))
+            return report.measure("A2", events(), rows + tail())
+
+        for writes in ((TAIL_WRITE,), (FULL_WRITE, TAIL_WRITE)):
+            with self.subTest(writes=writes):
+                self.assertEqual(measure(44, writes)["periodic"]["index_writes"], len(writes))
+                with self.assertRaises(ValueError):
+                    measure(42, writes)
+
+    def test_a2_distinguishes_dp_old_ip_and_both_new_ip_reads(self):
+        forced = report.measure("A2", events(), index_rows(a2_home()) + tail())["forced"]
+        self.assertEqual(forced["index_writes"], 3)
+        self.assertTrue(forced["final_dp_eod_recheck"])
+
+    def test_a2_rejects_short_intermediate_write_and_conflicting_reads(self):
+        raw = a2_home()
+        for i, c in enumerate(raw):
+            if c == FULL_WRITE:
+                with self.subTest(short=i), self.assertRaises(ValueError):
+                    report.measure("A2", events(), index_rows(raw[:i] + [TAIL_WRITE] + raw[i+1:]) + tail())
+            if c in (POSITION, INDEX_READ, SYNC, LEADING_MARK, TRAILING_MARK):
+                with self.subTest(missing=i), self.assertRaises(ValueError):
+                    report.measure("A2", events(), index_rows(raw[:i] + raw[i+1:]) + tail())
+        for part, block in ((1, 44), (0, 4)):
+            reads = [i for i, c in enumerate(raw) if c == locate(part, block) and raw[i+1] == POSITION]
+            for first in reads if part else reads[1:]:
+                i = first + 4
+                for bad in (raw[:i] + raw[i+2:], raw[:i] + [INDEX_READ, POSITION] + raw[i:]):
+                    with self.subTest(first=first), self.assertRaises(ValueError):
+                        report.measure("A2", events(), index_rows(bad) + tail())
+                for pos, wrong in ((first+2, GOOD), (i, CHECK)):
+                    rows = index_rows(raw)
+                    rows[pos]["status"] = wrong
+                    with self.subTest(wrong=pos), self.assertRaises(ValueError):
+                        report.measure("A2", events(), rows + tail())
+
     def test_return_counts_include_pr_and_probes_but_exclude_periodic_work(self):
         probe = dict(cmd(2, report.DRIVE_INQUIRIES[0], "ip"), source="bg")
         rows = periodic_commit() + [
@@ -446,6 +599,54 @@ class ReturnTiming(unittest.TestCase):
                 with self.subTest(phase=phase, omitted=omitted), self.assertRaises(ValueError):
                     measure(raw[:omitted] + raw[omitted+1:])
 
+    def test_clean_return_keeps_two_periodic_multi_record_commits_separate(self):
+        raw = periodic_index(FULL_WRITE, TAIL_WRITE)
+        rows = index_rows(raw, "firstdp", -2) + index_rows(raw, "dp", -1)
+        for scenario in ("B-read", "B-write"):
+            result = report.measure(scenario, events(), rows + tail())
+            for name in ("first_periodic", "periodic"):
+                self.assertEqual(result[name]["index_writes"], 2)
+                self.assertFalse(result[name]["dp_end"]["vcr_after_position"])
+            self.assertEqual(result["forced"]["index_writes"], 0)
+        for field in ([TAIL_WRITE], [FULL_WRITE, POSITION], [FULL_WRITE, VCR]):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report.measure("B-write", events(), index_rows(raw[:1] + field + raw[2:], "dp", -1) + tail())
+        for count in (1, 2, 3):
+            verify = raw[:-3] + read_index(1, 42, count)[:-2] + [FULL_STATUS]
+            rows = index_rows(verify, "dp", -1) + tail()
+            if count == 2:
+                self.assertIsNone(report.measure("B-write", events(), rows)["periodic"]["dp_end"])
+            else:
+                with self.subTest(reads=count), self.assertRaises(ValueError):
+                    report.measure("B-write", events(), rows)
+
+    def test_periodic_multi_record_readback_requires_complete_positioned_sequence(self):
+        prepare = [locate(1), POSITION, POSITION]
+        commit = periodic_index(FULL_WRITE, TAIL_WRITE)[:-3]
+        check = read_index(1, 42, 2)[:-2]
+
+        def measure(raw):
+            return report.measure("B-write", events(), index_rows(raw, "dp", -1) + tail())
+
+        self.assertEqual(measure(prepare + commit + check)["periodic"]["index_writes"], 2)
+        idle = prepare + commit + [locate(1), POSITION, TEST_READY, *POLL_QUERIES]
+        self.assertEqual(measure(idle)["periodic"]["index_writes"], 2)
+        busy = [TEST_READY, POSITION, locate(1), POSITION, *idle]
+        for prefix in ([], [TEST_READY, *POLL_QUERIES]):
+            self.assertEqual(measure(prefix + busy)["periodic"]["index_writes"], 2)
+            with self.assertRaises(ValueError):
+                measure(prefix + busy[:3] + busy[4:])
+        for broken in (idle[:-1], idle + [POSITION], idle + [TEST_READY, *POLL_QUERIES]):
+            with self.assertRaises(ValueError):
+                measure(broken)
+        for i in (0, 1, len(check)):
+            for extra in (locate(1, 42), POSITION, MODE_DEVICE):
+                with self.subTest(at=i, extra=extra), self.assertRaises(ValueError):
+                    measure(commit + check[:i] + [extra] + check[i:])
+        for extra in (POSITION, MODE_DEVICE):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                measure(prepare + [extra] + commit + check)
+
     def test_periodic_end_measures_both_dp_flushes_with_direct_vcr_on_either_side(self):
         def flush(phase, start, end):
             raw = [LEADING_MARK, bytes.fromhex("0a0000004000"), TRAILING_MARK,
@@ -558,6 +759,99 @@ class ReturnTiming(unittest.TestCase):
                 "path": [0, 1, 0, 1], "barrier_partitions": [1, 0],
                 "until_unload_s": 1, "crossing_s": .15, "same_partition_s": .05, "eod_space_s": 0,
             })
+
+    def test_joint_multi_record_timing_starts_at_each_first_write(self):
+        dp = [locate(1), POSITION, LEADING_MARK, FULL_WRITE, TAIL_WRITE, TRAILING_MARK,
+              POSITION, SYNC, POSITION]
+        ip = [locate(0, 4), POSITION, LEADING_MARK, FULL_WRITE, FULL_WRITE, TAIL_WRITE,
+              TRAILING_MARK, POSITION, SYNC, POSITION, VCR, *WRITE_VCI, POSITION, *VCI, VCR]
+        verify = read_index(0, 4, 3) + read_index(1, 42, 2) + [VCR, POSITION, VCR]
+
+        def measure(role, data=dp, index=ip, reads=verify):
+            rows = index_rows(data, "forced_dp") + index_rows(index + reads, start=1)
+            return report.measure(role, events(), rows + tail())["forced"]
+
+        for role in ("A1", "A3"):
+            forced = measure(role)
+            self.assertEqual(forced["index_writes"], 5)
+            joint = forced["joint"]
+            self.assertEqual(joint["dp_write_to_barrier_s"], .03625)
+            self.assertEqual(joint["ip_write_to_barrier_s"], .0440625)
+            self.assertEqual(joint["between_s"], .96375)
+            self.assertEqual(joint["dp_readback"]["opening_block"], 42)
+            for field, segment in (("data", dp), ("index", ip)):
+                for i, c in enumerate(segment):
+                    if c == POSITION:
+                        for extra in (POSITION, MODE_DEVICE):
+                            with self.subTest(field=field, extra=extra, at=i), self.assertRaises(ValueError):
+                                measure(role, **{field: segment[:i] + [extra] + segment[i:]})
+                    if c in (FULL_WRITE, TAIL_WRITE, LEADING_MARK, TRAILING_MARK, SYNC, POSITION):
+                        with self.subTest(field=field, missing=i), self.assertRaises(ValueError):
+                            measure(role, **{field: segment[:i] + segment[i+1:]})
+            for bad in ([], verify + verify, verify[:4] + verify[6:], verify[:4] + verify[2:],
+                        verify[:-7] + verify[-5:], verify[:-7] + verify[-9:]):
+                with self.subTest(size=len(bad)), self.assertRaises(ValueError):
+                    measure(role, reads=bad)
+            with self.assertRaises(ValueError):
+                measure(role, data=dp[:3] + dp[4:], index=ip[:3] + ip[5:])
+            for bad in ([locate(0, 4), *verify], [*verify, POSITION]):
+                with self.assertRaises(ValueError):
+                    measure(role, reads=bad)
+
+    def test_joint_two_dp_positions_require_ip_mode_check_and_direct_barrier_vcr(self):
+        # b115w131、b83w119 的真实命令顺序，索引扩展为两条记录。
+        dp = [locate(1), POSITION, POSITION, LEADING_MARK, FULL_WRITE, TAIL_WRITE,
+              TRAILING_MARK, POSITION, SYNC, POSITION]
+        ip = [locate(0, 4), MODE_DEVICE, POSITION, LEADING_MARK, FULL_WRITE, TAIL_WRITE,
+              TRAILING_MARK, POSITION, SYNC, VCR, *WRITE_VCI, POSITION, *VCI]
+        old = [VCR, locate(1, 2), report.LABEL_READ, locate(0, 2), report.LABEL_READ,
+               *read_index(0, 4, 1), VCR]
+        for role in ("A1", "A3"):
+            before = dp + old if role == "A1" else [TEST_READY, TEST_READY, *dp]
+            after = [VCR] if role == "A1" else [locate(0, 2), report.LABEL_READ]
+            after += read_index(0, 4, 2)
+            if role == "A3":
+                after += [locate(1, 2), report.LABEL_READ]
+            after += read_index(1, 42, 2) + [VCR, POSITION, VCR]
+
+            def measure(data, index, reads=after):
+                rows = index_rows(data, "forced_dp") + index_rows(index + reads, start=1)
+                return report.measure(role, events(), rows + tail())["forced"]["joint"]
+
+            with self.subTest(role=role):
+                self.assertEqual(measure(before, ip)["dp_readback"]["opening_block"], 42)
+            if role == "A3":
+                for part in (0, 1):
+                    label = after.index(locate(part, 2))
+                    with self.subTest(missing_label=part), self.assertRaises(ValueError):
+                        measure(before, ip, after[:label] + after[label+2:])
+            start = before.index(LEADING_MARK)
+            for bad in (before[:start-1]+before[start:], before[:start]+[POSITION]+before[start:]):
+                with self.assertRaises(ValueError):
+                    measure(bad, ip)
+            for bad in (ip[:1]+ip[2:], ip[:9]+[POSITION]+ip[9:]):
+                with self.assertRaises(ValueError):
+                    measure(before, bad)
+
+    def test_writer_multi_record_old_ip_is_independent_of_the_new_ip(self):
+        dp = [locate(1), POSITION, LEADING_MARK, FULL_WRITE, TAIL_WRITE, TRAILING_MARK,
+              POSITION, SYNC, POSITION, VCR, locate(1, 2), report.LABEL_READ, locate(0, 2),
+              report.LABEL_READ, *read_index(0, 4, 3), VCR]
+        ip = [locate(0, 4), POSITION, LEADING_MARK, FULL_WRITE, FULL_WRITE, TRAILING_MARK,
+              POSITION, SYNC, POSITION, VCR, *WRITE_VCI, POSITION, *VCI, VCR,
+              *read_index(0, 4, 2), *read_index(1, 42, 2), VCR, POSITION, VCR]
+        old = index_rows(dp, "forced_dp")
+        new = index_rows(ip, start=1)
+        last = ip.index(INDEX_READ) + 4
+        new[last]["status"] = GOOD  # 新 IP 的末记录恰好填满 512 KiB。
+        result = report.measure("A1", events(), old + new + tail())["forced"]["joint"]
+        self.assertEqual(result["writer_crossings"], 2)
+        self.assertIsNotNone(result["old_ip_check_s"])
+        for rows, index in ((old, dp.index(INDEX_READ)+2), (new, last)):
+            rows[index]["status"] = CHECK
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                report.measure("A1", events(), old + new + tail())
+            rows[index]["status"] = GOOD
 
     def test_joint_compares_the_same_verified_index_window_with_and_without_label(self):
         dp, ip = full_pair()
@@ -713,6 +1007,61 @@ class ReturnTiming(unittest.TestCase):
                 run(bad)
         with self.assertRaises(ValueError):
             run(before, [*post[:1], locate(1), *post[1:]])
+
+    def test_writer_admission_reads_match_the_periodic_tail_and_fit_both_marks(self):
+        listed = report.LIST_VCR
+        end = [listed, report.SPACE_EOD, POSITION]
+        dp, ip = full_pair()
+        dp[-1]["duration_ms"] = "10"
+        old = [POSITION, VCR, locate(1, 2), report.LABEL_READ, locate(0, 2), report.LABEL_READ,
+               *read_index(0, 4, 1), listed]
+        new = [*WRITE_VCI, POSITION, *VCI, VCR, *read_index(0, 4, 1), *read_index(1, 41, 1), *end]
+
+        def measure(last_write, status, block=21, history=(), initial=listed, pair=VCI, records=2, without_space=False):
+            period = periodic_index(*([FULL_WRITE] * (records-1)), last_write)
+            original = read_index(1, block, records)
+            admission = [TEST_READY, initial, *pair, *original, *history, *original, *end]
+            before = index_rows(admission, "forced_dp", -1)
+            for i, c in enumerate(admission):
+                if c == locate(1, block):
+                    before[i+2+2*records]["status"] = status
+            rows = (index_rows(period, "dp", -2) + before + dp + index_rows(old, "forced_dp", .52)
+                    + ip[:-4] + index_rows(new, start=3.5) + tail())
+            if without_space:
+                rows = [row for row in rows if row["cdb_hex"] != report.SPACE_EOD.hex()]
+                for row in rows:
+                    if row["cdb_hex"] == listed.hex():
+                        row["cdb_hex"] = VCR.hex()
+            return report.measure("A1", events(), rows)["forced"]["joint"]
+
+        for write, valid, wrong in ((FULL_WRITE, GOOD, CHECK), (TAIL_WRITE, CHECK, GOOD)):
+            self.assertIn("admission", measure(write, valid, 2**32-5)["vcr_recheck_s"])
+            for records in (1, 2):
+                with self.subTest(write=write, records=records):
+                    self.assertIn("admission", measure(write, valid, records=records)["vcr_recheck_s"])
+                    with self.assertRaises(ValueError):
+                        measure(write, wrong, records=records)
+        for block in (2**32-4, 2**32-3):
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                measure(TAIL_WRITE, CHECK, block)
+        # 历史构造直接定位首条数据记录，读至尾标记。整条链结束后回查 DP EOD。
+        history = [locate(1, 15), INDEX_READ, INDEX_READ, locate(1), POSITION]
+        earlier = [locate(1, 10), INDEX_READ, INDEX_READ]
+        self.assertNotIn("admission", measure(TAIL_WRITE, CHECK, history=history, initial=VCR)["vcr_recheck_s"])
+        with self.assertRaises(ValueError):
+            measure(FULL_WRITE, CHECK, history=history, initial=VCR)
+        with self.assertRaises(ValueError):
+            measure(TAIL_WRITE, CHECK, initial=VCR, without_space=True)
+        for status, block in ((GOOD, 21), (CHECK, 21), (GOOD, 2**32-4)):
+            with self.subTest(status=status, block=block), self.assertRaises(ValueError):
+                measure(FULL_WRITE, status, block, initial=VCR, pair=())
+        for chain in (history, history[:3] + earlier + history[3:]):
+            self.assertIn("admission", measure(TAIL_WRITE, CHECK, history=chain)["vcr_recheck_s"])
+        for bad in ([POSITION], [POSITION, *history], [*history, POSITION], history[:-1],
+                    history[:2] + history[3:], earlier + history, [locate(1, 22), *history[1:]],
+                    [locate(1, 20), *history[1:]], history[:3] + [locate(1, 13), *history[1:]]):
+            with self.subTest(history=bad), self.assertRaises(ValueError):
+                measure(TAIL_WRITE, CHECK, history=bad)
 
     def test_writer_checks_old_ip_between_barrier_and_overwrite(self):
         dp, ip = full_pair()
