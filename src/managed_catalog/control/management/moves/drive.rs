@@ -9,18 +9,41 @@ use crate::managed_catalog::drive_ownership::{
 use crate::scsi::transport::DriveMountGeneration;
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, feature = "fdb"))]
+static ABORT_HOME_RESET: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(all(test, feature = "fdb"))]
+impl ManagedCatalog {
+    pub(crate) fn fixture_abort_home_reset(&self, operation: Uuid) {
+        assert!(ABORT_HOME_RESET.lock().unwrap().insert(operation));
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum UnloadAdmission {
     Nominate,
-    Checked(Option<ActiveIndexIdentity>),
+    Checked {
+        index: Option<ActiveIndexIdentity>,
+        writer: Option<u64>,
+        writer_dp_eod: Option<u64>,
+        needs_settled_scope: bool,
+    },
     RequestDispatch,
     Dispatch,
     RecheckUnassigned,
+    /// The original executor rejected its one-shot position proof before
+    /// attempting UNLOAD. Never infer non-submission from a loaded drive.
+    #[cfg(feature = "fdb")]
+    RecheckManagedHome,
     AcknowledgePreflightExit,
 }
 
 pub(crate) enum UnloadAdmissionOutcome {
     Pending,
+    /// Keep only the original executor's evidence of non-submission.
+    #[cfg(feature = "fdb")]
+    HomeResetBlocked,
     Accepted,
     UnassignedFreshFor(Duration),
 }
@@ -56,11 +79,42 @@ impl MoveExecution {
 }
 
 impl UnloadAdmission {
+    // Recheck the measured DP end against the writer's durable tail in the
+    // same read version that authorizes UNLOAD, including commit retries.
+    async fn require_writer_at(
+        self,
+        tr: &Transaction,
+        ns: Uuid,
+        serial: &str,
+        owner: (&str, DeviceClaim),
+        volume: Option<Uuid>,
+    ) -> Result<()> {
+        let Self::Checked {
+            index,
+            writer,
+            writer_dp_eod,
+            ..
+        } = self
+        else {
+            return Err(CatalogError::Incomplete);
+        };
+        if writer != writer_epoch(tr, ns, owner.0, owner.1, volume).await? {
+            return Err(CatalogError::OwnerFenced);
+        }
+        if let Some(volume) = volume.filter(|_| writer.is_some()) {
+            let index = index.ok_or(CatalogError::Incomplete)?;
+            let eod = writer_dp_eod.ok_or(CatalogError::Incomplete)?;
+            volume_write_binding::require_settled_eviction(tr, serial, volume, index).await?;
+            volume_write_binding::require_review_tail_at(tr, ns, index, eod).await?;
+        }
+        Ok(())
+    }
+
     fn matches_unissued(self, execution: &MoveExecution, command: Uuid) -> bool {
         match (execution.phase, self) {
             // A retry can propose a fresh UUID after local authorization
             // failed. A policy refusal stops the original FDB nomination.
-            (MovePhase::Prepared, Self::Nominate | Self::Checked(_)) => true,
+            (MovePhase::Prepared, Self::Nominate | Self::Checked { .. }) => true,
             (MovePhase::Unloading, Self::RequestDispatch | Self::Dispatch) => {
                 execution.unissued_unload_command() == Some(command)
             }
@@ -117,7 +171,6 @@ impl DriveUnloadWork {
             && !self.requires_preflight
             && self.drive_return.is_none()
             && self.volume.is_some()
-            && self.writer_epoch.is_some()
             && self.request.value()["change"]["destination"] == "homeslot"
     }
 }
@@ -251,6 +304,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
     serial: &str,
     request: &ManagementRequest,
     plan: &MovePlan,
+    _route: Option<ActiveLibraryRoute>,
 ) -> Result<()> {
     let Some(drive) = plan.source.drive_serial.as_deref() else {
         return Ok(());
@@ -277,7 +331,7 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         .await?
         .filter(|record| !record.identity_wait && matches_loaded(*record, volume, plan))
         .ok_or(CatalogError::PoolBusy)?;
-    if let Some(binding) = binding {
+    if let Some(binding) = &binding {
         let mount =
             library_observations::current_drive_mount_at(tr, ns, serial, &plan.barcode).await?;
         if binding.plan() != plan || !mount.is_some_and(|(mount, _)| binding.matches_mount(&mount))
@@ -287,17 +341,32 @@ pub(in crate::managed_catalog::control::management) async fn require_prepare_at(
         binding.require_drive(record.claim)?;
     }
     if let Some(volume) = volume
-        && writer_epoch(tr, ns, drive, record.claim, Some(volume))
-            .await?
-            .is_some()
+        && let Some(_epoch) = writer_epoch(tr, ns, drive, record.claim, Some(volume)).await?
     {
         let (_, index) = active_volume::observed_at(tr, serial, volume).await?;
-        volume_write_binding::require_eviction_preflight(tr, serial, volume, index)
-            .await
-            .map_err(|err| match err {
-                CatalogError::Incomplete => CatalogError::PoolBusy,
-                other => other,
-            })?;
+        match volume_write_binding::require_eviction_preflight(tr, serial, volume, index).await {
+            Ok(()) => {}
+            #[cfg(feature = "fdb")]
+            Err(CatalogError::Incomplete | CatalogError::PoolBusy)
+                if binding.is_none()
+                    && request.value()["change"]["destination"] == "homeslot"
+                    && plan.destination.kind == MoveLocationKind::Storage =>
+            {
+                // Only prepare the original move. Admission of UNLOAD still
+                // requires the unchanged, fully settled eviction preflight.
+                ManagedCatalog::require_published_home_at(
+                    tr,
+                    serial,
+                    _route.ok_or(CatalogError::PoolBusy)?,
+                    _epoch,
+                    record.claim.reservation(),
+                    index,
+                )
+                .await?;
+            }
+            Err(CatalogError::Incomplete) => return Err(CatalogError::PoolBusy),
+            Err(other) => return Err(other),
+        }
     }
     Ok(())
 }
@@ -366,6 +435,55 @@ pub(super) async fn settle_source_at(
 }
 
 impl ManagedCatalog {
+    #[cfg(feature = "fdb")]
+    pub(crate) fn for_home_checkpoint(&self, owner: &DriveReadOwner, operation: Uuid) -> Self {
+        Self {
+            db: self.db.clone(),
+            home_checkpoint: Some(std::sync::Arc::new((owner.clone(), operation))),
+        }
+    }
+
+    /// A read conflict on the original gate and task orders new plans with
+    /// home preparation. Never reinterpret a stored plan on a later turn.
+    #[cfg(feature = "fdb")]
+    pub(in crate::managed_catalog) async fn checkpoint_turn_at(
+        &self,
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        volume: Uuid,
+        epoch: u64,
+        periodic: bool,
+    ) -> Result<bool> {
+        if let Some((owner, operation)) = self.home_checkpoint.as_deref() {
+            let original =
+                Self::pending_drive_unload_at(tr, serial, route, &owner.drive, owner.claim).await?;
+            if owner.volume != volume
+                || !original.is_some_and(|work| {
+                    work.ordinary_managed_home()
+                        && work.request.operation() == *operation
+                        && work.volume == Some(volume)
+                        && work.writer_epoch == Some(epoch)
+                        && !work.waiting_for_home
+                        && !work.stop_preflight
+                        && !work.refused
+                })
+            {
+                return Err(CatalogError::OwnerFenced);
+            }
+        } else if periodic
+            && let Some(task) = pending_at(tr, route.route.namespace, serial).await?
+            && task["status"] == "running"
+            && task["request"]["change"]["kind"] == "media-move"
+            && task["request"]["change"]["destination"] == "homeslot"
+            && task["execution"]["phase"] == "prepared"
+            && task["request"]["change"]["volume"] == volume.to_string()
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn pending_drive_unload(
         &self,
         serial: &str,
@@ -374,16 +492,26 @@ impl ManagedCatalog {
         claim: DeviceClaim,
     ) -> Result<Option<DriveUnloadWork>> {
         let tr = self.db.create_trx()?;
-        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route)).await?;
-        if !routing::drive_mode_at(&tr, serial).await? {
+        Self::pending_drive_unload_at(&tr, serial, route, drive, claim).await
+    }
+
+    async fn pending_drive_unload_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        drive: &str,
+        claim: DeviceClaim,
+    ) -> Result<Option<DriveUnloadWork>> {
+        let ns = routing::require_expected_active_namespace(tr, serial, Some(route)).await?;
+        if !routing::drive_mode_at(tr, serial).await? {
             return Ok(None);
         }
-        let Some((request, _, execution)) = drive_job(&tr, ns, serial, drive).await? else {
+        let Some((request, _, execution)) = drive_job(tr, ns, serial, drive).await? else {
             return Ok(None);
         };
-        namespace(&tr, serial, route).await?;
+        namespace(tr, serial, route).await?;
         let volume = volume_for(&request);
-        let record = current(&tr, &owner_key(ns, serial, drive))
+        let record = current(tr, &owner_key(ns, serial, drive))
             .await?
             .filter(|record| record.claim == claim)
             .ok_or(CatalogError::OwnerFenced)?;
@@ -397,23 +525,23 @@ impl ManagedCatalog {
                     && matches_loaded(record, volume, &execution.plan)
                     && volume.is_some() =>
             {
-                writer_epoch(&tr, ns, drive, claim, volume).await?
+                writer_epoch(tr, ns, drive, claim, volume).await?
             }
             Some(step) if matches_drained(record, step, &execution.plan) => step.writer_epoch,
             None if execution.phase == MovePhase::Prepared
                 && matches_loaded(record, volume, &execution.plan) =>
             {
-                writer_epoch(&tr, ns, drive, claim, volume).await?
+                writer_epoch(tr, ns, drive, claim, volume).await?
             }
             _ => return Err(CatalogError::OwnerFenced),
         };
-        let drive_return = shared_ie::drive_return_binding_at(&tr, serial, &request).await?;
+        let drive_return = shared_ie::drive_return_binding_at(tr, serial, &request).await?;
         let unassigned = drive_return.is_none() && record.phase == Phase::UnassignedLoaded;
         let requires_preflight = drive_return.is_some() || unassigned;
         // While the same worker still owns the unsent command, poll only the
         // persisted prerequisites. A successor must still reconcile the intent.
         let waiting_for_home = execution.waiting_for_home()
-            && move_policy_at(&tr, serial, &request, Some(&execution.plan))
+            && move_policy_at(tr, serial, &request, Some(&execution.plan))
                 .await?
                 .home_block
                 .is_some();
@@ -499,6 +627,15 @@ impl ManagedCatalog {
                         let policy =
                             move_policy_at(&tr, serial, &request, Some(&execution.plan)).await?;
                         if let Some((reason, detail)) = policy.unload_block(execution.phase) {
+                            #[cfg(feature = "fdb")]
+                            if matches!(admission, UnloadAdmission::RecheckManagedHome)
+                                && execution.phase == MovePhase::Unloading
+                                && execution.unload.is_some_and(|step| {
+                                    step.claim == claim && step.command == command && !step.settled
+                                })
+                            {
+                                return Ok(HomeResetBlocked);
+                            }
                             // A refusal never replaces the original nomination or
                             // an existing stop. Dispatch still requires its exact UUID.
                             if !execution.stopping_preflight()
@@ -517,6 +654,14 @@ impl ManagedCatalog {
                         }
                         policy.require_command(ns, &request)?;
                         require_move_scope(&tr, ns, serial, &request, &execution.plan).await?;
+                        #[cfg(feature = "fdb")]
+                        if matches!(admission, UnloadAdmission::RecheckManagedHome)
+                            && execution.phase != MovePhase::Unloading
+                        {
+                            // Includes a lost reply to a successful reset. This
+                            // call can never authorize a subsequent command.
+                            return Ok(Pending);
+                        }
                         if matches!(admission, UnloadAdmission::RecheckUnassigned)
                             && execution.phase == MovePhase::Prepared
                         {
@@ -556,6 +701,47 @@ impl ManagedCatalog {
                             let Some(owner) = owner else {
                                 return Ok(Pending);
                             };
+                            #[cfg(feature = "fdb")]
+                            if matches!(admission, UnloadAdmission::RecheckManagedHome) {
+                                let Some(step) = execution.unload else {
+                                    return Ok(Pending);
+                                };
+                                if binding.is_some()
+                                    || execution.unload_check.is_some()
+                                    || request.value()["change"]["destination"] != "homeslot"
+                                    || step.volume.is_none()
+                                    || step.volume != volume_for(&request)
+                                    || step.writer_epoch
+                                        != writer_epoch(&tr, ns, drive, claim, step.volume).await?
+                                {
+                                    return Ok(Pending);
+                                }
+                                // Keep the same task and unconfirmed receipt. The
+                                // transient checkpoint is gone, so the next turn must
+                                // read both physical labels and rebuild the proof.
+                                execution.phase = MovePhase::Prepared;
+                                execution.unload = None;
+                                execution.error = Some("unload_not_issued".into());
+                                let volume = step.volume.ok_or(CatalogError::Incomplete)?;
+                                unload::preserve_pending_at(&tr, serial, volume, operation, || {
+                                    store(
+                                        &tr,
+                                        &owner_key(ns, serial, drive),
+                                        Record {
+                                            phase: Phase::Reading { volume },
+                                            ..owner
+                                        },
+                                    )
+                                })
+                                .await?;
+                                save(&tr, &request, &mut task, &execution).await?;
+                                #[cfg(test)]
+                                if ABORT_HOME_RESET.lock().unwrap().remove(&operation) {
+                                    // Abort after all writes have been staged, before commit.
+                                    return Err(CatalogError::Incomplete);
+                                }
+                                return Ok(Pending);
+                            }
                             if matches!(admission, UnloadAdmission::RecheckUnassigned) {
                                 if binding.is_some() || owner.phase != Phase::UnassignedLoaded {
                                     return Ok(Pending);
@@ -569,14 +755,24 @@ impl ManagedCatalog {
                                 save(&tr, &request, &mut task, &execution).await?;
                                 return Ok(Accepted);
                             }
+                            if let UnloadAdmission::Checked { writer, .. } = admission
+                                && let Some(step) = execution.unload
+                            {
+                                if step.writer_epoch != writer {
+                                    return Err(CatalogError::OwnerFenced);
+                                }
+                                admission
+                                    .require_writer_at(&tr, ns, serial, (drive, claim), step.volume)
+                                    .await?;
+                            }
                             if binding.is_none() {
                                 return Ok(match (admission, owner.phase) {
                                     // The original commit may have succeeded without a reply.
                                     // Only a freshly consumed grant can authorize this command.
-                                    (UnloadAdmission::Checked(_), Phase::UnassignedLoaded) => {
+                                    (UnloadAdmission::Checked { .. }, Phase::UnassignedLoaded) => {
                                         UnassignedFreshFor(Duration::ZERO)
                                     }
-                                    (UnloadAdmission::Checked(_), _) => Accepted,
+                                    (UnloadAdmission::Checked { .. }, _) => Accepted,
                                     _ => Pending,
                                 });
                             }
@@ -612,7 +808,7 @@ impl ManagedCatalog {
                                     return Ok(Accepted);
                                 }
                                 // A retry of the intent can only observe that it committed.
-                                UnloadAdmission::Checked(_) => return Ok(Accepted),
+                                UnloadAdmission::Checked { .. } => return Ok(Accepted),
                                 _ => return Ok(Pending),
                             }
                         }
@@ -658,21 +854,28 @@ impl ManagedCatalog {
                                 outcome = UnassignedFreshFor(remaining);
                             }
                         }
-                        let UnloadAdmission::Checked(index) = admission else {
+                        let UnloadAdmission::Checked {
+                            index,
+                            writer: writer_epoch,
+                            needs_settled_scope,
+                            ..
+                        } = admission
+                        else {
                             return Ok(Pending);
                         };
-                        let writer_epoch = writer_epoch(&tr, ns, drive, claim, volume).await?;
-                        if let Some(volume) = volume.filter(|_| writer_epoch.is_none()) {
+                        admission
+                            .require_writer_at(&tr, ns, serial, (drive, claim), volume)
+                            .await?;
+                        if needs_settled_scope {
+                            let volume = volume.ok_or(CatalogError::Incomplete)?;
+                            let (current, verified) =
+                                unload::verified_boundary_at(&tr, serial, volume).await?;
+                            if !verified || Some(current) != index || writer_epoch.is_some() {
+                                return Err(CatalogError::Incomplete);
+                            }
+                        } else if let Some(volume) = volume.filter(|_| writer_epoch.is_none()) {
                             volume_write_binding::require_deferred_release_at(&tr, ns, volume)
                                 .await?;
-                        } else if let Some(volume) = volume {
-                            volume_write_binding::require_settled_eviction(
-                                &tr,
-                                serial,
-                                volume,
-                                index.ok_or(CatalogError::Incomplete)?,
-                            )
-                            .await?;
                         }
                         if let Some(volume) = volume {
                             unload::prepare_at(&tr, serial, volume, operation, index).await?;

@@ -61,6 +61,13 @@ fn observe_original_reservations(seen: &mut [bool], observed: Vec<bool>) -> Resu
     Ok(())
 }
 
+#[cfg(feature = "fdb")]
+enum BodyCheckpointTurn {
+    NoBody,
+    Yielded,
+    Settled(Option<Box<CompletedCheckpointBoundary>>),
+}
+
 /// A one-shot observation from the successful forced physical checkpoint in
 /// this drive turn. It is never retained across a later I/O or a restart.
 #[cfg(feature = "fdb")]
@@ -622,15 +629,17 @@ impl Worker {
         permit: &Permission,
         epoch: u64,
         id: uuid::Uuid,
-        ordinary_home: bool,
-    ) -> Result<ActiveIndexIdentity> {
+        purpose: super::mount::ReturnPurpose,
+    ) -> Result<super::mount::UnloadSource> {
+        #[cfg(feature = "fdb")]
+        let ordinary_home = !matches!(purpose, super::mount::ReturnPurpose::Other);
         #[cfg(feature = "fdb")]
         let boundary = Box::pin(self.checkpoint_ip_maintenance_boundary(
             active,
             permit,
             true,
             || true,
-            ordinary_home,
+            purpose,
         ))
         .await?;
         #[cfg(feature = "fdb")]
@@ -642,7 +651,7 @@ impl Worker {
             _ => None,
         };
         #[cfg(not(feature = "fdb"))]
-        let _ = (permit, ordinary_home);
+        let _ = (permit, purpose);
         active.session = None;
         active.read_session = None;
         active.recalled_label = None;
@@ -683,9 +692,9 @@ impl Worker {
                 }
                 let (session, eod) =
                     if let Some(end) = proof.unload_end.as_ref().filter(|_| ordinary_home) {
-                        // Confirm the live position against the just-located DP
-                        // end. A disagreement must not be hidden by a new LOCATE.
-                        (proof.session, end.confirm_unload_position(&checked, key)?)
+                        // The current physical partition and the retained DP
+                        // append boundary can differ. Never reseek on mismatch.
+                        end.confirm_unload_position(&checked, key)?
                     } else {
                         let drive = TapeDrive::new(&checked);
                         drive.deferred_locate(1, None)?;
@@ -712,7 +721,12 @@ impl Worker {
                 if !checked.commands_resolved() || !proof.matches(active, epoch, id, session) {
                     return Err(unavailable("归槽前原检查点边界核验期间设备状态改变"));
                 }
-                return Ok(proof.index);
+                return Ok(super::mount::UnloadSource {
+                    index: proof.index,
+                    writer_dp_eod: Some(eod),
+                    needs_settled_scope: false,
+                    end: proof.unload_end.and_then(|proof| proof.into_dispatch()),
+                });
             }
             let checked = Guard::new_bracketed_read(&tracked, || {
                 if tracked.write_fault().is_some() {
@@ -732,9 +746,27 @@ impl Worker {
                 .observed_active_volume_index(&control.serial, id)
                 .await
                 .map_err(catalog)?;
-            self.verify_unload_pair(&checked, index)?;
+            #[cfg(feature = "fdb")]
+            if ordinary_home && checked.supports_single_medium_mutation() {
+                let (end, eod) = crate::ltfs::volume::UnloadDispatchProof::verify_dual_read(
+                    &checked,
+                    key,
+                    |label| {
+                        let eod = self.verify_unload_indexes(&checked, index, label)?;
+                        checked.verify_proof()?;
+                        Ok(eod)
+                    },
+                )?;
+                return Ok(super::mount::UnloadSource {
+                    index,
+                    writer_dp_eod: Some(eod),
+                    needs_settled_scope: false,
+                    end: Some(end),
+                });
+            }
+            let eod = self.verify_unload_pair(&checked, index)?;
             checked.verify_proof()?;
-            Ok::<_, TapeError>(index)
+            Ok::<_, TapeError>(super::mount::UnloadSource::checked(index, Some(eod)))
         }
         .await;
         if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
@@ -999,9 +1031,15 @@ impl Worker {
         force: bool,
         admit: impl FnMut() -> bool,
     ) -> Result<()> {
-        self.checkpoint_ip_maintenance_boundary(active, permit, force, admit, false)
-            .await
-            .map(|_| ())
+        self.checkpoint_ip_maintenance_boundary(
+            active,
+            permit,
+            force,
+            admit,
+            super::mount::ReturnPurpose::Other,
+        )
+        .await
+        .map(|_| ())
     }
 
     #[cfg(feature = "fdb")]
@@ -1011,37 +1049,86 @@ impl Worker {
         permit: &Permission,
         force: bool,
         mut admit: impl FnMut() -> bool,
-        ordinary_home: bool,
+        purpose: super::mount::ReturnPurpose,
     ) -> Result<Option<CompletedCheckpointBoundary>> {
         let (Some(epoch), Some(owner)) = (active.writer, active.owner.clone()) else {
             return Ok(None);
         };
-        if self
-            .checkpoint_pending_deferred_body(active, permit, &mut admit)
-            .await?
-            && !force
-        {
-            // A completed body checkpoint is a separate admitted maintenance
-            // turn. Recheck foreground work before planning periodic Full.
-            return Ok(None);
-        }
         let control = &self.control;
         let key = active.claim.reservation();
-        if !control
-            .catalog
-            .deferred_ip_maintenance_due_policy(
-                &control.serial,
-                control.route,
-                epoch,
-                owner.volume,
-                key,
-                force,
-                false,
-            )
-            .await
-            .map_err(catalog)?
-            || !admit()
+        let ordinary_home = !matches!(purpose, super::mount::ReturnPurpose::Other);
+        let scoped = match purpose {
+            super::mount::ReturnPurpose::Home(operation) => {
+                Some(control.catalog.for_home_checkpoint(&owner, operation))
+            }
+            _ => None,
+        };
+        let checkpoints = scoped.as_ref().unwrap_or(&control.catalog);
+        let planned = if ordinary_home && force {
+            use crate::managed_catalog::WriterReturnPlan;
+            let plan = checkpoints
+                .writer_return_plan(&control.serial, control.route, epoch, owner.volume, key)
+                .await
+                .map_err(catalog)?;
+            match plan {
+                WriterReturnPlan::Body(body) => Some(*body),
+                WriterReturnPlan::VerifyMedia | WriterReturnPlan::Settled => {
+                    active.pending_deferred_volume = None;
+                    active.checkpoint_read_session = None;
+                    // The caller still performs the writer's physical preflight.
+                    return Ok(None);
+                }
+                WriterReturnPlan::FinishIncremental
+                | WriterReturnPlan::IpOnly
+                | WriterReturnPlan::ResumeMaintenance => {
+                    Some(crate::managed_catalog::PendingWriterBody::Ordinary)
+                }
+            }
+        } else {
+            None
+        };
+        let already_due = planned.as_ref().is_some_and(|body| {
+            matches!(body, crate::managed_catalog::PendingWriterBody::Ordinary)
+        });
+        // A mandatory refresh can also start with DP only. The caller's
+        // purpose, not the index type, determines whether yielding is safe.
+        let completed = match self
+            .checkpoint_pending_with_plan(active, permit, &mut admit, checkpoints, planned)
+            .await?
         {
+            BodyCheckpointTurn::Yielded if force => {
+                return Err(TapeError::MaintenanceBusy {
+                    library: control.serial.clone(),
+                });
+            }
+            BodyCheckpointTurn::Yielded => return Ok(None),
+            BodyCheckpointTurn::Settled(_) if !force => return Ok(None),
+            BodyCheckpointTurn::Settled(proof) => proof,
+            BodyCheckpointTurn::NoBody => None,
+        };
+        // After completing the original body, re-read its actual new DP head.
+        // The executor independently revalidates the plan before sealing.
+        let due = already_due
+            || control
+                .catalog
+                .deferred_ip_maintenance_due_policy(
+                    &control.serial,
+                    control.route,
+                    epoch,
+                    owner.volume,
+                    key,
+                    force,
+                    false,
+                )
+                .await
+                .map_err(catalog)?;
+        if let Some(proof) = completed {
+            if due || !admit() || !proof.matches(active, epoch, owner.volume, proof.session) {
+                return Err(unavailable("联合归槽结清后原物理边界已改变"));
+            }
+            return Ok(Some(*proof));
+        }
+        if !due || !admit() {
             return Ok(None);
         }
         let mut admission = if force {
@@ -1111,13 +1198,20 @@ impl Worker {
                 .await
                 .map(|done| done.map(|index| (index, None)))
             } else {
-                Box::pin(control.catalog.checkpoint_ip_for_unload(
+                let writer = if ordinary_home && active.device.checking_sg_home() {
+                    active.session.take().map(Box::new)
+                } else {
+                    None
+                };
+                Box::pin(checkpoints.checkpoint_ip_for_unload_in_session(
                     &control.serial,
                     control.route,
                     epoch,
                     owner.volume,
                     key,
                     &checked,
+                    ordinary_home,
+                    writer,
                     admit,
                 ))
                 .await
@@ -1135,7 +1229,7 @@ impl Worker {
                 return Err(error);
             }
             let outcome = outcome.map_err(|error| {
-                if deferred_before_mount {
+                if deferred_before_mount || matches!(error, TapeError::MaintenanceBusy { .. }) {
                     error
                 } else {
                     TapeError::OwnershipLost {
@@ -1163,7 +1257,7 @@ impl Worker {
                 } else if force && checked.commands_resolved() {
                     boundary = CompletedCheckpointBoundary::capture(active, index, epoch);
                 }
-                self.note_tape_io(&owner, permit, &active.device, &tracked, Some(index))
+                self.note_checked_checkpoint(&owner, permit, &active.device, &tracked, index)
                     .await;
                 log::info!(
                     "周期 Full/IP 检查点结清 volume={} generation={} force={} elapsed_us={}",
@@ -1183,14 +1277,29 @@ impl Worker {
     }
 
     #[cfg(feature = "fdb")]
+    #[cfg(test)]
     async fn checkpoint_pending_deferred_body(
         &self,
         active: &mut ActiveDrive,
         permit: &Permission,
-        mut admit: impl FnMut() -> bool,
+        admit: impl FnMut() -> bool,
     ) -> Result<bool> {
+        self.checkpoint_pending_with_plan(active, permit, admit, &self.control.catalog, None)
+            .await
+            .map(|turn| !matches!(turn, BodyCheckpointTurn::NoBody))
+    }
+
+    #[cfg(feature = "fdb")]
+    async fn checkpoint_pending_with_plan(
+        &self,
+        active: &mut ActiveDrive,
+        permit: &Permission,
+        mut admit: impl FnMut() -> bool,
+        checkpoints: &crate::managed_catalog::ManagedCatalog,
+        planned: Option<crate::managed_catalog::PendingWriterBody>,
+    ) -> Result<BodyCheckpointTurn> {
         if !admit() {
-            return Ok(true);
+            return Ok(BodyCheckpointTurn::Yielded);
         }
         let control = &self.control;
         let owner = active
@@ -1201,16 +1310,22 @@ impl Worker {
             .writer
             .ok_or_else(|| unavailable("延迟索引缺少当前 writer"))?;
         let key = active.claim.reservation();
-        let (intent, shared) = match control
-            .catalog
-            .pending_writer_body(&control.serial, control.route, epoch, owner.volume, key)
-            .await
-            .map_err(catalog)?
-        {
+        // Only ordinary, forced home returns supply the catalog plan.
+        // Existing seals retain their original scope in every executor.
+        let force_ip = planned.is_some();
+        let body = match planned {
+            Some(body) => body,
+            None => control
+                .catalog
+                .pending_writer_body(&control.serial, control.route, epoch, owner.volume, key)
+                .await
+                .map_err(catalog)?,
+        };
+        let (intent, shared) = match body {
             crate::managed_catalog::PendingWriterBody::Ordinary => {
                 active.pending_deferred_volume = None;
                 active.checkpoint_read_session = None;
-                return Ok(false);
+                return Ok(BodyCheckpointTurn::NoBody);
             }
             crate::managed_catalog::PendingWriterBody::Deferred(intent) => (Some(intent), None),
             crate::managed_catalog::PendingWriterBody::DeferredShared(pending)
@@ -1231,7 +1346,7 @@ impl Worker {
                 return Err(unavailable("延迟索引原会话已改变"));
             }
             if !admit() {
-                return Ok(true);
+                return Ok(BodyCheckpointTurn::Yielded);
             }
             self.clear_paged_route(active).await?;
             let _activity = permit.begin_device_activity(active.claim.round)?;
@@ -1277,6 +1392,10 @@ impl Worker {
                 continuous_candidate = session.is_some();
                 let session = match session {
                     Some(session) if session.is_paged() => {
+                        // A GET can restore an equally hot checkpoint session. It
+                        // cannot transfer the original writer's unload boundary.
+                        paged.original_home_writer =
+                            can_resume_writes && force_ip && active.device.checking_sg_home();
                         paged.pending = Some(session);
                         None
                     }
@@ -1297,19 +1416,18 @@ impl Worker {
                             &checked,
                         ))
                         .await?;
-                        let settled =
-                            Box::pin(control.catalog.checkpoint_original_mixed_shared_group(
-                                pending.namespace,
-                                owner.volume,
-                                pending.group,
-                                control.route,
-                                epoch,
-                                key,
-                                &checked,
-                                false,
-                                &mut admit,
-                            ))
-                            .await?;
+                        let settled = Box::pin(checkpoints.checkpoint_original_mixed_shared_group(
+                            pending.namespace,
+                            owner.volume,
+                            pending.group,
+                            control.route,
+                            epoch,
+                            key,
+                            &checked,
+                            force_ip,
+                            &mut admit,
+                        ))
+                        .await?;
                         checked.verify_proof()?;
                         return Ok(settled);
                     }
@@ -1324,7 +1442,7 @@ impl Worker {
                     ))
                     .await?;
                     let settled =
-                        Box::pin(control.catalog.checkpoint_original_standalone_shared_group(
+                        Box::pin(checkpoints.checkpoint_original_standalone_shared_group(
                             pending.namespace,
                             owner.volume,
                             pending.group,
@@ -1332,7 +1450,7 @@ impl Worker {
                             epoch,
                             key,
                             &checked,
-                            false,
+                            force_ip,
                             &mut admit,
                         ))
                         .await?;
@@ -1345,15 +1463,20 @@ impl Worker {
                 let settled = if let Some(session) = session {
                     let usage = session.first_group_usage();
                     let mut volume = session.resume(&checked, key)?;
-                    let Some((settled, witness)) = control
-                        .catalog
+                    let Some((settled, witness)) = checkpoints
                         .checkpoint_continuous_deferred_body_with_admission(
                             intent,
                             control.route,
                             epoch,
                             key,
                             &mut volume,
-                            true,
+                            if force_ip {
+                                crate::managed_catalog::DeferredCheckpointGoal::Unload
+                            } else {
+                                crate::managed_catalog::DeferredCheckpointGoal::Periodic {
+                                    dp_only: true,
+                                }
+                            },
                             &mut admit,
                         )
                         .await?
@@ -1372,15 +1495,14 @@ impl Worker {
                         witness.and_then(|witness| volume.into_clean_deferred_session(witness));
                     Some(settled)
                 } else {
-                    let settled = control
-                        .catalog
+                    let settled = checkpoints
                         .checkpoint_published_deferred_body_with_session(
                             intent,
                             control.route,
                             epoch,
                             key,
                             &checked,
-                            true,
+                            !force_ip,
                             &mut paged,
                             &mut admit,
                         )
@@ -1399,9 +1521,14 @@ impl Worker {
             if let Some(error) = self.persist_write_fault(&owner, epoch, &tracked).await {
                 return Err(error);
             }
-            let Some(settled) = outcome.map_err(|error| TapeError::OwnershipLost {
-                device: owner.drive.clone(),
-                detail: format!("原延迟索引维护需要恢复：{error}"),
+            let Some(settled) = outcome.map_err(|error| match error {
+                // A sealed DP-only checkpoint can finish here before its
+                // mandatory IP follow-up loses the seal transaction race.
+                TapeError::MaintenanceBusy { .. } => error,
+                _ => TapeError::OwnershipLost {
+                    device: owner.drive.clone(),
+                    detail: format!("原延迟索引维护需要恢复：{error}"),
+                },
             })?
             else {
                 // Maintenance yielded before sealing. Restore the original
@@ -1438,7 +1565,7 @@ impl Worker {
                         );
                     }
                 }
-                return Ok(true);
+                return Ok(BodyCheckpointTurn::Yielded);
             };
             active.pending_deferred_volume = None;
             if let Some(proof) = paged.read_label
@@ -1454,7 +1581,7 @@ impl Worker {
                         route: control.route,
                     });
             }
-            self.note_tape_io(&owner, permit, &active.device, &tracked, Some(settled))
+            self.note_checked_checkpoint(&owner, permit, &active.device, &tracked, settled)
                 .await;
             log::info!(
                 "延迟索引后台结清 volume={} generation={} continuous_candidate={} elapsed_us={}",
@@ -1463,7 +1590,26 @@ impl Worker {
                 continuous_candidate,
                 started.elapsed().as_micros()
             );
-            Ok(true)
+            let proof = if let Some(end) = paged.unload_end {
+                if !force_ip || !active.device.checking_sg_home() {
+                    return Err(unavailable("联合归槽缺少受保护的原 SG 归槽任务"));
+                }
+                #[cfg(test)]
+                if let Some(interrupt) = active.before_unload_capture.take() {
+                    interrupt();
+                }
+                let mut proof = CompletedCheckpointBoundary::require_continuity(
+                    active,
+                    settled,
+                    epoch,
+                    checked.commands_resolved(),
+                )?;
+                proof.unload_end = Some(end);
+                Some(Box::new(proof))
+            } else {
+                None
+            };
+            Ok(BodyCheckpointTurn::Settled(proof))
         }
         .await;
         admission.set_commands_confirmed(active.device.commands_confirmed());
@@ -2815,12 +2961,62 @@ async fn assert_paged_publication(
 #[cfg(all(test, feature = "fdb"))]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum HomeReturnCase {
+    BeforeIdle,
+    SealedDp,
+    SgBeforeIdle,
+    SgJointSingle,
+    SgJointReadFault,
+    SgJointMediumError,
+    SgJointRefused,
+    SgJointHandoff,
+    SgJointCancelled,
+    SgJointConfirmed,
+    SgJointLabelConflict,
+    SgHomeAfterGet,
+    SgSibling,
+    SgIpHiddenTail,
+    SgIpChangedVcr,
+    SgJointHiddenTail,
+    SgRevalidated,
+    SgLostAdmissionReply,
+    SgAdmissionTailConflict,
+    SgRegistrationChanged,
+    Direct,
+    Moved,
     FinalAttention,
     LostChangerPr,
     ChangedSource,
     Confirmed,
+    Arrived,
+    SettledWriter,
+    SettledWriterTailConflict,
     LostHandoff,
 }
+
+#[cfg(all(test, feature = "fdb"))]
+impl HomeReturnCase {
+    pub(crate) fn sg_joint(self) -> bool {
+        matches!(
+            self,
+            Self::SgBeforeIdle
+                | Self::SgJointHiddenTail
+                | Self::SgJointSingle
+                | Self::SgJointReadFault
+                | Self::SgJointMediumError
+                | Self::SgJointRefused
+                | Self::SgJointHandoff
+                | Self::SgJointCancelled
+                | Self::SgJointConfirmed
+                | Self::SgJointLabelConflict
+                | Self::SgHomeAfterGet
+        )
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
+mod joint_return;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use joint_return::{IncrementalHome, fixture_incremental_gap};
 
 #[cfg(all(test, feature = "fdb"))]
 #[derive(Clone, Copy, PartialEq)]
@@ -2873,6 +3069,39 @@ pub(crate) async fn fixture_paged_worker_cohort(
     } else {
         raw
     };
+    let mut raw = raw;
+    let path_change = raw.recheck_path_after.clone();
+    let interrupt_in_controller = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if home == Some(HomeReturnCase::Moved) {
+        let interrupt = interrupt_in_controller.clone();
+        let other = library.drive_as(0, u32::from(owner.claim.node));
+        raw.before_command = Some(Box::new(move |cdb| {
+            if cdb == crate::scsi::cdb::load_unload(false)
+                && interrupt.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                TapeDrive::new(&other).deferred_locate(1, None).unwrap();
+            }
+        }));
+    }
+    if matches!(
+        home,
+        Some(HomeReturnCase::SgRevalidated | HomeReturnCase::SgRegistrationChanged)
+    ) {
+        let interrupt = interrupt_in_controller.clone();
+        let other = library.drive_as(0, 991);
+        let target = if home == Some(HomeReturnCase::SgRevalidated) {
+            crate::scsi::cdb::persistent_reserve_in(1, 1024).to_vec()
+        } else {
+            crate::scsi::cdb::test_unit_ready().to_vec()
+        };
+        raw.before_command = Some(Box::new(move |cdb| {
+            if cdb == target && interrupt.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                crate::scsi::reservation::fixture_cycle_registration(&other);
+            }
+        }));
+    }
+    let sg_joint = home.is_some_and(HomeReturnCase::sg_joint);
+    let before_idle = sg_joint || home == Some(HomeReturnCase::BeforeIdle);
     let trace = raw.fixture_command_log_handle();
     let faults = raw.fixture_fault_handle();
     use AutomaticPaged::*;
@@ -2888,7 +3117,12 @@ pub(crate) async fn fixture_paged_worker_cohort(
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
         assert!(permit.renew(owner.claim.round, phase, deadline));
     }
-    let device = GuardedTransport::new(Box::new(raw), permit.clone(), owner.claim.round);
+    let inner = if matches!(home, Some(HomeReturnCase::Direct | HomeReturnCase::Moved)) {
+        crate::daemon::discovery::fixture_recording_transport(Box::new(raw))
+    } else {
+        Box::new(raw)
+    };
+    let device = GuardedTransport::new(inner, permit.clone(), owner.claim.round);
     reservation::verify_holder(&device, owner.claim.reservation()).unwrap();
     let mut active = Worker::fenced_drive(owner.claim, None, device);
     active.writer = Some(epoch);
@@ -3907,7 +4141,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
         );
         assert_eq!(trace.lock().unwrap().len(), before);
     }
-    if continuing {
+    if continuing && home != Some(HomeReturnCase::SgJointSingle) {
         // Exact second original uses the retained paged lane, before any GET
         // repositions it. Body and response follow the real worker path.
         let lane_count = if range_group {
@@ -4191,7 +4425,7 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .fixture_paged_old_membership_damage(&leader, route)
                 .await;
         }
-    } else {
+    } else if !continuing {
         // The predeclared later request cannot be consumed or reserved while
         // the original remains unsettled. No input has been supplied.
         let (body, _sender) = WriteBody::stream();
@@ -4243,13 +4477,20 @@ pub(crate) async fn fixture_paged_worker_cohort(
             "real read admission invalidates the heterogeneous route"
         );
     }
-    if paged {
+    let after_get = home == Some(HomeReturnCase::SgHomeAfterGet);
+    if paged && (!sg_joint || after_get) {
         // Exercise the read path used by ReadLoadedDrive / HTTP before any
         // physical index is written. Scale cases read every member across
         // all markers at its exact original version.
         use std::io::Read;
         let before_read = trace.lock().unwrap().len();
-        let mut read_members = if scale {
+        let mut read_members = if after_get {
+            worker
+                .read_drive(Some(&mut active), owner.claim.round, owner.volume, None)
+                .await
+                .unwrap();
+            vec![0]
+        } else if scale {
             (0..originals.len()).collect()
         } else {
             vec![0, originals.len() - 1]
@@ -4279,9 +4520,19 @@ pub(crate) async fn fixture_paged_worker_cohort(
             let read_start = active.device.session_epoch();
             let mut saved = active.read_session.take();
             let label = active.recalled_label.take();
-            let mut file = {
-                let tracked =
-                    crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+            let (mut file, observed_epoch) = {
+                let observer = after_get.then(|| {
+                    active
+                        .checkpoint_read_session
+                        .as_ref()
+                        .unwrap()
+                        .observe(&active.device)
+                        .unwrap()
+                });
+                let device: &dyn ScsiTransport = observer
+                    .as_ref()
+                    .map_or(&active.device, |observer| observer as &dyn ScsiTransport);
+                let tracked = crate::daemon::executor::monitor::Tracked::new(device, "read");
                 let reader = worker.reader_on(&tracked, active.claim, &permit);
                 let file = reader
                     .read_loaded_with_session(
@@ -4298,9 +4549,18 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 worker
                     .note_catalog_read(&owner, &permit, &active.device, &tracked, true)
                     .await;
-                file
+                (
+                    file,
+                    observer
+                        .as_ref()
+                        .and_then(|observer| observer.observed_epoch()),
+                )
             };
             active.finish_catalog_read(saved, read_start, route, true);
+            if after_get {
+                active.finish_checkpoint_read(route, observed_epoch, true);
+                assert!(active.checkpoint_read_session.is_some());
+            }
             let mut data = Vec::new();
             file.read_to_end(&mut data).unwrap();
             if range_group && request.file_id == later.file_id {
@@ -4420,6 +4680,21 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 catalog.active_upload_result(request, route).await.unwrap(),
                 Some(PublishOutcome::AlreadyApplied(1))
             );
+        }
+        if home == Some(HomeReturnCase::SealedDp) {
+            drop(activity);
+            Box::pin(joint_return::retry_busy_ip(
+                &worker,
+                &mut active,
+                &permit,
+                &owner,
+                &library,
+                pool,
+                barcode,
+                &trace,
+            ))
+            .await;
+            return;
         }
         if additional_groups > 0 || shared_group {
             // Stop after the first bounded retirement transaction. Canonical
@@ -4588,38 +4863,104 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .unwrap()
         );
     } else {
-        if paged && shared_group {
-            // A completed command on a sibling dispatcher invalidates the
-            // local lane without changing the original FDB or tape body.
-            reservation::verify_holder(&active.device, owner.claim.reservation()).unwrap();
-            let sibling = active
-                .device
-                .for_same_device(Box::new(library.drive_as(0, u32::from(owner.claim.node))));
-            sibling
-                .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
-                .unwrap()
-                .into_good()
-                .unwrap();
-            assert!(active.device.guarded_handle_id().is_none());
+        if home.is_some() {
+            let count = trace.lock().unwrap().len();
+            assert!(matches!(
+                catalog
+                    .writer_return_plan(
+                        &serial,
+                        route,
+                        epoch,
+                        owner.volume,
+                        owner.claim.reservation()
+                    )
+                    .await
+                    .unwrap(),
+                crate::managed_catalog::WriterReturnPlan::Body(_)
+            ));
+            assert_eq!(trace.lock().unwrap().len(), count);
         }
-        assert!(
-            worker
-                .checkpoint_pending_deferred_body(&mut active, &permit, || true)
-                .await
-                .unwrap()
-        );
+        if !before_idle {
+            if paged && shared_group {
+                // A completed command on a sibling dispatcher invalidates the
+                // local lane without changing the original FDB or tape body.
+                reservation::verify_holder(&active.device, owner.claim.reservation()).unwrap();
+                let sibling = active
+                    .device
+                    .for_same_device(Box::new(library.drive_as(0, u32::from(owner.claim.node))));
+                sibling
+                    .execute_no_data(&crate::scsi::cdb::test_unit_ready(), 1000)
+                    .unwrap()
+                    .into_good()
+                    .unwrap();
+                assert!(active.device.guarded_handle_id().is_none());
+            }
+            assert!(
+                worker
+                    .checkpoint_pending_deferred_body(&mut active, &permit, || true)
+                    .await
+                    .unwrap()
+            );
+        }
     }
-    assert_eq!(active.pending_deferred_volume, None);
-    if paged {
-        assert!(
-            catalog
-                .paged_append_predecessor(&later_intent, route, epoch, owner.claim.reservation())
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
+    if !before_idle {
+        assert_eq!(active.pending_deferred_volume, None);
+        if paged {
+            assert!(
+                catalog
+                    .paged_append_predecessor(
+                        &later_intent,
+                        route,
+                        epoch,
+                        owner.claim.reservation()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
 
+        if home.is_some() {
+            let count = trace.lock().unwrap().len();
+            assert!(matches!(
+                catalog
+                    .writer_return_plan(
+                        &serial,
+                        route,
+                        epoch,
+                        owner.volume,
+                        owner.claim.reservation()
+                    )
+                    .await
+                    .unwrap(),
+                crate::managed_catalog::WriterReturnPlan::IpOnly
+            ));
+            assert_eq!(trace.lock().unwrap().len(), count);
+        }
+    }
+    if matches!(
+        home,
+        Some(HomeReturnCase::SettledWriter | HomeReturnCase::SettledWriterTailConflict)
+    ) {
+        // A forced checkpoint can finish before the management task arrives.
+        worker
+            .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .writer_return_plan(
+                    &serial,
+                    route,
+                    epoch,
+                    owner.volume,
+                    owner.claim.reservation()
+                )
+                .await
+                .unwrap(),
+            crate::managed_catalog::WriterReturnPlan::Settled
+        ));
+    }
     renew_scale_permit();
     let ip_recovery_start = if ip_catchup_fault {
         use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
@@ -4717,51 +5058,18 @@ pub(crate) async fn fixture_paged_worker_cohort(
             label_locates >= 2,
             "stored IP plan must use cold physical recovery"
         );
-    } else if paged && shared_group && range_group {
+    } else if paged && ((shared_group && range_group) || home.is_some()) {
         if let Some(home) = home {
-            use crate::managed_catalog::{
-                ManagementRequest, MoveLocation, MoveLocationKind, MovePlan,
-            };
-            use serde_json::json;
-            let changer = DeviceClaim {
-                node: 2,
-                round: 103,
-            };
-            catalog
-                .fence_test_changer(&serial, route, changer)
-                .await
-                .unwrap();
-            let assignment = catalog
-                .tape_assignment(&serial, barcode)
-                .await
-                .unwrap()
-                .unwrap();
-            let request = ManagementRequest::parse(json!({
-            "version":1,"library":serial,"namespace":route.route.namespace,"epoch":1,
-            "operation":uuid::Uuid::new_v4(),"change":{"kind":"media-move","pool": pool,
-            "volume":owner.volume,"revision":assignment.revision,"barcode":barcode,"destination":"homeslot"}
-        })).unwrap();
-            let robot = library.changer();
-            let map = crate::changer::commands::MediumChanger::new(&robot)
-                .load_address_map()
-                .unwrap()
-                .clone();
-            let plan = MovePlan {
-                version: 1,
-                barcode: barcode.into(),
-                captured_at: crate::ltfs::label::ltfs_time_now(),
-                source: MoveLocation {
-                    address: map.dt_start,
-                    kind: MoveLocationKind::Drive,
-                    drive_serial: Some(owner.drive.clone()),
-                },
-                destination: MoveLocation {
-                    address: map.storage_start,
-                    kind: MoveLocationKind::Storage,
-                    drive_serial: None,
-                },
-                home_address: Some(map.storage_start),
-                map,
+            let (changer, request, plan) =
+                joint_return::home_plan(&worker, &owner, &library, pool, barcode).await;
+            let racing_seal = if home == HomeReturnCase::BeforeIdle {
+                Some(
+                    catalog
+                        .fixture_periodic_before_return(&serial, route, owner.volume, epoch)
+                        .await,
+                )
+            } else {
+                None
             };
             catalog
                 .admit_changer_move(&serial, route, &request)
@@ -4771,8 +5079,103 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 .prepare_changer_move(&serial, route, changer, &request, &plan)
                 .await
                 .unwrap();
+            if let Some(seal) = racing_seal {
+                seal.await;
+                let wrong_task = catalog.for_home_checkpoint(&owner, uuid::Uuid::new_v4());
+                assert!(
+                    wrong_task
+                        .writer_return_plan(
+                            &serial,
+                            route,
+                            epoch,
+                            owner.volume,
+                            owner.claim.reservation(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
             let moves = library.move_commands();
             assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+            if home == HomeReturnCase::SettledWriterTailConflict {
+                catalog
+                    .fixture_conflict_append_tail(&serial, owner.volume, epoch)
+                    .await;
+                let before = trace.lock().unwrap().len();
+                let result = worker.unload_for_move(&mut active, &permit).await;
+                assert!(
+                    !trace.lock().unwrap()[before..].iter().any(|op| matches!(
+                        *op,
+                        opcode::WRITE_6
+                            | opcode::WRITE_FILEMARKS_6
+                            | opcode::WRITE_ATTRIBUTE
+                            | opcode::LOAD_UNLOAD
+                    )),
+                    "a conflicting DP EOD must prevent writes and UNLOAD"
+                );
+                assert!(result.is_err());
+                assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                let pending = catalog
+                    .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pending.request.operation(), request.operation());
+                assert!(!pending.settled && pending.unload_command.is_none());
+                assert_eq!(library.move_commands(), moves);
+                return;
+            }
+            if matches!(
+                home,
+                HomeReturnCase::SgIpHiddenTail
+                    | HomeReturnCase::SgJointHiddenTail
+                    | HomeReturnCase::SgIpChangedVcr
+            ) {
+                let media = library.clone();
+                let id = barcode.to_owned();
+                let changed_vcr = home == HomeReturnCase::SgIpChangedVcr;
+                active.before_unload_capture = Some(Box::new(move || {
+                    use crate::scsi::onboarding_test_fixture::LogicalObject;
+                    let position = media.fixture_read_position(0);
+                    assert!(media.with_cartridge_mut(&id, |tape| {
+                        let dp = &mut tape.partitions[1];
+                        assert_eq!(position, (1, dp.objects.len()));
+                        if changed_vcr {
+                            tape.vcr += 1;
+                        } else {
+                            // Keep both the SG head and the reported VCR unchanged.
+                            dp.objects.push(LogicalObject::Record(b"new tail".to_vec()));
+                            dp.flushed = dp.objects.len();
+                        }
+                    }));
+                }));
+                trace.lock().unwrap().clear();
+                let result = worker.unload_for_move(&mut active, &permit).await;
+                assert!(active.before_unload_capture.is_none());
+                assert!(
+                    !trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD),
+                    "{result:?}"
+                );
+                let expected = if changed_vcr {
+                    "归槽前 DP 卷尾 VCR 改变"
+                } else {
+                    "延迟正文恢复实际带位不同"
+                };
+                assert!(
+                    matches!(result, Err(TapeError::ReadIntegrity(reason)) if reason == expected),
+                    "{result:?}"
+                );
+                assert_eq!(moves, library.move_commands());
+                let pending = catalog
+                    .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pending.request.operation(), request.operation());
+                assert!(!pending.settled && pending.unload_command.is_none());
+                assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                return;
+            }
             if home == HomeReturnCase::FinalAttention {
                 use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
                 let inject = faults.clone();
@@ -4823,12 +5226,24 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 assert!(!scoped);
                 return;
             }
-            if matches!(
-                home,
-                HomeReturnCase::Confirmed
-                    | HomeReturnCase::ChangedSource
-                    | HomeReturnCase::LostChangerPr
-            ) {
+            if sg_joint
+                || matches!(
+                    home,
+                    HomeReturnCase::Confirmed
+                        | HomeReturnCase::Arrived
+                        | HomeReturnCase::SettledWriter
+                        | HomeReturnCase::BeforeIdle
+                        | HomeReturnCase::Direct
+                        | HomeReturnCase::Moved
+                        | HomeReturnCase::SgSibling
+                        | HomeReturnCase::SgRevalidated
+                        | HomeReturnCase::SgLostAdmissionReply
+                        | HomeReturnCase::SgAdmissionTailConflict
+                        | HomeReturnCase::SgRegistrationChanged
+                        | HomeReturnCase::ChangedSource
+                        | HomeReturnCase::LostChangerPr
+                )
+            {
                 library.enable_changer_pr();
                 let robot = || library.changer_as(u32::from(changer.node));
                 crate::scsi::reservation::fence(&robot(), changer.reservation()).unwrap();
@@ -4883,19 +5298,885 @@ pub(crate) async fn fixture_paged_worker_cohort(
                     assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
                     return;
                 }
-                assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                let require_prepared_home = async || {
+                    let pending = catalog
+                        .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(pending.request.operation(), request.operation());
+                    assert!(pending.ordinary_managed_home());
+                };
+                if home == HomeReturnCase::SgRegistrationChanged {
+                    interrupt_in_controller.store(true, std::sync::atomic::Ordering::Release);
+                    trace.lock().unwrap().clear();
+                    let result = worker.unload_for_move(&mut active, &permit).await;
+                    assert!(!interrupt_in_controller.load(std::sync::atomic::Ordering::Acquire));
+                    let commands = trace.lock().unwrap().clone();
+                    assert!(
+                        !commands.iter().any(|op| matches!(
+                            *op,
+                            opcode::LOAD_UNLOAD
+                                | opcode::LOCATE_16
+                                | opcode::READ_6
+                                | opcode::WRITE_6
+                                | opcode::WRITE_ATTRIBUTE
+                                | opcode::WRITE_FILEMARKS_6
+                        )),
+                        "{commands:x?}"
+                    );
+                    assert!(result.is_err(), "{result:?}");
+                    // Preflight has not admitted UNLOAD. Preserve the prepared
+                    // operation, without manufacturing a pending receipt.
+                    require_prepared_home().await;
+                    assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                    return;
+                }
+                let conflict = home == HomeReturnCase::SgAdmissionTailConflict;
+                if conflict || home == HomeReturnCase::SgLostAdmissionReply {
+                    let fault = worker.control.clone();
+                    let original = plan.clone();
+                    let volume = owner.volume;
+                    active.lost_unload_admission_reply = Some(Box::pin(async move {
+                        if conflict {
+                            fault
+                                .catalog
+                                .fixture_conflict_append_tail(&fault.serial, volume, epoch)
+                                .await;
+                        } else {
+                            fault
+                                .catalog
+                                .fixture_home_reservation(
+                                    route.route.namespace,
+                                    &fault.serial,
+                                    &original,
+                                    None,
+                                )
+                                .await;
+                        }
+                    }));
+                    trace.lock().unwrap().clear();
+                    let result = worker.unload_for_move(&mut active, &permit).await;
+                    if conflict {
+                        assert!(matches!(result, Err(TapeError::Catalog(_))), "{result:?}");
+                    } else {
+                        assert!(result.unwrap());
+                    }
+                    assert!(!trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+                    let pending = catalog
+                        .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(pending.request.operation(), request.operation());
+                    assert!(pending.unload_command.is_some() && !pending.settled);
+                    assert_eq!(catalog.fixture_confirmed_unload(volume).await, None);
+                    assert_eq!(library.move_commands(), moves);
+                    if !conflict {
+                        catalog
+                            .fixture_home_reservation(
+                                route.route.namespace,
+                                &serial,
+                                &plan,
+                                Some(barcode),
+                            )
+                            .await;
+                    }
+                    trace.lock().unwrap().clear();
+                    assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                    require_prepared_home().await;
+                    assert!(trace.lock().unwrap().is_empty());
+                    catalog
+                        .fixture_require_pending_unload(&serial, volume, request.operation())
+                        .await;
+                    if conflict {
+                        // Resetting an unsent command cannot override a conflicting writer tail.
+                        assert!(worker.unload_for_move(&mut active, &permit).await.is_err());
+                        assert!(!trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+                        assert_eq!(catalog.fixture_confirmed_unload(volume).await, None);
+                        return;
+                    }
+                }
+                if home == HomeReturnCase::SgRevalidated {
+                    // A second initiator registers and leaves. The final holder,
+                    // key and list are identical, but the PR generation changed.
+                    for between_reads in [false, true] {
+                        let interrupt = interrupt_in_controller.clone();
+                        let other = library.drive_as(0, 991);
+                        active.before_unload_dispatch = Some(Box::new(move || {
+                            if between_reads {
+                                interrupt.store(true, std::sync::atomic::Ordering::Release);
+                            } else {
+                                crate::scsi::reservation::fixture_cycle_registration(&other);
+                            }
+                        }));
+                        trace.lock().unwrap().clear();
+                        let result = worker.unload_for_move(&mut active, &permit).await;
+                        assert!(
+                            !trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD),
+                            "registration change must stop UNLOAD before dispatch"
+                        );
+                        assert!(
+                            matches!(result, Err(TapeError::ReadIntegrity(_))),
+                            "{result:?}"
+                        );
+                        require_prepared_home().await;
+                        assert!(
+                            !interrupt_in_controller.load(std::sync::atomic::Ordering::Acquire)
+                        );
+                    }
+                    // The simulator checks KEYS and RESERVATION separately.
+                    // Disrupt the first PR check, then UNLOAD itself on replay.
+                    for (skip, expected, abort) in [
+                        (0, opcode::PERSISTENT_RESERVE_IN, false),
+                        (2, opcode::LOAD_UNLOAD, false),
+                        (1, opcode::PERSISTENT_RESERVE_IN, true),
+                    ] {
+                        if abort {
+                            catalog.fixture_abort_home_reset(request.operation());
+                        }
+                        let path = path_change.clone();
+                        active.before_unload_dispatch = Some(Box::new(move || {
+                            path.store(skip + 1, std::sync::atomic::Ordering::Release);
+                        }));
+                        trace.lock().unwrap().clear();
+                        let error = worker
+                            .unload_for_move(&mut active, &permit)
+                            .await
+                            .unwrap_err();
+                        assert_eq!(path_change.load(std::sync::atomic::Ordering::Acquire), 0);
+                        assert!(!trace.lock().unwrap().contains(&opcode::LOAD_UNLOAD));
+                        if abort {
+                            let pending = catalog
+                                .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(pending.request.operation(), request.operation());
+                            assert!(pending.phase == crate::managed_catalog::MovePhase::Unloading);
+                            trace.lock().unwrap().clear();
+                            // The reverse reservation can disappear or be disputed
+                            // while the worker retries the original unsent reset.
+                            for occupant in [None, Some("OTHER1L8")] {
+                                catalog
+                                    .fixture_home_reservation(
+                                        route.route.namespace,
+                                        &serial,
+                                        &plan,
+                                        occupant,
+                                    )
+                                    .await;
+                                assert!(
+                                    worker.unload_for_move(&mut active, &permit).await.unwrap()
+                                );
+                                let blocked = catalog
+                                    .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(blocked.request.operation(), request.operation());
+                                assert_eq!(blocked.unload_command, pending.unload_command);
+                                assert!(!blocked.settled);
+                                assert!(trace.lock().unwrap().is_empty());
+                            }
+                            catalog
+                                .fixture_home_reservation(
+                                    route.route.namespace,
+                                    &serial,
+                                    &plan,
+                                    Some(barcode),
+                                )
+                                .await;
+                            assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                            assert!(
+                                trace.lock().unwrap().is_empty(),
+                                "reset retry must only consult FDB"
+                            );
+                        } else {
+                            assert!(
+                                matches!(error, TapeError::SgPathRecheckedBeforeDispatch { opcode } if opcode == expected),
+                                "expected local rejection before CDB {expected:#04x}, got {error:?}"
+                            );
+                        }
+                        require_prepared_home().await;
+                        catalog
+                            .fixture_require_pending_unload(
+                                &serial,
+                                owner.volume,
+                                request.operation(),
+                            )
+                            .await;
+                    }
+                }
+                if matches!(
+                    home,
+                    HomeReturnCase::SgRevalidated | HomeReturnCase::SgLostAdmissionReply
+                ) {
+                    trace.lock().unwrap().clear();
+                    assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                    let replay = trace.lock().unwrap().clone();
+                    assert!(!replay.iter().any(|op| matches!(
+                        *op,
+                        opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                    )));
+                    assert_eq!(
+                        replay
+                            .iter()
+                            .filter(|&&op| op == opcode::LOAD_UNLOAD)
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        catalog.fixture_confirmed_unload(owner.volume).await,
+                        Some(request.operation())
+                    );
+                    return;
+                }
+                if matches!(
+                    home,
+                    HomeReturnCase::Direct | HomeReturnCase::Moved | HomeReturnCase::SgSibling
+                ) {
+                    // Leave the simulated drive at the opening mark as a final GET
+                    // would, or one block short. Keep the post-MAM checks below.
+                    let on_mark = home == HomeReturnCase::SgSibling;
+                    let dp = crate::ltfs::mam::Mam::with_partition(&active.device, 1)
+                        .read_vci_deferred()
+                        .unwrap()
+                        .unwrap();
+                    TapeDrive::new(&active.device)
+                        .deferred_locate(1, Some(dp.block - if on_mark { 1 } else { 2 }))
+                        .unwrap();
+                    *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+                    let sibling = || {
+                        active.device.for_same_device(Box::new(
+                            library
+                                .drive_as(0, u32::from(owner.claim.node))
+                                .fixture_sg_epoch(),
+                        ))
+                    };
+                    let proof_at = Arc::new(std::sync::OnceLock::new());
+                    let mut after = None;
+                    if home == HomeReturnCase::SgSibling {
+                        // Periodic DP already recorded this same generation.
+                        // Require home to recreate the observation independently.
+                        catalog
+                            .fixture_forget_checkpoint_monitor(
+                                &serial,
+                                route,
+                                barcode,
+                                owner.volume,
+                            )
+                            .await;
+                        assert!(
+                            catalog
+                                .active_tape_monitor(&serial, route, barcode)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                        let other = sibling();
+                        after = Some(sibling());
+                        let mark = proof_at.clone();
+                        let samples = timing.clone();
+                        active.before_unload_capture = Some(Box::new(move || {
+                            mark.set(samples.lock().unwrap().as_ref().unwrap().1.len())
+                                .unwrap();
+                        }));
+                        let renewal = permit.clone();
+                        let round = owner.claim.round;
+                        active.before_unload_dispatch = Some(Box::new(move || {
+                            assert!(renewal.renew(
+                                round,
+                                Phase::Serving,
+                                deadline + Duration::from_secs(1)
+                            ));
+                            assert!(
+                                matches!(
+                                    TapeDrive::new(&other).deferred_locate(0, Some(2)),
+                                    Err(TapeError::Refused { .. })
+                                ),
+                                "sibling must not move the loaded tape during admission"
+                            );
+                        }));
+                    }
+                    if home == HomeReturnCase::Moved {
+                        let other = library.drive_as(0, u32::from(owner.claim.node));
+                        active.before_unload_dispatch = Some(Box::new(move || {
+                            TapeDrive::new(&other).deferred_locate(1, None).unwrap();
+                        }));
+                    }
+                    let result = worker.unload_for_move(&mut active, &permit).await;
+                    let commands = timing.lock().unwrap().take().unwrap().1;
+                    let initial = commands
+                        .iter()
+                        .take_while(|cmd| cmd.cdb[0] != opcode::READ_6)
+                        .map(|cmd| cmd.cdb[0])
+                        .filter(|&op| matches!(op, opcode::READ_POSITION | opcode::LOCATE_16))
+                        .collect::<Vec<_>>();
+                    if on_mark {
+                        assert_eq!(initial, [opcode::READ_POSITION]);
+                    } else {
+                        assert_eq!(
+                            initial,
+                            [
+                                opcode::READ_POSITION,
+                                opcode::LOCATE_16,
+                                opcode::READ_POSITION
+                            ]
+                        );
+                    }
+                    let mut path = commands
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                        .map(|entry| entry.cdb[3])
+                        .collect::<Vec<_>>();
+                    path.dedup();
+                    if let Some(other) = after {
+                        assert!(active.before_unload_dispatch.is_none());
+                        // Only the boundary and position pre-checks, each using
+                        // KEYS + RESERVATION. Recording the index is FDB-only.
+                        let next = &commands[*proof_at.get().unwrap()..];
+                        let first_position = next
+                            .iter()
+                            .position(|cmd| cmd.cdb[0] == opcode::READ_POSITION)
+                            .unwrap();
+                        assert_eq!(
+                            next[..first_position]
+                                .iter()
+                                .map(|cmd| cmd.cdb[0])
+                                .collect::<Vec<_>>(),
+                            [opcode::PERSISTENT_RESERVE_IN; 4]
+                        );
+                        let monitor = catalog
+                            .active_tape_monitor(&serial, route, barcode)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(monitor.volume, owner.volume);
+                        assert_eq!(monitor.verified_generation, Some(dp.generation));
+                        // The lease ends with this attempt, not the permission round.
+                        reservation::verify_holder_without_ua_retry(
+                            &other,
+                            owner.claim.reservation(),
+                        )
+                        .unwrap();
+                        let mam = commands
+                            .iter()
+                            .rposition(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE)
+                            .unwrap();
+                        let mut tail = &commands[mam + 1..];
+                        for partition in [0, 1] {
+                            let begin = tail
+                                .iter()
+                                .position(|cmd| cmd.cdb[0] == opcode::LOCATE_16)
+                                .unwrap();
+                            assert_eq!(tail[begin].cdb[3], partition);
+                            let eod = tail
+                                .iter()
+                                .position(|cmd| {
+                                    cmd.cdb == crate::scsi::cdb::locate_eod_16(partition)
+                                })
+                                .unwrap();
+                            let reads = &tail[begin + 1..eod];
+                            assert_eq!(
+                                reads
+                                    .iter()
+                                    .filter(|cmd| cmd.cdb[0] == opcode::READ_6)
+                                    .count(),
+                                3
+                            );
+                            assert!(reads.iter().any(|cmd| cmd.cdb[0] == opcode::READ_6
+                                && cmd.transferred_bytes.is_some_and(|n| n > 0)));
+                            tail = &tail[eod + 1..];
+                        }
+                        assert!(
+                            tail.iter()
+                                .any(|cmd| cmd.cdb == crate::scsi::cdb::load_unload(false))
+                        );
+                        assert_eq!(path, [1, 0, 1], "SG must still verify the DP after MAM");
+                    } else {
+                        assert_eq!(path, [1, 0]);
+                    }
+                    let sent = commands
+                        .iter()
+                        .filter(|entry| entry.cdb[0] == opcode::LOAD_UNLOAD)
+                        .count();
+                    if home == HomeReturnCase::Moved {
+                        assert!(active.before_unload_dispatch.is_none());
+                        assert_eq!(sent, 0, "changed physical position after admission");
+                        assert!(result.is_err());
+                        assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                        assert_eq!(library.move_commands(), moves);
+                        // Only the executor that knows dispatch was never
+                        // attempted can return to the original preflight.
+                        let retry = catalog
+                            .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(retry.ordinary_managed_home());
+                        assert_eq!(retry.request.operation(), request.operation());
+                        catalog
+                            .fixture_require_pending_unload(
+                                &serial,
+                                owner.volume,
+                                request.operation(),
+                            )
+                            .await;
+                        // A paused and resumed preflight is the same loaded
+                        // writer. Neither transition may erase the pending proof.
+                        for paused in [true, false] {
+                            catalog
+                                .set_drive_identity_wait(
+                                    &serial,
+                                    route,
+                                    &owner,
+                                    retry.recall_mount,
+                                    paused,
+                                )
+                                .await
+                                .unwrap();
+                            catalog
+                                .fixture_require_pending_unload(
+                                    &serial,
+                                    owner.volume,
+                                    request.operation(),
+                                )
+                                .await;
+                        }
+                        // A second interference after check_dispatch is a
+                        // controller rejection, not an ambiguous device error.
+                        interrupt_in_controller.store(true, std::sync::atomic::Ordering::Release);
+                        assert!(matches!(
+                            worker.unload_for_move(&mut active, &permit).await,
+                            Err(TapeError::UnloadNotDispatched)
+                        ));
+                        assert_eq!(library.move_commands(), moves);
+                        catalog
+                            .fixture_require_pending_unload(
+                                &serial,
+                                owner.volume,
+                                request.operation(),
+                            )
+                            .await;
+                        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+                        assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                        let replay = timing.lock().unwrap().take().unwrap().1;
+                        for partition in [0, 1] {
+                            assert!(replay.iter().any(|entry| entry.cdb
+                                == crate::scsi::cdb::locate_16(partition, 2, true, false)));
+                        }
+                        assert!(!replay.iter().any(|entry| matches!(
+                            entry.cdb[0],
+                            opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                        )));
+                        assert_eq!(
+                            replay
+                                .iter()
+                                .filter(|entry| entry.cdb[0] == opcode::LOAD_UNLOAD)
+                                .count(),
+                            1
+                        );
+                        assert_eq!(
+                            catalog.fixture_confirmed_unload(owner.volume).await,
+                            Some(request.operation())
+                        );
+                    } else {
+                        assert!(result.unwrap());
+                        assert_eq!(sent, 1);
+                        assert_eq!(
+                            catalog.fixture_confirmed_unload(owner.volume).await,
+                            Some(request.operation())
+                        );
+                    }
+                    return;
+                }
+                let pending_wake = if sg_joint
+                    || matches!(
+                        home,
+                        HomeReturnCase::Confirmed
+                            | HomeReturnCase::Arrived
+                            | HomeReturnCase::BeforeIdle
+                            | HomeReturnCase::SettledWriter
+                    ) {
+                    let wake = Box::new(
+                        crate::daemon::changer::FixtureHomeWait::begin(
+                            worker.control.clone(),
+                            owner.drive.clone(),
+                            changer,
+                            robot(),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    assert!(
+                        catalog
+                            .subscribe_home_return(
+                                &serial,
+                                route,
+                                DeviceClaim {
+                                    round: changer.round + 1,
+                                    ..changer
+                                },
+                                &request
+                            )
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    Some(wake)
+                } else {
+                    None
+                };
+                let before = trace.lock().unwrap().len();
+                if home == HomeReturnCase::BeforeIdle {
+                    // A periodic turn selected before the original return
+                    // entered Prepared must yield instead of sealing DP only.
+                    assert!(
+                        worker
+                            .checkpoint_pending_deferred_body(&mut active, &permit, || true)
+                            .await
+                            .unwrap()
+                    );
+                    // In-place refresh also starts with DP only but cannot
+                    // treat a lost turn as a completed forced checkpoint.
+                    let busy = worker
+                        .checkpoint_ip_maintenance_if_due(&mut active, &permit, true, || true)
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(busy, TapeError::MaintenanceBusy { .. }), "{busy}");
+                    assert!(!reservation::ownership_lost(&busy));
+                    assert!(
+                        !trace.lock().unwrap()[before..]
+                            .iter()
+                            .any(|op| matches!(*op, opcode::WRITE_6 | opcode::WRITE_ATTRIBUTE)),
+                        "periodic checkpoint sealed after home preparation"
+                    );
+                }
+                use crate::scsi::onboarding_test_fixture::Fault;
+                let original_leader = || async {
+                    catalog
+                        .pending_deferred_body(
+                            &serial,
+                            route,
+                            epoch,
+                            owner.volume,
+                            owner.claim.reservation(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap()
+                };
+                let read_fault = home.joint_read_fault();
+                let cancelled = home == HomeReturnCase::SgJointCancelled;
+                if cancelled || home == HomeReturnCase::SgJointConfirmed {
+                    let leader = original_leader().await;
+                    if cancelled {
+                        let (notify, reached) = tokio::sync::oneshot::channel();
+                        active.before_unload_receipt = Some(notify);
+                        tokio::select! {
+                            result = Box::pin(worker.unload_for_move(&mut active, &permit)) =>
+                                panic!("did not reach UNLOAD confirmation: {result:?}"),
+                            result = reached => result.unwrap(),
+                        }
+                    } else {
+                        assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                    }
+                    assert_eq!(
+                        trace.lock().unwrap()[before..]
+                            .iter()
+                            .filter(|&&op| op == opcode::LOAD_UNLOAD)
+                            .count(),
+                        1
+                    );
+                    assert_eq!(library.move_commands(), moves);
+                    let pending = catalog
+                        .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(pending.request.operation(), request.operation());
+                    let command = pending.unload_command.unwrap();
+                    assert_eq!(pending.settled, !cancelled);
+                    assert_eq!(waiting_on_drive(changer).await.unwrap(), cancelled);
+                    if cancelled {
+                        catalog
+                            .fixture_require_pending_unload(
+                                &serial,
+                                owner.volume,
+                                request.operation(),
+                            )
+                            .await;
+                    }
+                    assert_eq!(
+                        catalog.fixture_confirmed_unload(owner.volume).await,
+                        (!cancelled).then_some(request.operation())
+                    );
+                    let sealed = catalog.fixture_joint_plan(&leader).await;
+                    assert_eq!(ActiveIndexIdentity::from(sealed.base), base);
+                    let head = catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap();
+                    assert_eq!(head, ActiveIndexIdentity::from(sealed.dp));
+                    permit.close(owner.claim.round);
+                    drop(active);
+                    active =
+                        Box::pin(joint_return::recover_unload(&worker, &library, &owner)).await;
+                    let resumed = catalog
+                        .pending_drive_unload(&serial, route, &owner.drive, active.claim)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(resumed.unload_command, Some(command));
+                    assert_eq!(resumed.request.operation(), request.operation());
+                    assert_eq!(catalog.fixture_joint_plan(&leader).await, sealed);
+                    assert_eq!(
+                        catalog
+                            .observed_active_volume_index(&serial, owner.volume)
+                            .await
+                            .unwrap(),
+                        head
+                    );
+                    assert_eq!(
+                        catalog
+                            .reader_unload_boundary(&serial, owner.volume)
+                            .await
+                            .unwrap(),
+                        (head, !cancelled)
+                    );
+                    if cancelled {
+                        catalog
+                            .fixture_require_no_unload_evidence(owner.volume)
+                            .await;
+                    }
+                } else if read_fault.is_some()
+                    || matches!(
+                        home,
+                        HomeReturnCase::SgJointHandoff | HomeReturnCase::SgJointLabelConflict
+                    )
+                {
+                    if let Some(fault) = &read_fault {
+                        // Both labels, three IP reads and the DP opening mark precede DP XML.
+                        faults.lock().unwrap().push(Fault {
+                            opcode: opcode::READ_6,
+                            after: 6,
+                            remaining: 1,
+                            action: fault.action.clone(),
+                        });
+                    } else if home == HomeReturnCase::SgJointLabelConflict {
+                        use crate::scsi::onboarding_test_fixture::LogicalObject;
+                        assert!(library.with_cartridge_mut(barcode, |tape| {
+                            let LogicalObject::Record(bytes) = &mut tape.partitions[1].objects[2]
+                            else {
+                                panic!("missing DP label")
+                            };
+                            let mut altered = crate::ltfs::label::LtfsLabel::parse(bytes).unwrap();
+                            altered.creator.push_str("-conflict");
+                            *bytes = altered.to_xml().unwrap().to_vec();
+                        }));
+                    } else {
+                        let permissions = permit.clone();
+                        active.before_unload_capture =
+                            Some(Box::new(move || permissions.close(owner.claim.round)));
+                    }
+                    let leader = original_leader().await;
+                    let error = worker
+                        .unload_for_move(&mut active, &permit)
+                        .await
+                        .unwrap_err();
+                    assert!(reservation::ownership_lost(&error), "{error:?}");
+                    let sent = trace.lock().unwrap()[before..].to_vec();
+                    assert_eq!(
+                        sent.iter()
+                            .filter(|&&op| op == opcode::WRITE_ATTRIBUTE)
+                            .count(),
+                        2
+                    );
+                    assert!(!sent.contains(&opcode::LOAD_UNLOAD));
+                    assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                    assert_eq!(moves, library.move_commands());
+                    let head = catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap();
+                    if home != HomeReturnCase::SgJointHandoff {
+                        assert_eq!(head, base);
+                        let expected = if home == HomeReturnCase::SgJointLabelConflict {
+                            5
+                        } else {
+                            7
+                        };
+                        assert_eq!(
+                            sent.iter().filter(|&&op| op == opcode::READ_6).count(),
+                            expected
+                        );
+                    } else {
+                        assert!(active.before_unload_capture.is_none());
+                        assert!(!permit.allows(owner.claim.round, Phase::Serving));
+                        assert_eq!(head.generation, base.generation + 1);
+                    }
+                    if home == HomeReturnCase::SgJointLabelConflict {
+                        return;
+                    }
+                    let pending = catalog
+                        .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(pending.request.operation(), request.operation());
+                    assert!(!pending.settled);
+                    if let Some(fault) = &read_fault {
+                        assert!(active.suspended.is_some());
+                        assert_eq!(active.device.commands_confirmed(), !fault.unknown);
+                    }
+                    permit.close(owner.claim.round);
+                    drop(active);
+                    let sealed = catalog.fixture_joint_plan(&leader).await;
+                    assert_eq!(ActiveIndexIdentity::from(sealed.base), base);
+                    let Some(resumed) = Box::pin(joint_return::takeover(
+                        &worker, &library, &owner, read_fault, &sealed,
+                    ))
+                    .await
+                    else {
+                        assert_eq!(
+                            catalog
+                                .observed_active_volume_index(&serial, owner.volume)
+                                .await
+                                .unwrap(),
+                            base
+                        );
+                        assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+                        assert!(waiting_on_drive(changer).await.unwrap());
+                        assert_eq!(moves, library.move_commands());
+                        assert_eq!(catalog.fixture_joint_plan(&leader).await, sealed);
+                        return;
+                    };
+                    active = resumed;
+                    let recovered = catalog
+                        .observed_active_volume_index(&serial, owner.volume)
+                        .await
+                        .unwrap();
+                    assert_eq!(recovered.generation, base.generation + 1);
+                    assert_eq!(recovered, ActiveIndexIdentity::from(sealed.dp));
+                    assert_eq!(catalog.fixture_joint_plan(&leader).await, sealed);
+                    if home == HomeReturnCase::SgJointHandoff {
+                        assert_eq!(
+                            recovered, head,
+                            "a settled checkpoint must not change on takeover"
+                        );
+                    }
+                } else if before_idle {
+                    if home == HomeReturnCase::SgHomeAfterGet {
+                        active.before_unload_capture = Some(Box::new(|| {
+                            panic!("GET must invalidate the original writer proof")
+                        }));
+                    }
+                    *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+                    assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                    let confirmed = catalog.fixture_confirmed_unload(owner.volume).await;
+                    assert_eq!(confirmed, Some(request.operation()));
+                    let trace = trace.lock().unwrap();
+                    let writes = trace[before..]
+                        .iter()
+                        .filter(|&&op| op == opcode::WRITE_ATTRIBUTE)
+                        .count();
+                    assert_eq!(writes, 2, "one VCI pair for an unsealed forced return");
+                    if home == HomeReturnCase::SgHomeAfterGet {
+                        assert!(active.before_unload_capture.is_some());
+                    } else if sg_joint {
+                        let (_, commands) = timing.lock().unwrap().take().unwrap();
+                        let mut path = commands
+                            .iter()
+                            .filter(|entry| entry.cdb[0] == opcode::LOCATE_16)
+                            .map(|entry| entry.cdb[3])
+                            .collect::<Vec<_>>();
+                        path.dedup();
+                        assert_eq!(path, [1, 0, 1], "one trip to IP and one return to DP");
+                        let mam = commands
+                            .iter()
+                            .rposition(|entry| entry.cdb[0] == opcode::WRITE_ATTRIBUTE)
+                            .unwrap();
+                        let mut part = 0;
+                        let mut reads = Vec::new();
+                        for command in &commands[mam + 1..] {
+                            match command.cdb[0] {
+                                opcode::LOCATE_16 => part = command.cdb[3],
+                                opcode::READ_6 => reads.push(part),
+                                _ => {}
+                            }
+                        }
+                        assert_eq!(
+                            reads,
+                            [0, 0, 0, 0, 1, 1, 1, 1],
+                            "read each label, opening mark, XML and closing mark once"
+                        );
+                        let barriers = commands
+                            .iter()
+                            .filter(|entry| {
+                                entry.cdb[0] == opcode::WRITE_FILEMARKS_6
+                                    && entry.cdb[2..5] == [0; 3]
+                            })
+                            .count();
+                        assert_eq!(barriers, 2, "one confirmed barrier per construct");
+                    }
+                } else {
+                    assert!(worker.unload_for_move(&mut active, &permit).await.unwrap());
+                }
+                if home == HomeReturnCase::SettledWriter {
+                    assert!(!trace.lock().unwrap()[before..].iter().any(|op| matches!(
+                        *op,
+                        opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6 | opcode::WRITE_ATTRIBUTE
+                    )));
+                }
                 let pending = catalog
-                    .pending_drive_unload(&serial, route, &owner.drive, owner.claim)
+                    .pending_drive_unload(&serial, route, &owner.drive, active.claim)
                     .await
                     .unwrap()
                     .unwrap();
+                if pending_wake.is_some() {
+                    assert!(
+                        catalog
+                            .subscribe_home_return(&serial, route, changer, &request)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
                 assert!(!waiting_on_drive(changer).await.unwrap());
                 assert!(pending.settled);
                 assert_eq!(library.loaded_barcode(0).as_deref(), Some(barcode));
                 assert_eq!(
                     catalog.fixture_confirmed_unload(owner.volume).await,
-                    Some(request.operation())
+                    (!cancelled).then_some(request.operation())
                 );
+                if sg_joint
+                    || matches!(
+                        home,
+                        HomeReturnCase::Arrived
+                            | HomeReturnCase::BeforeIdle
+                            | HomeReturnCase::SettledWriter
+                    )
+                {
+                    let commands = Box::pin(pending_wake.unwrap().confirm_arrival())
+                        .await
+                        .unwrap();
+                    Box::pin(joint_return::require_home_arrival(
+                        &worker, &library, changer, barcode, &request, &plan, &commands,
+                    ))
+                    .await;
+                    if cancelled {
+                        catalog
+                            .fixture_require_no_unload_evidence(owner.volume)
+                            .await;
+                    }
+                    assert_eq!(library.move_commands(), moves + 1);
+                    assert_eq!(
+                        catalog.fixture_confirmed_unload(owner.volume).await,
+                        (!cancelled).then_some(request.operation())
+                    );
+                    return;
+                }
                 // A new occupant after the wait invalidates the original
                 // destination. Polling must sample again and withhold MOVE.
                 library
@@ -4938,7 +6219,10 @@ pub(crate) async fn fixture_paged_worker_cohort(
                     assert_eq!(library.move_commands(), moves + 2);
                 }
                 let before_poll = library.move_commands();
-                let settled = Box::pin(poll()).await.unwrap();
+                let settled = match pending_wake {
+                    Some(wake) => Box::pin(wake.resume()).await.unwrap(),
+                    None => Box::pin(poll()).await.unwrap(),
+                };
                 assert!(settled.contains(&opcode::READ_ELEMENT_STATUS));
                 assert!(!settled.contains(&opcode::MOVE_MEDIUM));
                 assert_eq!(before_poll, library.move_commands());
@@ -4993,11 +6277,16 @@ pub(crate) async fn fixture_paged_worker_cohort(
                 owner.volume,
                 Some(epoch),
                 None,
-                measure_ip_catchup,
+                if measure_ip_catchup {
+                    super::mount::ReturnPurpose::Measure
+                } else {
+                    super::mount::ReturnPurpose::Other
+                },
             )
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .index;
         assert_eq!(index.generation, base.generation + 1);
         let (_, commands) = timing.lock().unwrap().take().unwrap();
         let locates = commands

@@ -680,28 +680,7 @@ async fn confirmed_group_at(
             }
             return Err(CatalogError::Incomplete);
         };
-        let leader_key = record_key_for_identity(
-            receipt.namespace,
-            receipt.volume_id,
-            history.request_epoch,
-            history.operation,
-            SUBTYPE,
-        );
-        let leader_raw = tr
-            .get(&leader_key, false)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        let leader = DurableBodyEvidence::decode_for_key(
-            receipt.namespace,
-            receipt.volume_id,
-            history.request_epoch,
-            history.operation,
-            &leader_raw,
-        )?;
-        let (group, _) = debt::checkpoint_common::load_at(tr, &leader.admission.original)
-            .await?
-            .ok_or(CatalogError::Incomplete)?;
-        checkpoint::require_history_group_at(tr, &history, &group, &raw_plan).await?;
+        let group = Box::pin(original_checkpoint_members(tr, &history, &raw_plan)).await?;
         for (proof, _) in &group {
             let member = &proof.admission.original;
             if matching_at(tr, &proof.receipt).await?.is_some()
@@ -719,6 +698,38 @@ async fn confirmed_group_at(
         return Err(CatalogError::Corrupt("原副本延迟正文组缺少成员"));
     }
     Ok(Some(group))
+}
+
+// The same bounded immutable member proof binds retired receipts and the
+// record size used by a DP-first read before the physical labels are seen.
+async fn original_checkpoint_members(
+    tr: &Transaction,
+    history: &active_volume::DeferredCheckpointHistory,
+    raw_plan: &[u8],
+) -> Result<Vec<(DurableBodyEvidence, debt::IndexDebt)>> {
+    let leader_key = record_key_for_identity(
+        history.namespace,
+        history.index.volume_uuid,
+        history.request_epoch,
+        history.operation,
+        SUBTYPE,
+    );
+    let leader_raw = tr
+        .get(&leader_key, false)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    let leader = DurableBodyEvidence::decode_for_key(
+        history.namespace,
+        history.index.volume_uuid,
+        history.request_epoch,
+        history.operation,
+        &leader_raw,
+    )?;
+    let (group, _) = debt::checkpoint_common::load_at(tr, &leader.admission.original)
+        .await?
+        .ok_or(CatalogError::Incomplete)?;
+    checkpoint::require_history_group_at(tr, history, &group, raw_plan).await?;
+    Ok(group)
 }
 
 // An existing settled proof is reusable only within one read-only FDB page.

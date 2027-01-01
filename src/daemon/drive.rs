@@ -49,7 +49,8 @@ mod checkpoint_read;
 mod writing;
 #[cfg(all(test, feature = "fdb"))]
 pub(crate) use writing::{
-    AfterDp, AutomaticPaged, HomeReturnCase, ReadHopFixture, fixture_paged_worker_cohort,
+    AfterDp, AutomaticPaged, HomeReturnCase, IncrementalHome, ReadHopFixture,
+    fixture_incremental_gap, fixture_paged_worker_cohort,
 };
 
 pub(super) fn scope(library: &str, drive: &str) -> Result<String> {
@@ -310,6 +311,11 @@ struct ActiveDrive {
     before_unload_capture: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(all(test, feature = "fdb"))]
     before_unload_dispatch: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(all(test, feature = "fdb"))]
+    lost_unload_admission_reply:
+        Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    #[cfg(all(test, feature = "fdb"))]
+    before_unload_receipt: Option<tokio::sync::oneshot::Sender<()>>,
     suspended: Option<SuspendedMount>,
     unsent_recall: Option<crate::managed_catalog::DriveRecall>,
     rejection_check: Instant,
@@ -345,6 +351,10 @@ struct ActiveDrive {
     yielded: Option<(u64, uuid::Uuid)>,
     recalled_at: Option<Instant>,
     move_command: Option<(uuid::Uuid, uuid::Uuid)>,
+    // This drive instance is scoped to one claim. The aborted command may
+    // only reset its original FDB intent, never authorize device dispatch.
+    #[cfg(feature = "fdb")]
+    unsent_home: Option<(uuid::Uuid, uuid::Uuid)>,
     rejected_unload: Option<(uuid::Uuid, uuid::Uuid, Vec<u8>)>,
     refused_unload: Option<(uuid::Uuid, uuid::Uuid)>,
     validation_command: Option<(uuid::Uuid, uuid::Uuid)>,
@@ -715,6 +725,10 @@ impl Worker {
             before_unload_capture: None,
             #[cfg(all(test, feature = "fdb"))]
             before_unload_dispatch: None,
+            #[cfg(all(test, feature = "fdb"))]
+            lost_unload_admission_reply: None,
+            #[cfg(all(test, feature = "fdb"))]
+            before_unload_receipt: None,
             suspended: None,
             unsent_recall: None,
             rejection_check: Instant::now(),
@@ -749,6 +763,8 @@ impl Worker {
             recalled_at: None,
             move_command: None,
             refused_unload: None,
+            #[cfg(feature = "fdb")]
+            unsent_home: None,
             rejected_unload: None,
             assign_command: None,
             reclaim_due: Instant::now(),
@@ -3243,9 +3259,10 @@ pub(crate) async fn fixture_http_typed_cold_recall(
         context: context.clone(),
         read_control: Some(control.clone()),
     };
+    let return_control = control.clone();
+    let read_owner = owner.clone();
     let changer_control = control.clone();
     let changer_drive = owner.drive.clone();
-    let robot = library.changer();
     let before_moves = library.move_commands();
     let worker_library = library.clone();
     let worker_files = files.clone();
@@ -3292,84 +3309,117 @@ pub(crate) async fn fixture_http_typed_cold_recall(
         recalls,
     ));
     let bucket = super::http::s3::bucket_name(&serial, &pool.to_string());
-    let request = axum::http::Request::builder()
-        .uri(format!("/{bucket}/{}", path.trim_start_matches('/')))
-        .body(Body::empty())
-        .unwrap();
-    let (response, _) = tokio::try_join!(
-        async {
-            let response = s3.call(request).await.unwrap();
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096)
-                .await
-                .unwrap();
-            assert_eq!(
-                status,
-                200,
-                "cold GET {status} {}",
-                String::from_utf8_lossy(&body)
-            );
-            Ok::<_, crate::error::TapeError>(body)
-        },
-        Box::pin(super::changer::fixture_cold_recall(
-            changer_control,
-            changer_drive,
-            changer,
-            robot
-        )),
-    )
-    .unwrap();
-    assert_eq!(response.as_ref(), expected);
-    assert_eq!(library.move_commands(), before_moves + 1);
-    let commands = timing.lock().unwrap().take().unwrap().1;
-    let loads = commands
-        .iter()
-        .filter(|command| {
-            command.cdb[0] == crate::scsi::cdb::opcode::LOAD_UNLOAD && command.cdb[4] & 1 != 0
-        })
-        .count();
-    assert_eq!(
-        loads, 1,
-        "cold GET must thread the mechanically loaded cartridge exactly once"
-    );
-    let reads = commands
-        .iter()
-        .filter(|command| command.cdb[0] == crate::scsi::cdb::opcode::READ_6)
-        .count();
-    let mut positions = Vec::new();
-    for command in &commands {
-        match command.cdb[0] {
-            crate::scsi::cdb::opcode::LOCATE_16 => positions.push((
-                command.cdb[3],
-                u64::from_be_bytes(command.cdb[4..12].try_into().unwrap()),
+    // The second recall must resolve from the completed return's FDB
+    // state. Keep both workers and the published object unchanged.
+    for cycle in 0..2 {
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        let request = axum::http::Request::builder()
+            .uri(format!("/{bucket}/{}", path.trim_start_matches('/')))
+            .body(Body::empty())
+            .unwrap();
+        let (response, _) = tokio::try_join!(
+            async {
+                let response = s3.call(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), expected.len() + 4096)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    status,
+                    200,
+                    "cold GET {status} {}",
+                    String::from_utf8_lossy(&body)
+                );
+                Ok::<_, crate::error::TapeError>(body)
+            },
+            Box::pin(super::changer::fixture_cold_recall(
+                changer_control.clone(),
+                changer_drive.clone(),
+                changer,
+                library.changer()
             )),
-            crate::scsi::cdb::opcode::SPACE_6
-            | crate::scsi::cdb::opcode::WRITE_6
-            | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
-            | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE => {
-                panic!("unexpected cold GET command {:?}", command.cdb)
-            }
-            _ => {}
-        }
-    }
-    // This fixture reads one fixed record for the original body. There
-    // must be no unpositioned sequential reads beyond label and body.
-    assert_eq!(
-        reads,
-        positions.len(),
-        "cold GET read outside the located label and body records"
-    );
-    assert_eq!(
-        positions.iter().filter(|&&p| p == (1, first_block)).count(),
-        1
-    );
-    assert!(
-        positions
+        )
+        .unwrap();
+        assert_eq!(response.as_ref(), expected);
+        assert_eq!(library.move_commands(), before_moves + cycle * 2 + 1);
+        let commands = timing.lock().unwrap().take().unwrap().1;
+        let loads = commands
             .iter()
-            .all(|&position| position == (0, 2) || position == (1, first_block)),
-        "cold GET positioned outside label and original body: {positions:?}"
-    );
-    assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+            .filter(|command| {
+                command.cdb[0] == crate::scsi::cdb::opcode::LOAD_UNLOAD && command.cdb[4] & 1 != 0
+            })
+            .count();
+        assert_eq!(
+            loads, 1,
+            "cold GET must thread the mechanically loaded cartridge exactly once"
+        );
+        let reads = commands
+            .iter()
+            .filter(|command| command.cdb[0] == crate::scsi::cdb::opcode::READ_6)
+            .count();
+        let mut positions = Vec::new();
+        for command in &commands {
+            match command.cdb[0] {
+                crate::scsi::cdb::opcode::LOCATE_16 => positions.push((
+                    command.cdb[3],
+                    u64::from_be_bytes(command.cdb[4..12].try_into().unwrap()),
+                )),
+                crate::scsi::cdb::opcode::SPACE_6
+                | crate::scsi::cdb::opcode::WRITE_6
+                | crate::scsi::cdb::opcode::WRITE_FILEMARKS_6
+                | crate::scsi::cdb::opcode::WRITE_ATTRIBUTE => {
+                    panic!("unexpected cold GET command {:?}", command.cdb)
+                }
+                _ => {}
+            }
+        }
+        // This fixture reads one fixed record for the original body. There
+        // must be no unpositioned sequential reads beyond label and body.
+        assert_eq!(
+            reads,
+            positions.len(),
+            "cold GET read outside the located label and body records"
+        );
+        assert_eq!(
+            positions.iter().filter(|&&p| p == (1, first_block)).count(),
+            1
+        );
+        assert!(
+            positions
+                .iter()
+                .all(|&position| position == (0, 2) || position == (1, first_block)),
+            "cold GET positioned outside label and original body: {positions:?}"
+        );
+        assert_eq!(std::fs::read_dir(files.spool_dir()).unwrap().count(), 0);
+        *timing.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        Box::pin(super::changer::fixture_reader_home(
+            return_control.clone(),
+            read_owner.clone(),
+            changer,
+            pool,
+            &library,
+        ))
+        .await;
+        let returned = timing.lock().unwrap().take().unwrap().1;
+        use crate::scsi::cdb::opcode;
+        assert_eq!(
+            returned
+                .iter()
+                .filter(|c| c.cdb[0] == opcode::LOAD_UNLOAD && c.cdb[4] & 1 == 0)
+                .count(),
+            1
+        );
+        // This simulator retains the IP label read by this very GET under the
+        // same load and scope. A real SG without this proof must read it again.
+        assert!(!returned.iter().any(|c| matches!(
+            c.cdb[0],
+            opcode::WRITE_6
+                | opcode::WRITE_ATTRIBUTE
+                | opcode::WRITE_FILEMARKS_6
+                | opcode::LOCATE_16
+                | opcode::READ_6
+        )));
+    }
     let (done, stopped) = mpsc::channel();
     send.send(ExecRequest::Shutdown { done: Some(done) })
         .unwrap();

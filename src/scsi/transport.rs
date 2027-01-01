@@ -29,6 +29,41 @@ pub enum IeLockState {
     Unavailable,
 }
 
+/// One controller lease for an actual, still current record. The controller
+/// must atomically reject dispatch on this lane after invalidation. The
+/// client's last reference releases the lease, including on cancellation.
+#[derive(Debug)]
+pub struct RetainedPartitionRecord {
+    pub bytes: bytes::Bytes,
+    pub(crate) revision: PartitionRevision,
+}
+
+/// One same-load observation of both labels and a single-record IP at
+/// blocks 4..=6, including its opening/closing marks and physical EOD at 7.
+/// The lease covers all three records until the guarded mount ends.
+#[cfg(feature = "fdb")]
+pub struct RetainedHomeRead {
+    pub(crate) dp_label: RetainedPartitionRecord,
+    pub(crate) ip_label: bytes::Bytes,
+    pub(crate) ip_record: bytes::Bytes,
+}
+
+#[derive(Debug)]
+pub(crate) struct PartitionRevision(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl PartitionRevision {
+    #[cfg(feature = "fdb")]
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(TapeError::ReadIntegrity(
+                "归槽期间 DP 分区或位置连续性证据已失效",
+            ))
+        }
+    }
+}
+
 /// A controller-observed change during one authorized door cycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IeDoorChange {
@@ -89,6 +124,7 @@ pub struct FcTargetPort {
 #[cfg(feature = "fdb")]
 macro_rules! forward_fc_path {
     ($($field:tt)+) => {
+        fn check_pr_generation(&self, generation: u32)->$crate::error::Result<()> {self.$($field)+.check_pr_generation(generation)}
         fn fenced_fc_path(&self)->Option<(u64,u64,u16)> {self.$($field)+.fenced_fc_path()}
         fn verified_non_fc(&self)->bool {self.$($field)+.verified_non_fc()}
         fn opened_fc_target(&self)->Option<u64>{self.$($field)+.opened_fc_target()}
@@ -96,6 +132,8 @@ macro_rules! forward_fc_path {
         fn pr_target_port(&self)->Option<$crate::scsi::transport::FcTargetPort>{self.$($field)+.pr_target_port()}
         fn prepare_write_buffer(&self, bytes: usize) {self.$($field)+.prepare_write_buffer(bytes)}
         fn guarded_handle_id(&self)->Option<uuid::Uuid>{self.$($field)+.guarded_handle_id()}
+        fn retained_partition_record(&self,partition:u8,block:u64)->$crate::error::Result<Option<$crate::scsi::transport::RetainedPartitionRecord>>{self.$($field)+.retained_partition_record(partition,block)}
+        fn retained_home_read(&self)->$crate::error::Result<Option<$crate::scsi::transport::RetainedHomeRead>>{self.$($field)+.retained_home_read()}
         fn has_sg_session_epoch(&self)->bool{self.$($field)+.has_sg_session_epoch()}
         fn qualify_guarded_lane(&self)->$crate::error::Result<Option<uuid::Uuid>>{self.$($field)+.qualify_guarded_lane()}
         fn pin_guarded_lane(&self, expected: Option<uuid::Uuid>)->$crate::error::Result<$crate::scsi::transport::GuardedLaneScope<'_>>{self.$($field)+.pin_guarded_lane(expected)}
@@ -181,6 +219,13 @@ pub trait ScsiTransport {
         None
     }
 
+    /// A change can invalidate a bracketed observation. Equality alone never
+    /// establishes ownership, media identity or physical continuity.
+    #[cfg(feature = "fdb")]
+    fn check_pr_generation(&self, _generation: u32) -> Result<()> {
+        Ok(())
+    }
+
     /// A task guard may execute the whole no-retry holder snapshot itself.
     /// It must use the original PR parser and guard each read, including on
     /// FC paths. None retains the ordinary execute_read path for all probes.
@@ -214,6 +259,28 @@ pub trait ScsiTransport {
     /// 必须在错误/UA被重试层消费前更新；修改或定位命令也使旧快照失效。
     fn session_epoch(&self) -> Option<u64> {
         None
+    }
+
+    /// Available only with independent attestation of every mutation.
+    /// The record must be from this load and still true across all handles.
+    /// Revoke on any partition change, foreign positioning, reset, reload or
+    /// uncertain result, under the same lock as actual dispatch. An invalid
+    /// lease must prevent further mutations until it is dropped. SG has no
+    /// such facility. Neither MAM nor a handle-local epoch is sufficient.
+    fn retained_partition_record(
+        &self,
+        _partition: u8,
+        _block: u64,
+    ) -> Result<Option<RetainedPartitionRecord>> {
+        Ok(None)
+    }
+
+    /// Same revocation and atomic dispatch requirements as
+    /// retained_partition_record. Never synthesize this from catalog data,
+    /// a VCI, or a successful write. SG has no such controller evidence.
+    #[cfg(feature = "fdb")]
+    fn retained_home_read(&self) -> Result<Option<RetainedHomeRead>> {
+        Ok(None)
     }
 
     /// Opaque evidence that the loaded medium has not changed through any

@@ -2,6 +2,39 @@
 use super::*;
 use uuid::Uuid;
 
+// Kept on the stack for just this unload attempt. An FDB command
+// admission can yield between the final position check and dispatch.
+#[derive(Clone, Copy)]
+pub(super) enum ReturnPurpose {
+    Other,
+    Home(Uuid),
+    #[cfg(test)]
+    Measure,
+}
+
+pub(super) struct UnloadSource {
+    pub(super) index: crate::managed_catalog::ActiveIndexIdentity,
+    pub(super) needs_settled_scope: bool,
+    pub(super) writer_dp_eod: Option<u64>,
+    #[cfg(feature = "fdb")]
+    pub(super) end: Option<crate::ltfs::volume::UnloadDispatchProof>,
+}
+
+impl UnloadSource {
+    pub(super) fn checked(
+        index: crate::managed_catalog::ActiveIndexIdentity,
+        writer_dp_eod: Option<u64>,
+    ) -> Self {
+        Self {
+            index,
+            writer_dp_eod,
+            needs_settled_scope: false,
+            #[cfg(feature = "fdb")]
+            end: None,
+        }
+    }
+}
+
 pub(super) struct SuspendedMount {
     expected: Option<RecallMount>,
     owner: DriveReadOwner,
@@ -220,8 +253,17 @@ impl Worker {
         &self,
         device: &dyn ScsiTransport,
         expected: crate::managed_catalog::ActiveIndexIdentity,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let label = crate::ltfs::volume::read_label_pair(device)?;
+        self.verify_unload_indexes(device, expected, &label)
+    }
+
+    pub(super) fn verify_unload_indexes(
+        &self,
+        device: &dyn ScsiTransport,
+        expected: crate::managed_catalog::ActiveIndexIdentity,
+        label: &crate::ltfs::label::LtfsLabel,
+    ) -> Result<u64> {
         if expected.incremental || label.volume_uuid != expected.volume_uuid {
             return Err(unavailable("卸载前缺少对应卷的完整 DP 索引"));
         }
@@ -234,7 +276,7 @@ impl Worker {
         budget.index_scratch.headroom_bytes = self.control.storage.headroom_bytes;
         let proof = crate::ltfs::recovery::verify_dp_ip_head_with_evidence(
             &TapeDrive::new(device),
-            &label,
+            label,
             crate::ltfs::volume::CommittedIndexConstruct {
                 volume_uuid: expected.volume_uuid,
                 generation: expected.generation,
@@ -249,7 +291,7 @@ impl Worker {
         {
             return Err(unavailable("卸载前实物 IP 未追平当前完整索引"));
         }
-        Ok(())
+        Ok(proof.dp_eod)
     }
 
     pub(super) async fn verify_unload_source(
@@ -260,8 +302,9 @@ impl Worker {
         writer: Option<u64>,
         mount: Option<RecallMount>,
     ) -> Result<Option<crate::managed_catalog::ActiveIndexIdentity>> {
-        self.verify_unload_for(active, permit, volume, writer, mount, false)
+        self.verify_unload_for(active, permit, volume, writer, mount, ReturnPurpose::Other)
             .await
+            .map(|source| source.map(|s| s.index))
     }
 
     pub(super) async fn verify_unload_for(
@@ -271,8 +314,8 @@ impl Worker {
         volume: Uuid,
         writer: Option<u64>,
         mount: Option<RecallMount>,
-        ordinary_home: bool,
-    ) -> Result<Option<crate::managed_catalog::ActiveIndexIdentity>> {
+        purpose: ReturnPurpose,
+    ) -> Result<Option<UnloadSource>> {
         if active
             .owner
             .as_ref()
@@ -284,10 +327,11 @@ impl Worker {
         let checked = async {
             match writer {
                 Some(epoch) if active.writer == Some(epoch) => self
-                    .verify_writer_boundary(active, permit, epoch, volume, ordinary_home)
+                    .verify_writer_boundary(active, permit, epoch, volume, purpose)
                     .await
                     .map(Some),
                 Some(_) => Err(unavailable("写驱尚未恢复原会话")),
+                None if active.writer.is_some() => Err(unavailable("原读驱已转为写驱")),
                 None => {
                     let (index, settled) = self
                         .control
@@ -319,15 +363,54 @@ impl Worker {
                                 )
                             },
                         );
+                    let mut source = UnloadSource::checked(index, None);
+                    source.needs_settled_scope = settled;
+                    #[cfg(feature = "fdb")]
+                    if settled
+                        && matches!(purpose, ReturnPurpose::Home(_))
+                        && let Some(read) = active.read_session.as_ref()
+                        && let Some(proof) = read.reader_unload_proof(
+                            &checked,
+                            self.control.route,
+                            owner.claim.reservation(),
+                            index,
+                        )?
+                    {
+                        checked.verify_proof()?;
+                        source.end = Some(proof);
+                        return Ok(Some(source));
+                    }
+                    let attested = matches!(purpose, ReturnPurpose::Home(_))
+                        && checked.supports_single_medium_mutation();
                     if settled {
-                        if read_label_only(&checked)?.volume_uuid != volume {
+                        let medium = checked.medium_change_token();
+                        let label = read_label_only(&checked)?;
+                        if label.volume_uuid != volume {
                             return Err(unavailable("退带前实际 LTFS 卷身份不匹配"));
                         }
+                        if attested {
+                            source.end = Some(
+                                crate::ltfs::volume::UnloadDispatchProof::from_retained_label(
+                                    &checked,
+                                    owner.claim.reservation(),
+                                    &label,
+                                    medium.ok_or_else(|| unavailable("读驱缺少原介质证明"))?,
+                                )?
+                                .ok_or_else(|| unavailable("读驱无法保护已核验的 IP 卷标"))?,
+                            );
+                        }
+                    } else if attested {
+                        let (end, _) = crate::ltfs::volume::UnloadDispatchProof::verify_dual_read(
+                            &checked,
+                            owner.claim.reservation(),
+                            |label| self.verify_unload_indexes(&checked, index, label),
+                        )?;
+                        source.end = Some(end);
                     } else {
                         self.verify_unload_pair(&checked, index)?;
                     }
                     checked.verify_proof()?;
-                    Ok(Some(index))
+                    Ok(Some(source))
                 }
             }
         }

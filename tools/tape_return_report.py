@@ -12,7 +12,7 @@ from tape_unload_audit import (
     GOOD, UNLOAD, SYNC, VCI, VCR, CHECK, CDB_LENGTHS, WRITE_VCI, QUERIES, INDEX_READ,
     LEADING_MARK, TRAILING_MARK, DRIVE_INQUIRIES, locate, index_record,
     FULL_STATUS, TEST_READY, POLL_QUERIES, POSITION, MODE_DEVICE, filemark_status_matches,
-    checked_dp_window, fixed_home_moves,
+    checked_dp_window, fixed_home_moves, SPACE_EOD, check_dp_exit, LEGACY_DP_EXIT, SG_DP_EXIT,
 )
 
 
@@ -312,14 +312,20 @@ def periodic_timing(commands):
     return summary
 
 
-def writer_route(dp, ip):
-    """完整原写驱轨迹从 DP 开始，写前留在 DP，覆盖前到 IP，回读后留在 DP。"""
-    path = [1]
-    for c in dp + ip:
+def partition_path(commands, initial=None):
+    """只记录 LOCATE 的目标分区变化。没有先验带位时从首次定位开始。"""
+    path = [] if initial is None else [initial]
+    for c in commands:
         if c.raw[0] == 0x92:
             part = locate_partition(c.raw)
-            if part != path[-1]:
+            if not path or part != path[-1]:
                 path.append(part)
+    return path
+
+
+def writer_route(dp, ip):
+    """完整原写驱轨迹从 DP 开始，写前留在 DP，覆盖前到 IP，回读后留在 DP。"""
+    path = partition_path(dp + ip, initial=1)
     require(path == [1, 0, 1], "原写驱归槽跨区顺序或次数不符")
     return len(path) - 1
 
@@ -331,7 +337,6 @@ def normalize_vcr_for_window(c):
 
 # 原归槽复核在 IP 卷尾反向跨过文件标记，不改变分区。
 BACK_ONE_FILEMARK = bytes.fromhex("1101ffffff00")
-SPACE_EOD = bytes.fromhex("110300000000")
 DATA_RECHECK = [locate(1), POSITION, VCR, SPACE_EOD, POSITION]
 LABEL_READ = bytes.fromhex("080001000000")
 
@@ -435,20 +440,31 @@ def dp_exit(lane):
     anchor = [locate(1), POSITION]
     from_ip = [locate(0), POSITION, BACK_ONE_FILEMARK, POSITION,
                BACK_ONE_FILEMARK, POSITION, locate(0, 5), INDEX_READ, INDEX_READ]
-    for part, checks in ((1, [VCR, POSITION, VCR]), (1, DATA_RECHECK[2:]), (0, from_ip)):
-        suffix = anchor + checks + [UNLOAD]
+    for part, suffix in ((1, LEGACY_DP_EXIT),
+                         (1, [*DATA_RECHECK, UNLOAD]), (1, SG_DP_EXIT),
+                         (0, [*anchor, *from_ip, UNLOAD])):
         if raw[-len(suffix):] != suffix:
             continue
         if part == 0 and lane[-2].status != CHECK:
             return None
-        # SPACE to EOD is a second positioning command, unlike a VCR read.
-        position = lane[-2] if SPACE_EOD in checks else lane[1-len(suffix)]
+        # 从 DP 最后一次定位后的查位计时，A3 查位后还有一次 VCR。
+        seek = suffix.index(SPACE_EOD) if SPACE_EOD in suffix else 0
+        position = lane[seek + 1 - len(suffix)]
         return dict(unload_partition=part, until_unloaded_s=float(lane[-1].end - position.end))
     return None
 
 
 def check_eod_spaces(scenario, dp, ip):
     # 逐一保留查位和 VCR，只有 PR 查询不改变连续的查验次序。
+    if scenario == "A3":
+        raw = [c.raw for c in ip if c.raw not in JOINT_PR]
+        # 旧轨迹也可能从 IP 退带，或只包含 DP 回读。若已开始在 DP 核对原带位，
+        # 则必须完成相应序列，不能把丢失 SPACE 后的两次查位计作旧路径。
+        end = next((i for i in reversed(range(len(raw))) if raw[i] == locate(1)), None)
+        tail = raw[end+1:-1] if end is not None else []
+        if SPACE_EOD in raw or (len(tail) > 2 and all(c in (VCR, POSITION) for c in tail)):
+            check_dp_exit(raw)
+        return
     for commands, target in ((dp, locate(1)), (ip, UNLOAD)):
         raw = [normalize_vcr_for_window(c) for c in commands if c.raw not in JOINT_PR]
         if SPACE_EOD not in raw:
@@ -669,6 +685,7 @@ def measure(scenario, events, rows, capture=None):
     total, result = window.total, window.result
     drive, moves, first_periodic, periodic, forced_dp = [], [], [], [], []
     counts = Counter()
+    return_commands = {}
     contiguous_dp = True
     start = None
     if capture is not None:
@@ -687,6 +704,8 @@ def measure(scenario, events, rows, capture=None):
                 contiguous_dp = False
         if row["phase"] not in ("firstdp", "dp", "forced_dp", "ip", "unload"):
             continue
+        if row["phase"] in ("forced_dp", "ip", "unload"):
+            return_commands.setdefault(row["device"], {"fg": 0, "bg": 0})[row["source"]] += 1
         if row["source"] == "bg":
             probe = bytes.fromhex(row["cdb_hex"])
             require(len(probe) == 6 and probe[0] == 0x12, "后台有非探测命令")
@@ -696,8 +715,9 @@ def measure(scenario, events, rows, capture=None):
             require(scenario == "A1" and row["device"] == "TD8" and row["phase"] in ("forced_dp", "ip"),
                     "VCR 列表复核阶段不符")
         if command.raw == SPACE_EOD:
-            require(scenario == "A1" and row["device"] == "TD8"
-                    and row["phase"] in ("forced_dp", "ip"), "同区卷尾复核阶段不符")
+            require(row["device"] == "TD8" and (
+                    scenario == "A1" and row["phase"] in ("forced_dp", "ip")
+                    or scenario in ("A2", "A3") and row["phase"] == "ip"), "同区卷尾复核阶段不符")
         if row["device"] == "robot":
             if command.raw[0] == 0xa5:
                 moves.append(command)
@@ -775,7 +795,10 @@ def measure(scenario, events, rows, capture=None):
             forced["joint"] = joint_timing(scenario, forced_dp, ip, periodic_report if contiguous_dp else None)
         else:
             check_ip_only(drive)
+    forced["final_dp_eod_recheck"] = any(c.raw == SPACE_EOD for c in drive[len(forced_dp):])
+    forced["observed_partition_changes"] = max(0, len(partition_path(drive)) - 1)
     return dict(scenario=scenario, operation=window.operation, scenario_source="operator",
+                return_commands=return_commands, cpu_s=None, fdb_s=None,
                 unload_role=window.unload_role, unload_settled=True if window.first_settled is not None else None,
                 capture=capture.get("arm") if capture else None, client_s=float(total), unload_s=float(unload.duration),
                 wait_move_s=float(move.start - unload.end), move_s=float(move.duration),

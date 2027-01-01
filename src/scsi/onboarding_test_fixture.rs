@@ -130,11 +130,111 @@ struct DriveState {
     /// MODE SELECT page 0x11 设定、下一次 FORMAT 生效的分区数。
     pending_partitions: usize,
     fixed_block_bytes: usize,
+    // Only records actually observed on this load may be attested.
+    ip_read: IpRead,
+    index_label: Option<bytes::Bytes>,
+    data_label: Option<bytes::Bytes>,
+    partition_guard: Option<PartitionLease>,
     densities: Vec<(u8, bool)>,
     /// 待上报的 UNIT ATTENTION (asc, ascq)：下一条非 INQUIRY 命令不执行、先返回它。
     pending_ua: Vec<(u8, u8)>,
     /// 持久预留状态，按发起方区分。
     pr: PrState,
+}
+
+/// A single bounded IP record with actual filemarks, LOCATE EOD and
+/// confirming READ POSITION. Only the device command handler advances it.
+#[derive(Debug, Clone, Default)]
+enum IpRead {
+    #[default]
+    Empty,
+    Opening,
+    Record(bytes::Bytes),
+    Closed(bytes::Bytes),
+    Located(bytes::Bytes),
+    Confirmed(bytes::Bytes),
+}
+
+impl IpRead {
+    // Post-read block numbers for the one supported controller envelope.
+    const RECORD: usize = 5;
+    const CLOSING: usize = Self::RECORD + 1;
+    const END: usize = Self::CLOSING + 1;
+    const MAX_RECORD_BYTES: usize = 512 << 10;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Protection {
+    DataAndLabels,
+    BothPartitions,
+}
+
+#[derive(Debug, Clone)]
+struct PartitionLease {
+    owner: uuid::Uuid,
+    valid: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    scope: Protection,
+}
+
+impl DriveState {
+    fn lease_partition(
+        &mut self,
+        owner: uuid::Uuid,
+        scope: Protection,
+    ) -> Result<super::transport::PartitionRevision> {
+        if self
+            .partition_guard
+            .as_ref()
+            .is_some_and(|lease| lease.valid.strong_count() != 0)
+        {
+            return Err(TapeError::ReadIntegrity("原分区证明仍在使用"));
+        }
+        let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.partition_guard = Some(PartitionLease {
+            owner,
+            scope,
+            valid: Arc::downgrade(&valid),
+        });
+        Ok(super::transport::PartitionRevision(valid))
+    }
+
+    fn invalidate_partition(&self) {
+        if let Some(lease) = &self.partition_guard
+            && let Some(valid) = lease.valid.upgrade()
+        {
+            valid.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    // Called under the same library mutex as drive_command, after all
+    // pre-dispatch hooks. Foreign motion need not change content or VCR.
+    fn protect_position(&self, issuer: uuid::Uuid, op: u8) -> Result<()> {
+        let Some(lease) = &self.partition_guard else {
+            return Ok(());
+        };
+        let Some(valid) = lease.valid.upgrade() else {
+            return Ok(());
+        };
+        if lease.owner != issuer {
+            if !matches!(
+                op,
+                opcode::PERSISTENT_RESERVE_IN
+                    | opcode::INQUIRY
+                    | opcode::READ_POSITION
+                    | opcode::TEST_UNIT_READY
+                    | opcode::READ_ATTRIBUTE
+            ) {
+                self.invalidate_partition();
+            }
+        } else if !valid.load(std::sync::atomic::Ordering::Acquire)
+            && !matches!(op, opcode::PERSISTENT_RESERVE_IN | opcode::INQUIRY)
+        {
+            return Err(TapeError::ReadIntegrity(
+                "归槽期间 DP 分区或位置连续性证据已失效",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// 持久预留的最小模型：LU 作用域、Exclusive Access 语义，不跨断电保持。
@@ -215,6 +315,16 @@ enum ElemRef {
 
 impl LibState {
     fn invalidate_change_evidence(&mut self) {
+        for drive in &mut self.drives {
+            drive.ip_read = IpRead::Empty;
+            drive.index_label = None;
+            drive.data_label = None;
+            drive.invalidate_partition();
+        }
+        self.bump_revision();
+    }
+
+    fn bump_revision(&mut self) {
         self.change_revision = self.change_revision.and_then(|v| v.checked_add(1));
     }
 
@@ -257,6 +367,9 @@ impl LibState {
 /// 故障注入动作。
 #[derive(Debug, Clone)]
 pub enum FaultAction {
+    /// An attribute read succeeds after another user of this handle seeks DP EOD.
+    #[cfg(test)]
+    InterleaveDpLocate,
     /// Shared medium evidence changes while the original read succeeds.
     InvalidateMediumEvidence,
     /// The original read succeeds after loss of local lane continuity.
@@ -303,6 +416,13 @@ fn lock(m: &Mutex<LibState>) -> MutexGuard<'_, LibState> {
 }
 
 impl SimLibrary {
+    #[cfg(all(test, feature = "fdb"))]
+    pub(crate) fn fixture_read_position(&self, drive: usize) -> (u8, usize) {
+        let state = lock(&self.state);
+        let drive = &state.drives[drive];
+        (drive.partition, drive.pos)
+    }
+
     /// Override the source address reported for a simulated drive element.
     #[cfg(all(test, feature = "fdb"))]
     pub(crate) fn set_drive_source_address(&self, drive: usize, source: Option<u16>) {
@@ -339,6 +459,10 @@ impl SimLibrary {
                 pos: 0,
                 pending_partitions: 1,
                 fixed_block_bytes: 0,
+                ip_read: IpRead::Empty,
+                index_label: None,
+                data_label: None,
+                partition_guard: None,
                 densities: vec![
                     (0x58, true),
                     (0x5a, true),
@@ -484,6 +608,8 @@ impl SimLibrary {
             timing: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_command: None,
+            #[cfg(test)]
+            recheck_path_after: Default::default(),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -515,6 +641,8 @@ impl SimLibrary {
             timing: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_command: None,
+            #[cfg(test)]
+            recheck_path_after: Default::default(),
             session_epoch: std::sync::atomic::AtomicU64::new(0),
             handle_id: uuid::Uuid::new_v4(),
             handle_continuous: std::sync::atomic::AtomicBool::new(true),
@@ -621,10 +749,10 @@ enum Target {
     Drive(usize),
 }
 
-// Position/flushed-only operations preserve logical objects. All actual writes,
-// including zero WRITE FILEMARKS (which may truncate at the current position),
-// conservatively invalidate the shared content proof. Normal READ FILEMARK/ILI
-// and confirmed unsupported read attributes do not change logical content.
+// A zero-count WRITE FILEMARKS preserves logical objects. Even so, count
+// the synchronization as a mutation for the shared proof, so an unexpected
+// barrier cannot pass unnoticed. Normal READ FILEMARK/ILI and confirmed
+// unsupported read attributes do not change logical content.
 fn changes_content(cdb: &[u8], data_in: Option<&[u8]>) -> bool {
     // The simulated block descriptor changes the drive's transfer mode only.
     if cdb.first() == Some(&opcode::MODE_SELECT_10)
@@ -661,6 +789,8 @@ pub struct SimTransport {
     timing: SimTimingHandle,
     #[cfg(test)]
     pub(crate) before_command: Option<Box<dyn Fn(&[u8]) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) recheck_path_after: Arc<std::sync::atomic::AtomicUsize>,
     session_epoch: std::sync::atomic::AtomicU64,
     handle_id: uuid::Uuid,
     handle_continuous: std::sync::atomic::AtomicBool,
@@ -881,7 +1011,16 @@ impl SimTransport {
         if matches!(self.target, Target::Changer) && op == opcode::MOVE_MEDIUM {
             lock(&self.lib).move_commands += 1;
         }
-        if let Some(action) = self.take_fault(op) {
+        let fault = self.take_fault(op);
+        #[cfg(test)]
+        let fault = if matches!(fault, Some(FaultAction::InterleaveDpLocate)) {
+            assert_eq!(op, opcode::READ_ATTRIBUTE);
+            crate::tape::commands::TapeDrive::new(self).deferred_locate(1, None)?;
+            None
+        } else {
+            fault
+        };
+        if let Some(action) = fault {
             if matches!(&action, FaultAction::InvalidateMediumEvidence) {
                 lock(&self.lib).invalidate_change_evidence();
             } else if matches!(&action, FaultAction::InvalidateGuardedLane) {
@@ -938,6 +1077,8 @@ impl SimTransport {
                         0,
                         &self.identity,
                     ),
+                    #[cfg(test)]
+                    FaultAction::InterleaveDpLocate => unreachable!("already positioned"),
                     FaultAction::InvalidateMediumEvidence | FaultAction::InvalidateGuardedLane => {
                         unreachable!("handled before fault return")
                     }
@@ -949,6 +1090,19 @@ impl SimTransport {
             }
         }
         let mut st = lock(&self.lib);
+        let before = match self.target {
+            Target::Drive(i) => st.drives.get(i).map(|d| (i, d.partition, d.pos)),
+            Target::Changer => None,
+        };
+        if let Some((i, _, _)) = before {
+            if let Err(error) = st.drives[i].protect_position(self.handle_id, op) {
+                return Err(if cdb == crate::scsi::cdb::load_unload(false) {
+                    TapeError::UnloadNotDispatched
+                } else {
+                    error
+                });
+            }
+        }
         let previous = self.medium_token_at(&st);
         let previous_session = self.session_epoch();
         let outcome = match self.target {
@@ -964,7 +1118,41 @@ impl SimTransport {
                 .as_ref()
                 .is_ok_and(|completion| completion.sense.sense_key == 6)
         {
-            st.invalidate_change_evidence();
+            // A DP suffix write preserves the label but revokes any proof
+            // of the old DP Full. IP writes and MAM do not change DP.
+            if let Some((i, partition, pos)) = before
+                && outcome.as_ref().is_ok_and(|r| r.status == 0)
+                && matches!(
+                    op,
+                    opcode::WRITE_ATTRIBUTE | opcode::WRITE_6 | opcode::WRITE_FILEMARKS_6
+                )
+            {
+                if op != opcode::WRITE_ATTRIBUTE {
+                    let drive = &mut st.drives[i];
+                    if partition == 1 {
+                        drive.invalidate_partition();
+                        if pos <= 2 {
+                            drive.data_label = None;
+                        }
+                    } else {
+                        drive.ip_read = IpRead::Empty;
+                        if pos <= 2 {
+                            drive.index_label = None;
+                        }
+                        if pos <= 2
+                            || drive
+                                .partition_guard
+                                .as_ref()
+                                .is_some_and(|lease| lease.scope == Protection::BothPartitions)
+                        {
+                            drive.invalidate_partition();
+                        }
+                    }
+                }
+                st.bump_revision();
+            } else {
+                st.invalidate_change_evidence();
+            }
         }
         // This is positive evidence from the actual modeled device command.
         // Fault-injected early returns never reach this point, even if they
@@ -1003,6 +1191,15 @@ impl SimTransport {
 
 impl ScsiTransport for SimTransport {
     #[cfg(test)]
+    fn wait_for_device_path(&self, _: std::time::Instant) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        Ok(self
+            .recheck_path_after
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            == Ok(1))
+    }
+
+    #[cfg(test)]
     fn has_sg_session_epoch(&self) -> bool {
         self.sg_epoch_evidence
     }
@@ -1040,6 +1237,61 @@ impl ScsiTransport for SimTransport {
             wwpn: sim_target_wwpn(relative_id),
             relative_id: Some(relative_id),
         })
+    }
+
+    #[cfg(feature = "fdb")]
+    fn retained_home_read(&self) -> Result<Option<super::transport::RetainedHomeRead>> {
+        let Target::Drive(i) = self.target else {
+            return Ok(None);
+        };
+        let mut state = lock(&self.lib);
+        if !self.supports_single_medium_mutation() || self.medium_token_at(&state).is_none() {
+            return Ok(None);
+        }
+        let drive = &mut state.drives[i];
+        let (Some(data), Some(index), IpRead::Confirmed(xml)) =
+            (&drive.data_label, &drive.index_label, &drive.ip_read)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(super::transport::RetainedHomeRead {
+            ip_label: index.clone(),
+            ip_record: xml.clone(),
+            dp_label: super::transport::RetainedPartitionRecord {
+                bytes: data.clone(),
+                revision: drive.lease_partition(self.handle_id, Protection::BothPartitions)?,
+            },
+        }))
+    }
+
+    fn retained_partition_record(
+        &self,
+        partition: u8,
+        block: u64,
+    ) -> Result<Option<super::transport::RetainedPartitionRecord>> {
+        if partition > 1 || block != 2 || !self.supports_single_medium_mutation() {
+            return Ok(None);
+        }
+        let Target::Drive(i) = self.target else {
+            return Ok(None);
+        };
+        let mut state = lock(&self.lib);
+        if self.medium_token_at(&state).is_none() {
+            return Ok(None);
+        }
+        let drive = &mut state.drives[i];
+        let label = if partition == 1 {
+            &drive.data_label
+        } else {
+            &drive.index_label
+        };
+        let Some(bytes) = label.clone() else {
+            return Ok(None);
+        };
+        Ok(Some(super::transport::RetainedPartitionRecord {
+            bytes,
+            revision: drive.lease_partition(self.handle_id, Protection::DataAndLabels)?,
+        }))
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
@@ -1889,6 +2141,13 @@ fn drive_media_command(
             v[4..8].copy_from_slice(&blk);
             v[8..12].copy_from_slice(&blk);
             let n = copy_out(out, &v, 20);
+            if n == 20
+                && part_idx == 0
+                && d.pos == IpRead::END
+                && let IpRead::Located(xml) = &d.ip_read
+            {
+                d.ip_read = IpRead::Confirmed(xml.clone());
+            }
             good(n)
         }
         opcode::READ_6 => {
@@ -1926,6 +2185,15 @@ fn drive_media_command(
             match &p.objects[d.pos] {
                 LogicalObject::Filemark => {
                     d.pos += 1;
+                    if part_idx == 0 && !quirks.filemark_without_residual {
+                        match (d.pos, &d.ip_read) {
+                            (IpRead::RECORD, _) => d.ip_read = IpRead::Opening,
+                            (IpRead::END, IpRead::Record(xml)) => {
+                                d.ip_read = IpRead::Closed(xml.clone())
+                            }
+                            _ => {}
+                        }
+                    }
                     if quirks.filemark_without_residual {
                         // Holo-VTL：仅 FM 位，无 residual（缓冲区内容不变）
                         hint_flags(
@@ -1942,6 +2210,23 @@ fn drive_media_command(
                 LogicalObject::Record(data) => {
                     d.pos += 1;
                     let n = copy_out(out, data, want);
+                    if part_idx == 0
+                        && d.pos == IpRead::CLOSING
+                        && matches!(d.ip_read, IpRead::Opening)
+                        && n == data.len()
+                        && n > 0
+                        && n <= IpRead::MAX_RECORD_BYTES
+                    {
+                        d.ip_read = IpRead::Record(bytes::Bytes::copy_from_slice(data));
+                    }
+                    if d.pos == 3 && n == data.len() && n <= 64 << 10 {
+                        let record = Some(bytes::Bytes::copy_from_slice(data));
+                        if part_idx == 1 {
+                            d.data_label = record;
+                        } else if part_idx == 0 {
+                            d.index_label = record;
+                        }
+                    }
                     if data.len() != want {
                         // 变长读且记录长度 ≠ 请求长度：ILI + INFORMATION = 请求 − 实际（可为负）
                         hint_flags(0x00, 0x00, 0x20, Some(want as i32 - data.len() as i32), n)
@@ -1997,11 +2282,16 @@ fn drive_media_command(
             }
             let count = u24(&cdb[2..5]) as usize;
             let p = &mut cart.partitions[part_idx];
-            p.truncate_at(d.pos);
-            for _ in 0..count {
-                p.objects.push(LogicalObject::Filemark);
+            // IBM LTO SCSI Reference GA32-0928-08 §§4.11, 5.2.46.
+            // WFM(0) is a synchronization barrier. A competing LOCATE
+            // before it must not turn the barrier into a truncation.
+            if count != 0 {
+                p.truncate_at(d.pos);
+                for _ in 0..count {
+                    p.objects.push(LogicalObject::Filemark);
+                }
+                d.pos += count;
             }
-            d.pos += count;
             if cdb[1] & 1 == 0 {
                 p.flushed = p.objects.len();
             }
@@ -2103,6 +2393,12 @@ fn drive_media_command(
             }
             d.partition = target_part as u8;
             d.pos = block as usize;
+            if cdb == crate::scsi::cdb::locate_eod_16(0)
+                && block == IpRead::END as u64
+                && let IpRead::Closed(xml) = &d.ip_read
+            {
+                d.ip_read = IpRead::Located(xml.clone());
+            }
             good(0)
         }
         opcode::ERASE_6 => {
@@ -2593,6 +2889,30 @@ mod tests {
         assert_eq!(&buf[..3], b"abc");
         assert!(drive.deferred_read_index_record(&mut buf).is_err());
         assert_eq!(drive.deferred_read_index_record(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn sync_after_foreign_position_change_preserves_records_and_filemarks() {
+        let (library, device) = one_drive();
+        let drive = crate::tape::commands::TapeDrive::new(&device);
+        drive.write_block(b"abc").unwrap();
+        drive.write_filemark(1).unwrap();
+        library.drive(0).execute_no_data(&cdb::rewind(), 0).unwrap();
+        device
+            .execute_no_data(&cdb::write_filemarks(0), 0)
+            .unwrap()
+            .require_good()
+            .unwrap();
+        assert_eq!(read_pos(&device), (0, 0));
+        let mut buf = [0; 8];
+        let r = device
+            .execute_read(&cdb::read_6(false, 8), &mut buf, 0)
+            .unwrap();
+        assert_eq!(&buf[..r.transferred], b"abc");
+        let fm = device
+            .execute_read(&cdb::read_6(false, 8), &mut buf, 0)
+            .unwrap();
+        assert_eq!((fm.sense.asc, fm.sense.ascq), (0, 1));
     }
 
     #[test]

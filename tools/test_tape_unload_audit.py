@@ -273,6 +273,30 @@ class UnloadTests(unittest.TestCase):
         self.assertFalse(metrics["dp_label_located"])
         self.assertFalse(metrics["returned_to_dp"])
 
+    def test_final_dp_eod_recheck_keeps_reservation_and_both_positions(self):
+        codes = [c.raw for c in self.sample()]
+        dp = codes[3:8] + [audit.POSITION]
+        pr, pos, vcr = audit.FULL_STATUS, audit.POSITION, audit.VCR
+        space = bytes.fromhex("110300000000")
+
+        def run(checks, readback=dp):
+            raw = codes[:-5] + readback + [vcr] + checks + [pr, audit.UNLOAD]
+            return audit.layout(timeline([c.hex() for c in raw]), 23)
+
+        legacy = [pr, pos, pr, vcr]
+        current = [pr, pos, pr, space, pr, pos, pr, vcr]
+        self.assertTrue(run(current)["final_dp_eod_recheck"])
+        self.assertFalse(run(legacy)["final_dp_eod_recheck"])
+        with self.assertRaises(ValueError):
+            run(current, readback=[])
+        with self.assertRaises(ValueError):
+            run(current, readback=dp[:-1])
+        for wrong in ([pos, space, pos, vcr], [pr, space, pos, vcr], [pr, pos, space, vcr],
+                      [pr, pos, pos, vcr], [pr, pos, vcr, space, pos], [pr, pos, space, space, pos, vcr],
+                      legacy + [pos], [pr, pos, audit.TEST_READY, space, pos, vcr]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                run(wrong)
+
     def test_two_physical_paths_must_not_share_one_trace(self):
         with self.assertRaises(ValueError):
             audit.report([("abc", self.sample(), audit.Clock(0, 0, 10_000, 10_000), {21})] * 3, "abc", 10, 23)

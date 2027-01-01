@@ -10,6 +10,8 @@ use std::sync::{
 pub(super) enum IpFault {
     Overwrite,
     RecoveryOverwrite,
+    DataMutation,
+    MoveBeforeSettlement,
     MissingBaseline,
     BaselineHostError,
     MissingFinal,
@@ -21,6 +23,7 @@ pub(super) enum IpOutcome {
     WithHints,
     WithoutHints,
     RejectVcr,
+    RejectMutation,
     RejectHost,
     RejectAttention,
 }
@@ -34,6 +37,18 @@ impl IpOutcome {
         use crate::error::TapeError;
         match self {
             Self::WithHints | Self::WithoutHints => return false,
+            Self::RejectMutation => {
+                assert!(
+                    matches!(error, Some(TapeError::ReadIntegrity(_))),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    trace.iter().filter(|c| c.cdb[0] == opcode::WRITE_6).count(),
+                    1
+                );
+                assert!(!trace.iter().any(|c| c.cdb[0] == opcode::LOAD_UNLOAD));
+                return true;
+            }
             Self::RejectVcr => assert!(
                 matches!(error, Some(TapeError::ReadIntegrity(msg)) if msg.contains("VCR")),
                 "expected VCR error, got {error:?}"
@@ -64,6 +79,7 @@ impl IpFault {
     // Force an already sealed plan for all remount cases.
     pub(super) fn scenario(self) -> (bool, IpOutcome) {
         match self {
+            Self::DataMutation | Self::MoveBeforeSettlement => (false, IpOutcome::RejectMutation),
             Self::Overwrite => (false, IpOutcome::RejectVcr),
             Self::RecoveryOverwrite | Self::MissingFinal => (true, IpOutcome::RejectVcr),
             Self::FinalAttention => (true, IpOutcome::RejectAttention),
@@ -73,6 +89,20 @@ impl IpFault {
     }
 
     fn due(self, cdb: &[u8], trace: &[SimCommandTiming]) -> bool {
+        if self == Self::MoveBeforeSettlement {
+            return cdb[0] == opcode::PERSISTENT_RESERVE_IN
+                && trace.last().is_some_and(|cmd| vcr_read(&cmd.cdb))
+                && trace
+                    .iter()
+                    .any(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE);
+        }
+        if self == Self::DataMutation {
+            return cdb[0] == opcode::LOCATE_16
+                && cdb[3] == 0
+                && trace
+                    .iter()
+                    .any(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE);
+        }
         if matches!(self, Self::MissingBaseline | Self::BaselineHostError) {
             // Remount flushes both partitions after the IP WRITE.
             return vcr_read(cdb)
@@ -115,6 +145,18 @@ impl IpFault {
                 return;
             }
             match self {
+                Self::MoveBeforeSettlement => {
+                    crate::tape::commands::TapeDrive::new(&other)
+                        .deferred_locate(1, None)
+                        .unwrap();
+                }
+                Self::DataMutation => {
+                    // A zero-count WFM at EOD can leave even VCR and all bytes
+                    // unchanged. It is still an unauthorized intervening CDB.
+                    let tape = crate::tape::commands::TapeDrive::new(&other);
+                    tape.deferred_locate(1, None).unwrap();
+                    tape.deferred_body_barrier().unwrap();
+                }
                 Self::Overwrite | Self::RecoveryOverwrite => {
                     let tape = crate::tape::commands::TapeDrive::new(&other);
                     tape.deferred_locate(0, Some(crate::ltfs::volume::P0_INDEX_BLOCK))

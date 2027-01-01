@@ -178,6 +178,32 @@ fn waiting_for_drive(task: &Value, round: u64) -> Result<Option<ManagementReques
 }
 
 impl ManagedCatalog {
+    /// Observe only the original home task. A change is a polling hint,
+    /// never a substitute for fresh authority, unload and inventory checks.
+    /// A completion before registration is detected by the read; a concurrent
+    /// commit either conflicts or triggers the watch on the same task key.
+    pub(crate) async fn subscribe_home_return(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        owner: DeviceClaim,
+        original: &ManagementRequest,
+    ) -> Result<Option<impl std::future::Future<Output = bool> + Send + use<>>> {
+        let tr = self.db.create_trx()?;
+        tr.set_option(foundationdb::options::TransactionOption::Timeout(250))?;
+        let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
+        let Some(request) = waiting_home_at(&tr, ns, serial, owner).await? else {
+            return Ok(None);
+        };
+        if request.value() != original.value() {
+            return Ok(None);
+        }
+        let key = identity_key(ns, serial, b'o', request.epoch(), request.operation());
+        let wake = tr.watch(&key);
+        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        Ok(Some(async move { wake.await.is_ok() }))
+    }
+
     /// Read only the current gate and its one task, never the move queue.
     pub(crate) async fn changer_waits_for_drive(
         &self,
@@ -191,17 +217,30 @@ impl ManagedCatalog {
             budget.as_millis().clamp(1, 250) as i32,
         ))?;
         let ns = routing::require_drive_ha_namespace(&tr, serial, route).await?;
-        let Some(task) = pending_at(&tr, ns, serial).await? else {
-            return Ok(false);
-        };
-        let Some(request) = waiting_for_drive(&task, owner.round)? else {
-            return Ok(false);
-        };
-        Ok(ready_changer_at(&tr, ns, serial).await? == Some(owner)
-            && shared_ie::drive_return_binding_at(&tr, serial, &request)
-                .await?
-                .is_none())
+        Ok(waiting_home_at(&tr, ns, serial, owner).await?.is_some())
     }
+}
+
+async fn waiting_home_at(
+    tr: &Transaction,
+    ns: Uuid,
+    serial: &str,
+    owner: DeviceClaim,
+) -> Result<Option<ManagementRequest>> {
+    let Some(task) = pending_at(tr, ns, serial).await? else {
+        return Ok(None);
+    };
+    let Some(request) = waiting_for_drive(&task, owner.round)? else {
+        return Ok(None);
+    };
+    if ready_changer_at(tr, ns, serial).await? != Some(owner)
+        || shared_ie::drive_return_binding_at(tr, serial, &request)
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(request))
 }
 
 pub(in crate::managed_catalog) async fn pending_probe_intent(
@@ -1625,7 +1664,7 @@ impl ManagedCatalog {
                 logical_libraries::require_plan_capacity(&tr, serial, request, &[&plan.source, &plan.destination], plan.home_address).await?;
                 native_device::require_library_available(&tr, ns, serial).await?;
                 if matches!(authority, MoveAuthority::Changer(_)) {
-                    drive::require_prepare_at(&tr, ns, serial, request, plan).await?;
+                    drive::require_prepare_at(&tr, ns, serial, request, plan, Some(route)).await?;
                 }
                 let home = home_at(&tr, ns, serial, &plan.barcode).await?;
                 if let Some(home) = home {

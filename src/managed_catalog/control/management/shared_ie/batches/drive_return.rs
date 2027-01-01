@@ -53,7 +53,7 @@ impl DriveReturn {
         serial: &str,
         child: &ManagementRequest,
     ) -> Result<bool> {
-        match moves::require_prepare_at(tr, self.namespace, serial, child, &self.plan).await {
+        match moves::require_prepare_at(tr, self.namespace, serial, child, &self.plan, None).await {
             Ok(()) => Ok(false),
             Err(e)
                 if matches!(

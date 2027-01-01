@@ -316,6 +316,10 @@ pub struct GuardedTransport {
     proof_generation: AtomicU64,
     handle_continuous: AtomicBool,
     pinned_lane: AtomicUsize,
+    #[cfg(feature = "fdb")]
+    sg_home: AtomicUsize,
+    #[cfg(feature = "fdb")]
+    home_checks: std::sync::Weak<SgHomeChecks>,
     inner: Box<dyn ScsiTransport + Send>,
     permission: Arc<Permission>,
     round: u64,
@@ -324,6 +328,44 @@ pub struct GuardedTransport {
     #[cfg(feature = "fdb")]
     move_intent: std::cell::Cell<Option<crate::managed_catalog::ChangerMoveIntent>>,
     command_unconfirmed: Arc<AtomicBool>,
+}
+
+struct LanePin {
+    permission: Arc<Permission>,
+    round: u64,
+    handle: uuid::Uuid,
+}
+
+impl Drop for LanePin {
+    fn drop(&mut self) {
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(grant) = state.as_mut().filter(|g| g.round == self.round)
+            && let Some((owner, depth)) = grant.pinned_lane
+            && owner == self.handle
+        {
+            grant.pinned_lane = (depth > 1).then(|| (owner, depth - 1));
+        }
+    }
+}
+
+// Owned by one worker attempt across mutable mount checks and FDB awaits.
+// The handle holds only a weak link, so cancellation releases the lane too.
+#[cfg(feature = "fdb")]
+pub(super) struct SgHomeChecks {
+    _pin: LanePin,
+    generation: std::sync::OnceLock<u32>,
+    changed: AtomicBool,
+}
+
+#[cfg(feature = "fdb")]
+impl SgHomeChecks {
+    pub(super) fn registration_changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
 }
 
 impl GuardedTransport {
@@ -340,6 +382,10 @@ impl GuardedTransport {
             ),
             handle_continuous: AtomicBool::new(true),
             pinned_lane: AtomicUsize::new(0),
+            #[cfg(feature = "fdb")]
+            sg_home: AtomicUsize::new(0),
+            #[cfg(feature = "fdb")]
+            home_checks: Default::default(),
             inner,
             permission,
             round,
@@ -362,6 +408,10 @@ impl GuardedTransport {
             ),
             handle_continuous: AtomicBool::new(true),
             pinned_lane: AtomicUsize::new(0),
+            #[cfg(feature = "fdb")]
+            sg_home: AtomicUsize::new(0),
+            #[cfg(feature = "fdb")]
+            home_checks: Default::default(),
             inner,
             permission: Arc::clone(&self.permission),
             round: self.round,
@@ -370,6 +420,82 @@ impl GuardedTransport {
             move_intent: Default::default(),
             command_unconfirmed: Arc::clone(&self.command_unconfirmed),
         }
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn checking_sg_home(&self) -> bool {
+        self.home_checks.strong_count() != 0
+    }
+
+    fn lane_pinned(&self) -> bool {
+        #[cfg(feature = "fdb")]
+        if self.checking_sg_home() {
+            return true;
+        }
+        self.pinned_lane.load(Ordering::Acquire) != 0
+    }
+
+    fn claim_lane(&self, expected: Option<uuid::Uuid>) -> Result<LanePin> {
+        let mut state = self
+            .permission
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.command_deadline(state.as_ref(), &[], Instant::now())?;
+        let grant = state.as_mut().expect("valid grant");
+        if expected.is_none() || self.guarded_handle_id() != expected {
+            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
+        }
+        if !grant.commands.is_empty() || grant.pending_paths != 0 {
+            return Err(TapeError::ReadIntegrity(
+                "当前设备还有未完成的命令或路径核验",
+            ));
+        }
+        // A sibling may have issued and completed a command between the
+        // proof acquisition and this gate. The current dispatcher and its
+        // generation must still match even when no commands remain in flight.
+        if grant
+            .last_dispatcher
+            .is_some_and(|last| last != self.handle_id)
+        {
+            return Err(TapeError::ReadIntegrity("设备执行通道已有其他发令者"));
+        }
+        grant.last_dispatcher = Some(self.handle_id);
+        let depth = grant.pinned_lane.map_or(1, |(_, depth)| depth + 1);
+        grant.pinned_lane = Some((self.handle_id, depth));
+        Ok(LanePin {
+            permission: Arc::clone(&self.permission),
+            round: self.round,
+            handle: self.handle_id,
+        })
+    }
+
+    #[cfg(feature = "fdb")]
+    pub(super) fn begin_sg_home(&mut self, lane: uuid::Uuid) -> Result<Arc<SgHomeChecks>> {
+        if self.lane_pinned() || !self.commands_confirmed() {
+            return Err(TapeError::ReadIntegrity("归槽前仍有未结清命令或固定证明"));
+        }
+        let checks = Arc::new(SgHomeChecks {
+            _pin: self.claim_lane(Some(lane))?,
+            generation: std::sync::OnceLock::new(),
+            changed: AtomicBool::new(false),
+        });
+        self.home_checks = Arc::downgrade(&checks);
+        Ok(checks)
+    }
+
+    // Only the final managed SG unload needs a distinct non-dispatch
+    // outcome. Leave all other pinned operations' error contracts alone.
+    #[cfg(feature = "fdb")]
+    pub(super) fn pin_sg_home(
+        &self,
+        lane: uuid::Uuid,
+    ) -> Result<crate::scsi::transport::GuardedLaneScope<'_>> {
+        let pin = self.pin_guarded_lane(Some(lane))?;
+        Ok(crate::scsi::transport::GuardedLaneScope::with_release(
+            &self.sg_home,
+            move || drop(pin),
+        ))
     }
 
     #[cfg(feature = "fdb")]
@@ -537,9 +663,28 @@ impl GuardedTransport {
     }
 
     fn check_before_dispatch(&self, cdb: &[u8]) -> Result<PendingPath<'_>> {
+        // An optional monitor may ignore its own failed sample. A lost
+        // registration bracket still stops every subsequent CDB in this attempt.
+        #[cfg(feature = "fdb")]
+        if self
+            .home_checks
+            .upgrade()
+            .is_some_and(|home| home.registration_changed())
+        {
+            return Err(TapeError::ReadIntegrity("归槽核验期间 PR 注册代次已变化"));
+        }
         let (deadline, pending) = self.begin_path(cdb)?;
         if self.wait_path(deadline)? {
             self.check(cdb)?;
+            // Only a successful path recheck under a live grant proves
+            // this particular CDB was stopped here, before submission.
+            #[cfg(feature = "fdb")]
+            if self.sg_home.load(Ordering::Acquire) != 0
+                && (cdb.first() == Some(&opcode::PERSISTENT_RESERVE_IN)
+                    || cdb == crate::scsi::cdb::load_unload(false))
+            {
+                return Err(TapeError::SgPathRecheckedBeforeDispatch { opcode: cdb[0] });
+            }
             // Tape READ admission can include a shorter PR window than the
             // device lease. End the read so a new attempt rechecks that proof.
             if cdb.first() == Some(&opcode::READ_6) {
@@ -549,7 +694,7 @@ impl GuardedTransport {
                 });
             }
         }
-        if self.pinned_lane.load(Ordering::Acquire) != 0 && !self.proof_is_current() {
+        if self.lane_pinned() && !self.proof_is_current() {
             return Err(TapeError::ReadIntegrity("原设备执行通道已改变，禁止发令"));
         }
         Ok(pending)
@@ -598,6 +743,18 @@ impl ScsiTransport for GuardedTransport {
     #[cfg(feature = "fdb")]
     fn prepare_write_buffer(&self, bytes: usize) {
         self.inner.prepare_write_buffer(bytes);
+    }
+
+    #[cfg(feature = "fdb")]
+    fn check_pr_generation(&self, generation: u32) -> Result<()> {
+        if let Some(home) = self.home_checks.upgrade()
+            && (*home.generation.get_or_init(|| generation) != generation
+                || home.registration_changed())
+        {
+            home.changed.store(true, Ordering::Release);
+            return Err(TapeError::ReadIntegrity("归槽核验期间 PR 注册代次已变化"));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "fdb")]
@@ -675,6 +832,21 @@ impl ScsiTransport for GuardedTransport {
 
     fn has_sg_session_epoch(&self) -> bool {
         self.inner.has_sg_session_epoch()
+    }
+
+    #[cfg(feature = "fdb")]
+    fn retained_home_read(&self) -> Result<Option<crate::scsi::transport::RetainedHomeRead>> {
+        self.check(&[])?;
+        self.inner.retained_home_read()
+    }
+
+    fn retained_partition_record(
+        &self,
+        partition: u8,
+        block: u64,
+    ) -> Result<Option<crate::scsi::transport::RetainedPartitionRecord>> {
+        self.check(&[])?;
+        self.inner.retained_partition_record(partition, block)
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {
@@ -817,7 +989,7 @@ impl ScsiTransport for GuardedTransport {
             .then(|| *self.proof_id.lock().unwrap_or_else(|e| e.into_inner()))
     }
     fn qualify_guarded_lane(&self) -> Result<Option<uuid::Uuid>> {
-        if self.pinned_lane.load(Ordering::Acquire) != 0 {
+        if self.lane_pinned() {
             self.check(&[])?;
             return self
                 .guarded_handle_id()
@@ -864,47 +1036,10 @@ impl ScsiTransport for GuardedTransport {
         &self,
         expected: Option<uuid::Uuid>,
     ) -> Result<crate::scsi::transport::GuardedLaneScope<'_>> {
-        let mut state = self
-            .permission
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.command_deadline(state.as_ref(), &[], Instant::now())?;
-        let grant = state.as_mut().expect("valid grant");
-        if expected.is_none() || self.guarded_handle_id() != expected {
-            return Err(TapeError::ReadIntegrity("原设备执行通道已改变"));
-        }
-        if !grant.commands.is_empty() || grant.pending_paths != 0 {
-            return Err(TapeError::ReadIntegrity(
-                "当前设备还有未完成的命令或路径核验",
-            ));
-        }
-        // A sibling may have issued and completed a command between the
-        // proof acquisition and this gate. The current dispatcher and its
-        // generation must still match even when no commands remain in flight.
-        if grant
-            .last_dispatcher
-            .is_some_and(|last| last != self.handle_id)
-        {
-            return Err(TapeError::ReadIntegrity("设备执行通道已有其他发令者"));
-        }
-        grant.last_dispatcher = Some(self.handle_id);
-        let depth = grant.pinned_lane.map_or(1, |(_, depth)| depth + 1);
-        grant.pinned_lane = Some((self.handle_id, depth));
-        let permission = &self.permission;
-        let round = self.round;
-        let handle = self.handle_id;
+        let pin = self.claim_lane(expected)?;
         Ok(crate::scsi::transport::GuardedLaneScope::with_release(
             &self.pinned_lane,
-            move || {
-                let mut state = permission.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(grant) = state.as_mut().filter(|g| g.round == round)
-                    && let Some((owner, depth)) = grant.pinned_lane
-                    && owner == handle
-                {
-                    grant.pinned_lane = (depth > 1).then(|| (owner, depth - 1));
-                }
-            },
+            move || drop(pin),
         ))
     }
     fn execution_guard(&self) -> Option<(u64, usize)> {
@@ -1316,8 +1451,17 @@ mod tests {
         let permit = Arc::new(Permission::default());
         assert!(permit.renew(1, Phase::Execution, Instant::now() + Duration::from_secs(3)));
         let commands = Arc::new(AtomicUsize::new(0));
-        let owner = GuardedTransport::new(Box::new(Count(commands.clone())), permit.clone(), 1);
+        let mut owner = GuardedTransport::new(Box::new(Count(commands.clone())), permit.clone(), 1);
         let alternate = owner.for_same_device(Box::new(Count(commands.clone())));
+        let lane = owner.qualify_guarded_lane().unwrap().unwrap();
+        let checking = owner.begin_sg_home(lane).unwrap();
+        assert!(alternate.execute_no_data(&[0x92], 1000).is_err());
+        assert!(owner.begin_sg_home(lane).is_err());
+        assert_eq!(owner.qualify_guarded_lane().unwrap(), Some(lane));
+        assert!(permit.renew(1, Phase::Execution, Instant::now() + Duration::from_secs(3)));
+        assert!(alternate.execute_no_data(&[0x92], 1000).is_err());
+        assert_eq!(commands.load(Ordering::Relaxed), 0);
+        drop(checking);
         let scope = owner.pin_guarded_lane(owner.guarded_handle_id()).unwrap();
         let nested = owner.pin_guarded_lane(owner.guarded_handle_id()).unwrap();
         assert!(

@@ -29,6 +29,33 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(feature = "fdb")]
+    async fn restore_unsent_home(
+        &self,
+        claim: DeviceClaim,
+        pending: &mut Option<(Uuid, Uuid)>,
+    ) -> Result<()> {
+        if let Some(identity) = *pending {
+            let control = &self.control;
+            let outcome = control
+                .catalog
+                .start_drive_unload(
+                    &control.serial,
+                    control.route,
+                    (&self.drive, claim),
+                    identity,
+                    UnloadAdmission::RecheckManagedHome,
+                    None,
+                )
+                .await
+                .map_err(catalog)?;
+            if !matches!(outcome, UnloadAdmissionOutcome::HomeResetBlocked) {
+                *pending = None;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn unload_for_move(
         &self,
         active: &mut ActiveDrive,
@@ -38,6 +65,14 @@ impl Worker {
         let serial = &control.serial;
         let route = control.route;
         let claim = active.claim;
+        #[cfg(feature = "fdb")]
+        if active.unsent_home.is_some() {
+            // Finish the original conditional reset in isolation. Even a lost
+            // commit reply cannot turn this retry into a new dispatch.
+            self.restore_unsent_home(claim, &mut active.unsent_home)
+                .await?;
+            return Ok(true);
+        }
         self.persist_unload_rejection(active).await?;
         let Some(work) = control
             .catalog
@@ -94,6 +129,23 @@ impl Worker {
         // late medium-change notification leaves observation-only recovery.
         active.move_command = None;
         let _activity = permit.begin_device_activity(claim.round)?;
+        // Qualify before collecting evidence. A different local dispatcher
+        // during the physical checks must not become the new baseline.
+        #[cfg(feature = "fdb")]
+        let sg_lane = if work.ordinary_managed_home() && active.device.has_sg_session_epoch() {
+            Some(
+                active
+                    .device
+                    .qualify_guarded_lane()?
+                    .ok_or(TapeError::ReadIntegrity("受管归槽缺少原 SG 执行通道"))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "fdb")]
+        let home_checks = sg_lane
+            .map(|lane| active.device.begin_sg_home(lane))
+            .transpose()?;
         reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
         if let Err(error) = verify_identity(&active.device, work.recall_mount) {
             self.suspend_mount(active, work.recall_mount).await;
@@ -275,29 +327,50 @@ impl Worker {
         } else {
             no_medium(&active.device)?
         };
-        let mut index = None;
+        let ordinary_home = !already_unthreaded && work.ordinary_managed_home();
+        #[cfg(feature = "fdb")]
+        let sg_lane = sg_lane.filter(|_| ordinary_home);
+        let mut source = None;
         if work.phase == MovePhase::Prepared
             && !nominating
             && let Some(volume) = work.volume
         {
-            index = match self
+            source = match self
                 .verify_unload_for(
                     active,
                     permit,
                     volume,
                     work.writer_epoch,
                     work.recall_mount,
-                    !already_unthreaded && work.ordinary_managed_home(),
+                    if ordinary_home {
+                        super::mount::ReturnPurpose::Home(operation)
+                    } else {
+                        super::mount::ReturnPurpose::Other
+                    },
                 )
                 .await
             {
-                Ok(index) => index,
+                Ok(verified) => verified,
                 Err(error) => {
                     self.suspend_mount(active, work.recall_mount).await;
                     return Err(error);
                 }
             };
         }
+        // Hold the same local lane across FDB admission, final PR/identity
+        // checks and synchronous UNLOAD. This does not exclude another process
+        // or initiator and never permits skipping the physical DP readback.
+        #[cfg(feature = "fdb")]
+        let sg_home = if let Some(lane) = sg_lane {
+            let pin = active.device.pin_sg_home(lane)?;
+            let epoch = active
+                .device
+                .session_epoch()
+                .ok_or(TapeError::ReadIntegrity("受管归槽缺少原 SG 会话代次"))?;
+            Some((pin, epoch))
+        } else {
+            None
+        };
         let unload_started = std::time::Instant::now();
         let outcome = if work.phase == MovePhase::Unloading
             && owns_prepared_intent
@@ -305,9 +378,16 @@ impl Worker {
         {
             UnloadAdmissionOutcome::Accepted
         } else {
-            control
-                .catalog
-                .start_drive_unload(
+            // FDB may commit Unloading and then retry into a refusal or
+            // error. Until admission returns a grant, even cancellation
+            // leaves this exact command known to be unsent.
+            #[cfg(feature = "fdb")]
+            if ordinary_home {
+                active.unsent_home = Some((operation, command));
+            }
+            let generation = mount(active);
+            let admit = || {
+                control.catalog.start_drive_unload(
                     serial,
                     route,
                     (&self.drive, claim),
@@ -315,14 +395,33 @@ impl Worker {
                     if nominating {
                         UnloadAdmission::Nominate
                     } else {
-                        UnloadAdmission::Checked(index)
+                        UnloadAdmission::Checked {
+                            index: source.as_ref().map(|s| s.index),
+                            writer: work.writer_epoch,
+                            writer_dp_eod: source.as_ref().and_then(|s| s.writer_dp_eod),
+                            needs_settled_scope: source
+                                .as_ref()
+                                .is_some_and(|s| s.needs_settled_scope),
+                        }
                     },
-                    mount(active),
+                    generation,
                 )
-                .await
-                .map_err(catalog)?
+            };
+            #[cfg(all(test, feature = "fdb"))]
+            if let Some(interrupt) = active.lost_unload_admission_reply.take() {
+                // Commit for real, lose the reply and retry the same checked command.
+                assert!(matches!(
+                    admit().await,
+                    Ok(UnloadAdmissionOutcome::Accepted)
+                ));
+                interrupt.await;
+            }
+            admit().await.map_err(catalog)?
         };
-        if matches!(outcome, UnloadAdmissionOutcome::Pending) {
+        if !matches!(
+            outcome,
+            UnloadAdmissionOutcome::Accepted | UnloadAdmissionOutcome::UnassignedFreshFor(_)
+        ) {
             // Keep the proposed command while the changer verifies this
             // exact request. A new owner must propose its own command.
             if work.phase == MovePhase::Prepared && work.requires_preflight {
@@ -331,10 +430,24 @@ impl Worker {
             return Ok(true);
         }
 
+        // Consume the proof before final device checks. From here on only
+        // an explicit pre-dispatch rejection can establish it again.
+        #[cfg(feature = "fdb")]
+        if ordinary_home {
+            active.unsent_home = None;
+        }
         #[cfg(all(test, feature = "fdb"))]
         if let Some(interrupt) = active.before_unload_dispatch.take() {
             interrupt();
         }
+        // A reset requires positive evidence that this exact command
+        // never executed. Transport errors and ambiguous completion stay
+        // observation-only under the original operation.
+        #[cfg(feature = "fdb")]
+        let recheck_home = async |pending: &mut Option<(Uuid, Uuid)>| {
+            *pending = Some((operation, command));
+            self.restore_unsent_home(claim, pending).await
+        };
         if let Some(binding) = &work.drive_return {
             let dispatch = work.phase == MovePhase::Unloading && work.nominated == Some(command);
             let refused = work.refused
@@ -443,6 +556,8 @@ impl Worker {
             }
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
                 hold_unissued(UnloadHold::IdentityUnverified).await?;
+                #[cfg(feature = "fdb")]
+                drop((sg_home, home_checks));
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
@@ -453,12 +568,54 @@ impl Worker {
                 return Ok(true);
             }
         } else {
-            reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())?;
+            if let Err(error) =
+                reservation::verify_holder_without_ua_retry(&active.device, claim.reservation())
+            {
+                #[cfg(feature = "fdb")]
+                if sg_home.is_some()
+                    && (home_checks
+                        .as_ref()
+                        .is_some_and(|guard| guard.registration_changed())
+                        || matches!(
+                            error,
+                            TapeError::SgPathRecheckedBeforeDispatch {
+                                opcode: cdb::opcode::PERSISTENT_RESERVE_IN
+                            }
+                        ))
+                {
+                    drop(sg_home);
+                    drop(home_checks);
+                    recheck_home(&mut active.unsent_home).await?;
+                }
+                return Err(error);
+            }
             if let Err(error) = verify_identity(&active.device, work.recall_mount) {
+                #[cfg(feature = "fdb")]
+                drop((sg_home, home_checks));
                 self.suspend_mount(active, work.recall_mount).await;
                 return Err(error);
             }
         }
+        #[cfg(feature = "fdb")]
+        if sg_home.as_ref().is_some_and(|(_, epoch)| {
+            active.device.session_epoch() != Some(*epoch)
+                || active.device.guarded_handle_id() != sg_lane
+        }) {
+            recheck_home(&mut active.unsent_home).await?;
+            return Err(TapeError::ReadIntegrity("退带前 SG 设备会话已改变"));
+        }
+        #[cfg(feature = "fdb")]
+        let dispatch_pin = if let Some(end) = source.as_ref().and_then(|s| s.end.as_ref()) {
+            match end.check_dispatch(&active.device, claim.reservation()) {
+                Ok(pin) => Some(pin),
+                Err(error) => {
+                    recheck_home(&mut active.unsent_home).await?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         // Do not block on logging or release sessions between the final
         // dispatch check and submission to the transport.
         active.move_command = None;
@@ -500,6 +657,30 @@ impl Worker {
         } else {
             TapeDrive::new(&active.device).set_threaded_once(false)
         };
+        #[cfg(feature = "fdb")]
+        {
+            let unissued = (sg_home.is_some()
+                && matches!(
+                    submitted,
+                    Err(TapeError::SgPathRecheckedBeforeDispatch {
+                        opcode: cdb::opcode::LOAD_UNLOAD
+                    })
+                ))
+                || (dispatch_pin.is_some()
+                    && matches!(submitted, Err(TapeError::UnloadNotDispatched)));
+            drop(sg_home);
+            drop(home_checks);
+            if unissued {
+                drop(dispatch_pin);
+                drop(source);
+                recheck_home(&mut active.unsent_home).await?;
+                return submitted.map(|_| true);
+            }
+        }
+        #[cfg(feature = "fdb")]
+        drop(dispatch_pin);
+        #[cfg(feature = "fdb")]
+        drop(source);
         if work.drive_return.is_some()
             && let Err(error) = &submitted
             && let Some(sense) =
@@ -535,6 +716,12 @@ impl Worker {
                 .await
                 .map_err(catalog)?;
             return Ok(true);
+        }
+        #[cfg(all(test, feature = "fdb"))]
+        if let Some(reached) = active.before_unload_receipt.take() {
+            assert!(!already_unthreaded);
+            reached.send(()).unwrap();
+            std::future::pending::<()>().await;
         }
         control
             .catalog

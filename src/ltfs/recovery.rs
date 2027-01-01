@@ -371,7 +371,7 @@ impl<'a, 'd> ConstructReader<'a, 'd> {
         self.drive.deferred_position(partition, self.next)?;
         let n = self.drive.deferred_read_index_record(&mut self.buf)?;
         if n != 0 && self.available != 0 && self.available != self.buf.len() {
-            return Err(TapeError::ReadIntegrity("Full 索引中间记录过短"));
+            return Err(TapeError::ReadIntegrity("受管索引中间记录过短"));
         }
         Ok(n)
     }
@@ -1719,11 +1719,38 @@ fn replay_incremental_chain_with_evidence(
     label: &LtfsLabel,
     candidate: &mut IndexCandidate,
     budget: &RecoveryBudget,
+    capture: Option<&mut TakeoverRecords>,
+    record: impl FnMut(IndexEvidence),
+) -> Result<(u32, String)> {
+    let layout = ChainLayout {
+        volume: label.volume_uuid,
+        partition: label.data_partition,
+        block_size: label.blocksize as usize,
+    };
+    let (index, count, full_time) =
+        materialize_chain(drive, layout, &candidate.index, budget, capture, record)?;
+    candidate.index = index;
+    Ok((count, full_time))
+}
+
+// The only physical inputs the predecessor reader needs. A fixed managed
+// layout may be proven before the labels, but cannot stand in for them.
+struct ChainLayout {
+    volume: uuid::Uuid,
+    partition: char,
+    block_size: usize,
+}
+
+fn materialize_chain(
+    drive: &TapeDrive<'_>,
+    layout: ChainLayout,
+    index: &LtfsIndex,
+    budget: &RecoveryBudget,
     mut capture: Option<&mut TakeoverRecords>,
     mut record: impl FnMut(IndexEvidence),
-) -> Result<(u32, String)> {
+) -> Result<(LtfsIndex, u32, String)> {
     let mut chain = Vec::new();
-    let mut current = candidate.index.clone();
+    let mut current = index.clone();
     while current.incremental {
         if chain.len() >= budget.max_chain_len as usize {
             return Err(TapeError::RecoveryRestricted {
@@ -1734,8 +1761,7 @@ fn replay_incremental_chain_with_evidence(
             .previous_incremental_location
             .or(current.previous_location)
             .ok_or_else(|| TapeError::Ltfs("增量缺少基线位置".into()))?;
-        if loc.partition != label.data_partition
-            || loc.start_block >= current.self_location.start_block
+        if loc.partition != layout.partition || loc.start_block >= current.self_location.start_block
         {
             return Err(TapeError::Ltfs("增量前驱分区或方向非法".into()));
         }
@@ -1744,7 +1770,7 @@ fn replay_incremental_chain_with_evidence(
             drive,
             1,
             loc.start_block,
-            label.blocksize as usize,
+            layout.block_size,
             budget.max_index_bytes,
             limit,
         )?;
@@ -1755,8 +1781,14 @@ fn replay_incremental_chain_with_evidence(
         let length = bytes.len;
         let digest = bytes.sha256;
         let prior = bytes.parse()?;
-        validate_candidate(&prior, label, label.data_partition, loc.start_block)
-            .map_err(TapeError::Ltfs)?;
+        validate_index_location(
+            &prior,
+            layout.volume,
+            layout.partition,
+            layout.partition,
+            loc.start_block,
+        )
+        .map_err(TapeError::Ltfs)?;
         if prior.generation >= current.generation
             || prior.incremental != current.previous_incremental_location.is_some()
         {
@@ -1787,8 +1819,7 @@ fn replay_incremental_chain_with_evidence(
     for delta in chain.iter().rev() {
         current = current.apply_incremental(delta)?;
     }
-    candidate.index = current;
-    Ok((count, full_time))
+    Ok((current, count, full_time))
 }
 
 // ---------- VCI 快速路径 ----------
@@ -1846,16 +1877,34 @@ pub fn recover(
     label: &LtfsLabel,
     budget: &RecoveryBudget,
 ) -> Result<RecoveryReport> {
-    recover_inner(device, label, budget, true, false, None, None, |_| {})
+    recover_inner(
+        device,
+        label,
+        budget,
+        true,
+        false,
+        None,
+        None,
+        |_| Ok(()),
+        |_| {},
+    )
 }
 
-pub(crate) fn recover_for_mount(
+pub(super) enum MountPreflight {
+    #[cfg(feature = "fdb")]
+    Reclaim(super::volume::CommittedIndexConstruct, u64),
+    #[cfg(feature = "fdb")]
+    CheckedHints([Option<VolumeCoherencyInfo>; 2]),
+}
+
+pub(super) fn recover_for_mount(
     device: &dyn ScsiTransport,
     label: &LtfsLabel,
     budget: &RecoveryBudget,
     preserve_capacity_error: bool,
-    preflight_dp: Option<(super::volume::CommittedIndexConstruct, u64)>,
+    preflight: Option<MountPreflight>,
     capture: Option<&mut TakeoverRecords>,
+    check_ip: impl FnOnce(&PartitionScan) -> Result<()>,
     record: impl FnMut(IndexEvidence),
 ) -> Result<RecoveryReport> {
     recover_inner(
@@ -1864,8 +1913,9 @@ pub(crate) fn recover_for_mount(
         budget,
         false,
         preserve_capacity_error,
-        preflight_dp,
+        preflight,
         capture,
+        check_ip,
         record,
     )
 }
@@ -1940,11 +1990,15 @@ fn fresh_current_index(
     ip: &PartitionScan,
     hints: &[Option<VolumeCoherencyInfo>; 2],
 ) -> bool {
-    if !dp.hint_used
-        || !ip.hint_used
-        || dp.tail != TailKind::Complete
-        || ip.tail != TailKind::Complete
-    {
+    dp.hint_used && ip.hint_used && matching_heads(dp, ip, hints)
+}
+
+fn matching_heads(
+    dp: &PartitionScan,
+    ip: &PartitionScan,
+    hints: &[Option<VolumeCoherencyInfo>; 2],
+) -> bool {
+    if dp.tail != TailKind::Complete || ip.tail != TailKind::Complete {
         return false;
     }
     match (&dp.last_index, &ip.last_index) {
@@ -1979,14 +2033,26 @@ fn recover_inner(
     budget: &RecoveryBudget,
     verify_history: bool,
     preserve_capacity_error: bool,
-    preflight_dp: Option<(super::volume::CommittedIndexConstruct, u64)>,
+    preflight: Option<MountPreflight>,
     capture: Option<&mut TakeoverRecords>,
+    check_ip: impl FnOnce(&PartitionScan) -> Result<()>,
     record: impl FnMut(IndexEvidence),
 ) -> Result<RecoveryReport> {
     let drive = TapeDrive::new(device);
     let drive = &drive;
     let mut notes = Vec::new();
-    let hints = vci_hints(device, label, &mut notes);
+    let (preflight_dp, hints): (Option<(super::volume::CommittedIndexConstruct, u64)>, _) =
+        match preflight {
+            // A managed fallback has already validated even partial fresh hints
+            // against the exact FDB heads. Never replace them with a lenient read.
+            #[cfg(feature = "fdb")]
+            Some(MountPreflight::CheckedHints(hints)) => (None, hints),
+            #[cfg(feature = "fdb")]
+            Some(MountPreflight::Reclaim(head, eod)) => {
+                (Some((head, eod)), vci_hints(device, label, &mut notes))
+            }
+            None => (None, vci_hints(device, label, &mut notes)),
+        };
     // mount先读P0标签；先核验IP再扫DP，最终追加核验仍在DP，避免DP→IP→DP往返。
     // 校验集合不变：两分区的EOD、VCI候选与异常尾部仍全部检查。
     let ip = scan_partition(
@@ -1997,6 +2063,7 @@ fn recover_inner(
         budget,
         hints[0].as_ref().map(|h| h.block),
     )?;
+    check_ip(&ip)?;
     let mut dp = match preflight_dp {
         Some((head, eod))
             if hints[1].as_ref().is_some_and(|hint| {
@@ -2231,6 +2298,25 @@ pub(super) fn read_managed_full_head(
     drive: &TapeDrive<'_>,
     expected: super::volume::CommittedIndexConstruct,
     vci: &VolumeCoherencyInfo,
+    access: super::volume::FullHeadRead,
+) -> Result<PartitionScan> {
+    if expected.incremental {
+        return Err(TapeError::ReadIntegrity("受管 Full 不允许增量头"));
+    }
+    read_managed_head(
+        drive,
+        expected,
+        vci,
+        access == super::volume::FullHeadRead::FixedPagedHome,
+    )
+}
+
+#[cfg(feature = "fdb")]
+fn read_managed_head(
+    drive: &TapeDrive<'_>,
+    expected: super::volume::CommittedIndexConstruct,
+    vci: &VolumeCoherencyInfo,
+    try_current_mark: bool,
 ) -> Result<PartitionScan> {
     use super::label::{PART_DATA, PART_INDEX};
     let start = expected.location.start_block;
@@ -2241,14 +2327,13 @@ pub(super) fn read_managed_full_head(
     } else {
         return Err(TapeError::ReadIntegrity("受管索引分区不同"));
     };
-    if expected.incremental
-        || vci.volume_uuid != expected.volume_uuid
+    if vci.volume_uuid != expected.volume_uuid
         || vci.block != start
         || vci.generation != expected.generation
         || start > u32::MAX as u64
         || start < super::volume::FIRST_INDEX_BLOCK
     {
-        return Err(TapeError::ReadIntegrity("受管 Full 的卷、代次或位置不同"));
+        return Err(TapeError::ReadIntegrity("受管索引的卷、代次或位置不同"));
     }
     let mut reader = ConstructReader::new(
         drive,
@@ -2257,18 +2342,63 @@ pub(super) fn read_managed_full_head(
         RecoveryBudget::default().max_index_bytes,
     )?;
     reader.strict_partition = Some(partition);
-    drive.deferred_locate(partition, Some(start - 1))?;
-    drive.deferred_position(partition, start - 1)?;
+    // Never infer the position from GET length or the FDB head. Reuse the
+    // strict live check only for this read, never for a write or EOD proof.
+    let on_mark = partition == 1
+        && try_current_mark
+        && drive.deferred_position_matches(partition, start - 1)?;
+    if !on_mark {
+        drive.deferred_locate(partition, Some(start - 1))?;
+        drive.deferred_position(partition, start - 1)?;
+    }
     if drive.deferred_read_index_record(&mut reader.buf)? != 0 {
-        return Err(TapeError::ReadIntegrity("受管 Full 缺少起始文件标记"));
+        return Err(TapeError::ReadIntegrity("受管索引缺少起始文件标记"));
     }
     let (bytes, ended, eod) = parse_construct(reader, 512)?;
     if !ended || eod <= start || bytes.sha256 != expected.sha256 {
-        return Err(TapeError::ReadIntegrity(
-            "受管 Full 的摘要或结束文件标记不同",
-        ));
+        return Err(TapeError::ReadIntegrity("受管索引的摘要或结束文件标记不同"));
     }
-    let index = bytes.parse()?;
+    let scan = checked_managed_scan(expected, bytes.parse()?, partition, eod)?;
+    drive.deferred_position(partition, eod)?;
+    drive.deferred_locate(partition, None)?;
+    drive.deferred_position(partition, eod)?;
+    Ok(scan)
+}
+
+/// Only a controller's complete single-record observation (both marks and
+/// actual EOD) can supply this envelope. The digest comes from the FDB head.
+#[cfg(feature = "fdb")]
+pub(super) fn retained_ip_scan(
+    expected: super::volume::CommittedIndexConstruct,
+    evidence: &crate::scsi::transport::RetainedHomeRead,
+) -> Result<PartitionScan> {
+    let xml = &evidence.ip_record;
+    if expected.incremental
+        || expected.location.partition != super::label::PART_INDEX
+        || expected.location.start_block != super::volume::P0_INDEX_BLOCK
+        || xml.is_empty()
+        || xml.len() > crate::tape::commands::BATCH_RECORD_BYTES
+        || <[u8; 32]>::from(Sha256::digest(xml)) != expected.sha256
+    {
+        return Err(TapeError::ReadIntegrity("归槽保留的 IP 记录与 FDB 不符"));
+    }
+    checked_managed_scan(
+        expected,
+        LtfsIndex::parse(xml)?,
+        0,
+        super::volume::P0_INDEX_BLOCK + 2,
+    )
+}
+
+#[cfg(feature = "fdb")]
+fn checked_managed_scan(
+    expected: super::volume::CommittedIndexConstruct,
+    index: LtfsIndex,
+    partition: u8,
+    eod: u64,
+) -> Result<PartitionScan> {
+    use super::label::PART_DATA;
+    let start = expected.location.start_block;
     validate_index_location(
         &index,
         expected.volume_uuid,
@@ -2277,12 +2407,9 @@ pub(super) fn read_managed_full_head(
         start,
     )
     .map_err(TapeError::Ltfs)?;
-    if index.incremental || index.generation != expected.generation {
+    if index.incremental != expected.incremental || index.generation != expected.generation {
         return Err(TapeError::ReadIntegrity("受管原索引类型或代次不同"));
     }
-    drive.deferred_position(partition, eod)?;
-    drive.deferred_locate(partition, None)?;
-    drive.deferred_position(partition, eod)?;
     Ok(PartitionScan {
         partition,
         eod,
@@ -2298,6 +2425,95 @@ pub(super) fn read_managed_full_head(
         budget_exhausted: false,
         notes: vec![],
     })
+}
+
+/// A strict DP read followed by a bounded replay. Keep the raw delta for
+/// the dual-VCI check. The materialized view is not a physical construct.
+#[cfg(feature = "fdb")]
+pub(super) struct IncrementalHead {
+    dp: PartitionScan,
+    view: LtfsIndex,
+    depth: u32,
+    full_time: String,
+    chain: Vec<IndexEvidence>,
+}
+
+#[cfg(feature = "fdb")]
+impl IncrementalHead {
+    pub(super) fn read(
+        drive: &TapeDrive<'_>,
+        head: super::volume::CommittedIndexConstruct,
+        eod: u64,
+        vci: &VolumeCoherencyInfo,
+        budget: &RecoveryBudget,
+    ) -> Result<Self> {
+        use super::label::PART_DATA;
+        if !head.incremental || head.location.partition != PART_DATA {
+            return Err(TapeError::ReadIntegrity("归槽原增量不在 DP"));
+        }
+        let dp = read_managed_head(drive, head, vci, false)?;
+        if dp.eod != eod {
+            return Err(TapeError::ReadIntegrity("归槽增量 DP 与原追加卷尾不同"));
+        }
+        let delta = &dp
+            .last_index
+            .as_ref()
+            .ok_or(TapeError::ReadIntegrity("缺少 DP 增量"))?
+            .index;
+        let layout = ChainLayout {
+            volume: head.volume_uuid,
+            partition: PART_DATA,
+            block_size: crate::tape::commands::BATCH_RECORD_BYTES,
+        };
+        let mut chain = vec![];
+        let (view, depth, full_time) =
+            materialize_chain(drive, layout, delta, budget, None, |v| chain.push(v))?;
+        Ok(Self {
+            dp,
+            view,
+            depth,
+            full_time,
+            chain,
+        })
+    }
+
+    pub(super) fn finish(
+        mut self,
+        ip: PartitionScan,
+        hints: &[Option<VolumeCoherencyInfo>; 2],
+        pending_ip: bool,
+    ) -> Result<(RecoveryReport, Vec<IndexEvidence>)> {
+        if !self.dp.hint_used
+            || (!pending_ip && !ip.hint_used)
+            || !matching_heads(&self.dp, &ip, hints)
+            || self.depth == 0
+            || references_ip_data(&self.view, super::label::PART_INDEX)
+        {
+            return Err(TapeError::ReadIntegrity("归槽原增量、保留 IP 或回指不符"));
+        }
+        self.dp
+            .last_index
+            .as_mut()
+            .ok_or(TapeError::ReadIntegrity("缺少 DP 增量"))?
+            .index = self.view;
+        Ok((
+            RecoveryReport {
+                last_dp_full_time: Some(self.full_time),
+                append_position: Some(self.dp.eod),
+                dp: self.dp,
+                ip,
+                chain_ok: true,
+                history_checked: false,
+                chain_depth: self.depth,
+                incremental_depth: self.depth,
+                chain_truncated_by_budget: false,
+                ip_debt: true,
+                append_ok: true,
+                notes: vec![],
+            },
+            self.chain,
+        ))
+    }
 }
 
 /// The caller has independently read the exact DP through its exclusive

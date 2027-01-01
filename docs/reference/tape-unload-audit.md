@@ -25,6 +25,7 @@ python3 tools/tape_unload_audit.py home \
 - 允许归槽前有一次独立的按版本 GET。既支持直接定位正文，也支持此前有一次同代 DP Full 实读。固定块 READ 每批 4、8 或 16 块，须返回 GOOD，累计范围不得跨过该代 DP Full。原位读取要求 GET 恰好结束在起始标记，随后有新的 VCR、两个 VCI 及带位查询。工具只识别命令特征，无法读取带位响应或证明介质身份。恢复、分段索引以及其他归槽命令序列超出本工具范围。
 - 无 GET 且周期 DP 刚完成回读的 A2 样本，按 DP EOD 定位及两次带位查询、单记录 DP 写入及屏障、两次属性写及回读、周期 Full 定位与逐记录验位、可选的一次完整空闲巡检和新一轮 VCR、VCI、带位检查区分两次同址定位。`periodic_readback_ms` 仅在识别出这段完整序列时报告周期 Full 的 LOCATE 开始至尾文件标记后验位完成的用时，不算入归槽首次 DP 核验。其他样本该字段为空，不能据此推断周期工作没有发生。需另核对客户端是否发过 GET 和原始 sense、实读长度及摘要。
 - `dp_opened_in_place` 标记归槽是否从起始文件标记直接读取。`first_dp_ms` 从上述起点至首次定位 DP EOD 后的带位复核完成。缺少此复核的旧样本该字段为空。
+- `layout.final_dp_eod_recheck` 表示在回到 DP 后观察到退带前的同区 SPACE 复核。要求两次末段 VCR 之间有 PR IN READ FULL STATUS 和原带位查询。早期样本可缺少 DP EOD 的 LOCATE 后首次查位，含 SPACE 的新序列必须保留这次查位。
 - `prior_label_locates` 是归槽前分别定位两个卷标的次数，无法证明卷标已经完整读回。比较 `dp_label_locate_ms`、`ip_label_locate_ms`、`dp_return_locate_ms`、`unload_ms` 和 `full_to_unload_ms`。最后一项截至 UNLOAD 完成。机械手 MOVE 和业务端总耗时另计。
 
 ## 对照内核计数
@@ -57,7 +58,9 @@ python3 tools/tape_unload_audit.py sample sample.json
 
 在项目根目录运行 `python3 tools/tape_return_report.py A2 <批次>.move.events <批次>.csv`。只接受完整的本地采集文件。事件为从客户端前置查询、原 media-move 请求、轮询至最后一次库存确认的 JSON Lines。命令表同目录下的同名 JSON 提供 arm、return（秒）、三节点 clock 漂移（微秒）及各阶段的命令数 total、时长 s（秒）。使用已校准到共同时间轴、排除丢失事件的原始导出；工具不做跨机校时。表名必须与批次匹配。
 
-CSV 使用 offset_s、duration_ms、node、device（TD8 或 robot）、source（fg 或 bg）、cdb_hex、status、phase。区分独立周期 dp、归槽时联合写 DP 的 forced_dp、强制 ip 和 unload（含 MOVE）。同卷场景须由原任务的 FDB 证据指定，A1 为增量结尾，A2 为仅欠 IP，A3 有尚未覆盖的发布，B-read 和 B-write 分别表示已结清的读卷与写卷。命令表无法独立区分 A1 与 A3 或签发设备证明。索引写入样本限定完整的双分区 VCI 写入及回读，差异修复、未知结果与多次尝试须另行复核。
+CSV 使用 offset_s、duration_ms、node、device（前台为 TD8 或 robot，后台探测还可包含 HH8）、source（fg 或 bg）、cdb_hex、status、phase。区分独立周期 dp、归槽时联合写 DP 的 forced_dp、强制 ip 和 unload（含 MOVE）。同卷场景须由原任务的 FDB 证据指定，A1 为增量结尾，A2 为仅欠 IP，A3 有尚未覆盖的发布，B-read 和 B-write 分别表示已结清的读卷与写卷。命令表无法独立区分 A1 与 A3 或签发设备证明。索引写入样本限定完整的双分区 VCI 写入及回读，差异修复、未知结果与多次尝试须另行复核。
+
+`return_commands` 按采集到的设备分列归槽窗口内发起的前台命令数（`fg`，含 PR 查询）和后台探测数（`bg`）。只计 `forced_dp`、`ip` 和 `unload`，排除更早的周期工作。`forced.observed_partition_changes` 只计这段时间内 TD8 前台相邻两次 LOCATE 的目标分区变化。首次 LOCATE 之前的带位未知，同区 SPACE 不算跨区。采集文件没有独立的 CPU 和 FDB 计时，`cpu_s` 和 `fdb_s` 均为 `null`。
 
 先按所有命令的发起时间和客户端归槽起点核对阶段，再过滤探测和归槽前的工作。所有场景的归槽窗口都不允许混入早期阶段的命令。前一阶段跨入归槽的 TD8 命令只允许成功的已知后台 INQUIRY。归槽准备标为 `ip`，A1、A3 在此前还有 `forced_dp`。退带阶段须从原 UNLOAD 开始。原任务的首次成功响应必须覆盖 MOVE 完成时刻，之后的轮询须保持成功且回执一致。机械手的 MOVE 地址还须匹配该回执及首尾库存。
 
@@ -70,6 +73,8 @@ CSV 使用 offset_s、duration_ms、node、device（TD8 或 robot）、source（
 在共同时间轴上，强制 WRITE、文件标记、零计数屏障和属性写入须在原归槽 POST 发起之后。独立查询可早于 POST。若 MOVE 开始后才发起的轮询仍返回原退带未结清，则拒绝样本。轮询可能跨越 MOVE，无需在 MOVE 前观察到结清响应。
 
 A2 只支持一次 IP 单记录提交。紧凑序列依次定位 IP 块 4、写前导标记、写索引、写尾标记、零计数屏障、读 VCR、按 IP 和 DP 顺序分别写入并回读 VCI，随后退带。这仅能核对提交动作。历史固定分页轨迹还要核验原 DP、DP 屏障与复读、旧 IP 实读、再次定位 IP 块 4 后覆盖、屏障后实读、双分区 VCI 更新前后的读取及退带前复核。原 DP 的命令目标由轨迹提取，须另与原 FDB 计划核对。B 场景仅接受已识别的只读准备和退带，禁止写入或补发屏障。
+
+A2 和 A3 完成 DP EOD 定位、查位和 VCR 读取后，旧轨迹按 READ POSITION → VCR → UNLOAD 收尾。新增的 SG 复核按 READ POSITION → SPACE(6) 到 EOD → READ POSITION → VCR → UNLOAD 收尾。SPACE 只允许在 `ip` 末段出现一次。核对动作顺序时略过穿插的 PR 查询，保留其状态、计数和经过时间。缺少任一次查位、VCR 或出现多余动作时不能认定该复核。`forced.final_dp_eod_recheck` 表示退带前观察到完整的同区 SPACE 复核，A1 仍按下述独立顺序识别。该字段为 `false` 只表示未观察到这项动作，不证明可以省略卷尾核验。
 
 `client_s` 是客户端全程。起点至首条驱动器归槽命令的 `client_to_drive_s`、随后至退带开始的 `before_unload_s`、`unload_s`、`wait_move_s`、`move_s` 和搬带完成至库存确认的 `move_to_client_s` 互不重叠。`client_edges_s` 是首尾两项之和。离线函数缺少共同时间轴时，仅能比较相对时长，首尾单项为 `null`，不接受夹带其他请求阶段的轨迹。命令行始终要求配套采集 JSON。`periodic` 在归槽窗口之外。`forced` 内的定位、VCR 命令、属性写命令和两写区间用于细分观察，不能再次加到全程。缺少周期记录时 `periodic` 为 `null`。命令次数为零表示观测区间未发生，无法形成区间时秒数为 `null`。依据该报告不得省略独立的执行资格、实物或命令完整性核验。
 
@@ -101,6 +106,8 @@ A1 在 DP 封存前及退带前可在已确认的 DP 上用 SPACE(6) 到 EOD，�
 ### v1.4 历史回放范围
 
 本次逐轮回放 38 份完整 TD8 历史记录，覆盖 A1 11 轮、A2 5 轮、A3 2 轮、B-read 20 轮。把 20 轮 B-read 逐一改标为 B-write 均被拒绝。B-write 仅有软件构造用例，缺少实带样本。上述回放跨版本、负载和带位，未形成同条件配对，不据此推算收益或证明主线具备相应优化能力。
+
+38 轮归槽窗口的各设备前后台计数逐一与采集 JSON 相符，其中 TD8 共 5793 条前台命令和 25682 条后台探测。7 轮 A1 在退带前使用 SPACE 到 EOD，历史 A2、A3 未观察到新增的退带前 SPACE。另对 5 轮 A2 和从 DP 退带的 1 轮 A3 在内存中插入 SPACE 及后续查位，报告均识别出新增复核，TD8 前台多两条命令，观测到的分区变化次数不变。这只验证离线解析。新路径的实际命令、执行权和耗时仍需实带验证。
 
 `post_barrier_vcr_s` 只计最后一次索引屏障后、属性写前的 VCR 读取。`vcr_s` 为该阶段所有 VCR 读取的累计时长。`observed_span_s` 是首尾前台命令之间的观察区间，不能推算全部驱动器占用。本回放格式对应约两秒轮询的历史采集器，拒绝超过三秒的未解释客户端空档。其他采样频率和缺失时间证据的轨迹需独立核查。
 

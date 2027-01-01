@@ -130,6 +130,7 @@ LEADING_MARK = bytes.fromhex("100100000100")
 TRAILING_MARK = bytes.fromhex("100000000100")
 WRITE_VCI = tuple(bytes.fromhex(f"8d010000000000{part:02x}00000000004f0000") for part in (0, 1))
 POSITION = bytes.fromhex("34000000000000000000")
+SPACE_EOD = bytes.fromhex("110300000000")
 FULL_STATUS = bytes.fromhex("5e030000000000040000")
 VCR = bytes.fromhex("8c000000000000000009000002000000")
 VCI = (bytes.fromhex("8c00000000000000080c000002000000"),
@@ -144,6 +145,20 @@ QUERIES = {FULL_STATUS, POSITION, VCR, *VCI, TEST_READY, MODE_DEVICE}
 def locate(partition, block=None):
     return (bytes([0x92, 0x1a if block is None else 2, 0, partition])
             + (block or 0).to_bytes(8, "big") + bytes(4))
+
+
+# SG 在结清前实读 DP 末端，结清后先核对原带位，再复核真实卷尾和 VCR。
+LEGACY_DP_EXIT = [locate(1), POSITION, VCR, POSITION, VCR, UNLOAD]
+SG_DP_EXIT = [locate(1), POSITION, VCR, POSITION, SPACE_EOD, POSITION, VCR, UNLOAD]
+
+
+def check_dp_exit(raw):
+    # 早期固定分页跟踪没有记录 LOCATE 之后的第一次查位，仍须在两次 VCR 之间查位。
+    if SPACE_EOD not in raw and raw[-5:] == [locate(1), VCR, POSITION, VCR, UNLOAD]:
+        return
+    expected = SG_DP_EXIT if SPACE_EOD in raw else LEGACY_DP_EXIT
+    if raw.count(SPACE_EOD) > 1 or raw[-len(expected):] != expected:
+        raise AuditError("退带前 DP 实际卷尾复核不完整")
 
 
 def filemark_status_matches(leading, trailing):
@@ -324,6 +339,7 @@ def layout(issued, dp_full):
         "dp_label_located": data_label is not None,
         "dp_label_locate_ms": (data_label.end - data_label.start) / 1e6 if data_label else None,
         "returned_to_dp": returned is not None,
+        "final_dp_eod_recheck": any(c.raw == SPACE_EOD for c in phase),
         "home_partitions": [1, 0, 1] if returned else [1, 0],
         "ip_label_locate_ms": (ip_label.end - ip_label.start) / 1e6,
         "dp_return_locate_ms": (returned.end - returned.start) / 1e6 if returned else None,
@@ -381,6 +397,14 @@ def fixed_home_moves(phase, dp_full, in_place):
     full(0)
     returned = full(1) if at < len(moves) and moves[at].raw == locate(1, dp_full) else None
     final = take(VCR)
+    # 动作列表已略去查位。用原序列复核末段，仅忽略 PR 查询。
+    raw = [c.raw for c in phase if c.raw != FULL_STATUS]
+    if returned:
+        check_dp_exit(raw)
+        if SPACE_EOD in raw:
+            take(SPACE_EOD)
+    elif raw[-4:] != [VCR, POSITION, VCR, UNLOAD]:
+        raise AuditError("退带前带位或 VCR 复核不完整")
     pre_unload = take(VCR)
     checks = {c.raw for c in phase if final.end <= c.start < pre_unload.start}
     if not {FULL_STATUS, POSITION}.issubset(checks):

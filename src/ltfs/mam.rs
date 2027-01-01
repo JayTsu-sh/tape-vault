@@ -110,6 +110,8 @@ impl VolumeCapacity {
 /// 0x0009 = VOLUME CHANGE REFERENCE（SSC 设备属性，二进制、变长，驱动器维护、只读）。
 /// 介质每次被写入后变化；LTFS 2.5.1 §10.3 用它判断 VCI 是否仍然新鲜。
 pub const ATTR_VCR: u16 = 0x0009;
+#[cfg(feature = "fdb")]
+const INITIALIZATION_COUNT: u16 = 0x0007;
 
 /// LTFS 2.5.1 §10.2 Table 17 / §10.3 Table 18 的 Volume Coherency Information。
 ///
@@ -296,11 +298,23 @@ impl<'a> Mam<'a> {
             return Ok(None);
         }
         let avail = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let end = (4 + avail).min(transferred);
+        let declared = avail
+            .checked_add(4)
+            .ok_or(TapeError::ReadIntegrity("MAM 属性列表长度溢出"))?;
+        let end = declared.min(transferred);
+        let strict_list = strict && first_id != attr_id;
+        if strict_list && transferred != declared.min(buf.len()) {
+            return Err(TapeError::InvalidResponse {
+                expected: declared.min(buf.len()),
+                actual: transferred,
+            });
+        }
         if first_id != attr_id && (end < 9 || buf[4..6] != first_id.to_be_bytes()) {
             return Ok(None);
         }
 
+        let mut found = None;
+        let mut previous = None;
         let mut off = 4;
         while off + 5 <= end {
             let id = u16::from_be_bytes([buf[off], buf[off + 1]]);
@@ -308,6 +322,16 @@ impl<'a> Mam<'a> {
             let len = u16::from_be_bytes([buf[off + 3], buf[off + 4]]) as usize;
             let val_start = off + 5;
             let val_end = val_start + len;
+            if strict_list {
+                if previous.is_some_and(|last| id <= last) || val_end > declared {
+                    return Err(TapeError::ReadIntegrity("归槽复核 MAM 属性次序或长度无效"));
+                }
+                previous = Some(id);
+                // Allocation may end inside a later, unrelated descriptor.
+                if val_end > end && found.is_some() {
+                    return Ok(found);
+                }
+            }
             if val_end > end {
                 if strict {
                     return Err(TapeError::InvalidResponse {
@@ -319,21 +343,36 @@ impl<'a> Mam<'a> {
             }
             if id == attr_id {
                 debug!("MAM attr {:#06x} fmt={} len={}", id, fmt, len);
-                return Ok(Some(MamAttribute {
+                found = Some(MamAttribute {
                     id,
                     format: fmt,
                     value: Bytes::copy_from_slice(&buf[val_start..val_end]),
-                }));
+                });
+                if !strict_list {
+                    return Ok(found);
+                }
             }
             off = val_end;
         }
-        if strict && (off != end || end != 4 + avail) {
+        if strict_list && end < declared && found.is_some() {
+            // A final descriptor header may straddle the allocation
+            // boundary. Check everything already visible, including its id.
+            if declared - off < 5
+                || (end - off >= 2
+                    && previous
+                        .is_some_and(|last| u16::from_be_bytes([buf[off], buf[off + 1]]) <= last))
+            {
+                return Err(TapeError::ReadIntegrity("归槽复核 MAM 列表尾部无效"));
+            }
+            return Ok(found);
+        }
+        if strict && (off != end || end != declared) {
             return Err(TapeError::InvalidResponse {
-                expected: 4 + avail,
+                expected: declared,
                 actual: end,
             });
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// Read manufacturer-supplied read-only attributes. Missing or malformed
@@ -445,11 +484,29 @@ impl<'a> Mam<'a> {
         Ok(Some(attribute.value))
     }
 
+    /// Only inside a read-only interval opened by a direct VCR sample.
+    /// Never use this to establish the post-write baseline or retry a UA.
+    #[cfg(feature = "fdb")]
+    pub(super) fn recheck_home_vcr(&self, direct: &[u8]) -> Result<()> {
+        let attr = self
+            .read_attribute_from_mode(INITIALIZATION_COUNT, ATTR_VCR, true)?
+            .ok_or(TapeError::ReadIntegrity("归槽复核属性列表缺少 VCR"))?;
+        if attr.format != AttributeFormat::Binary as u8
+            || !vcr_is_valid(direct)
+            || !vcr_is_valid(&attr.value)
+            || attr.value.as_ref() != direct
+        {
+            return Err(TapeError::ReadIntegrity(
+                "归槽复核 VCR 与直接读取的基准不同",
+            ));
+        }
+        Ok(())
+    }
+
     /// 已由直接 VCR 查询建立基准时，从初始化计数开始取新鲜 VCR。
     /// IBM GA32-0928-06 §6.5.2.2.6 的下一次写入更新规则由直接查询触发。
     #[cfg(feature = "fdb")]
     pub(crate) fn read_vcr_from_attribute_list(&self) -> Result<Option<Bytes>> {
-        const INITIALIZATION_COUNT: u16 = 0x0007;
         match self.read_attribute_from(INITIALIZATION_COUNT, ATTR_VCR) {
             Ok(attr) => Ok(attr
                 .filter(|a| a.format == AttributeFormat::Binary as u8)
@@ -573,6 +630,75 @@ pub fn read_volume_capacity(device: &dyn ScsiTransport) -> Result<VolumeCapacity
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "fdb")]
+    #[test]
+    fn writer_home_list_requires_fresh_matching_vcr_without_ua_retry() {
+        use crate::scsi::onboarding_test_fixture::{Fault, FaultAction, SimCartridge, SimLibrary};
+        const TAPE: &str = "A00001L8";
+        let library = SimLibrary::new(1, 1, 1);
+        library
+            .insert_cartridge(SimCartridge::blank(TAPE, 8 << 30), 0)
+            .unwrap();
+        library.load_into_drive(TAPE, 0).unwrap();
+        let drive = library.drive(0);
+        let mam = Mam::new(&drive);
+        let before = mam.read_vcr_deferred().unwrap().unwrap();
+        assert!(mam.recheck_home_vcr(&before).is_err(), "缺少列表起点");
+        assert!(library.with_cartridge_mut(TAPE, |cart| {
+            cart.mam
+                .insert((0, INITIALIZATION_COUNT), (0, 1u32.to_be_bytes().to_vec()));
+        }));
+        mam.recheck_home_vcr(&before).unwrap();
+        for action in [
+            FaultAction::GoodShort(4),
+            FaultAction::CheckCondition {
+                sense_key: 6,
+                asc: 0x28,
+                ascq: 0,
+            },
+        ] {
+            drive.inject(Fault {
+                opcode: crate::scsi::cdb::opcode::READ_ATTRIBUTE,
+                action,
+                after: 0,
+                remaining: 1,
+            });
+            let start = drive.command_log().len();
+            assert!(mam.recheck_home_vcr(&before).is_err());
+            assert_eq!(drive.command_log().len(), start + 1);
+        }
+        // 4-byte header + 9-byte initialization count + 9-byte VCR
+        // + 488-byte descriptor leaves the duplicate id visible at 510.
+        assert!(library.with_cartridge_mut(TAPE, |cart| {
+            cart.mam.insert((0, 0x000a), (0, vec![0; 483]));
+            cart.mam.insert((0, 0x000b), (0, vec![0; 4]));
+        }));
+        mam.recheck_home_vcr(&before).unwrap();
+        assert!(library.with_cartridge_mut(TAPE, |cart| {
+            cart.mam.remove(&(0, 0x000b));
+            cart.mam.insert((0, 0x0008), (0, vec![0; 483]));
+            cart.mam.remove(&(0, 0x000a));
+            cart.mam
+                .insert((0, ATTR_VCR), (0, 7u32.to_be_bytes().to_vec()));
+        }));
+        assert!(mam.recheck_home_vcr(&before).is_err(), "截断处的重复编号");
+        assert!(library.with_cartridge_mut(TAPE, |cart| {
+            cart.mam.remove(&(0, 0x0008));
+        }));
+        // A matching first copy must not hide another descriptor
+        // for the same id in the transferred attribute list.
+        assert!(mam.recheck_home_vcr(&before).is_err(), "重复 VCR");
+        assert!(library.with_cartridge_mut(TAPE, |cart| {
+            cart.mam.remove(&(0, ATTR_VCR));
+            cart.mam.insert((0, ATTR_VCI), (0, vec![1; 600]));
+        }));
+        mam.recheck_home_vcr(&before).unwrap();
+        for changed in [0, 2, u32::MAX] {
+            assert!(library.with_cartridge_mut(TAPE, |cart| cart.vcr = changed));
+            assert!(mam.recheck_home_vcr(&before).is_err());
+        }
+    }
 
     /// IBM LTFS 2.4.8.3 在 EE 下写出的 DP VCI，取自实验室克隆带的 MAM 0x080C。
     #[test]

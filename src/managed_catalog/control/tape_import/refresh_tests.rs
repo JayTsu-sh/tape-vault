@@ -1,3 +1,4 @@
+mod incremental_home;
 mod ip_readback;
 mod paged_publication;
 
@@ -5,7 +6,7 @@ use ip_readback::{IpFault, IpOutcome};
 
 use super::tests::{fixture, start_target, target_entries};
 use super::*;
-use crate::daemon::drive::AutomaticPaged;
+use crate::daemon::drive::{AutomaticPaged, IncrementalHome};
 use crate::ltfs::index::{DirectoryNode, Extent, FileNode, LtfsIndex};
 use crate::managed_catalog::DriveAppendBoundary::{Confirmed, Mounted};
 
@@ -2285,6 +2286,30 @@ fn paged_normal_sg_ip_catchup_retains_mount() {
 }
 
 #[test]
+#[ignore = "隔离 FDB；同次装载已实读 DP 卷标，归槽从卷尾直接定位 IP"]
+fn paged_ip_catchup_reuses_attested_data_label() {
+    run_body_fixture(BodyCase::PagedIpDirect);
+}
+
+#[test]
+#[ignore = "隔离 FDB；本次装带尚无 DP 卷标证明，实读一次并在 IP 退带后重新装带核验"]
+fn paged_ip_catchup_cold_reads_data_label_then_unloads_at_ip() {
+    run_body_fixture(BodyCase::PagedIpCold);
+}
+
+#[test]
+#[ignore = "隔离 FDB；IP 写完后另一句柄触碰 DP，原计划和欠账必须保留"]
+fn paged_ip_catchup_rejects_attested_dp_change_after_mam() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::DataMutation));
+}
+
+#[test]
+#[ignore = "隔离 FDB；最后 VCR 核对后发生定位，不能提交结清事务"]
+fn paged_ip_catchup_rejects_movement_at_final_pr() {
+    run_body_fixture(BodyCase::PagedIpReadback(IpFault::MoveBeforeSettlement));
+}
+
+#[test]
 #[ignore = "隔离 FDB；强制 Full 恢复已封存 DP-only 后必须追平原代 IP"]
 fn paged_normal_forced_checkpoint_catches_up_exact_dp_only() {
     run_body_fixture(BodyCase::PagedDirectoryNormalCheckpoint(true, false, false));
@@ -2669,9 +2694,171 @@ fn paged_home_return_records_confirmed_unload() {
 }
 
 impl ManagedCatalog {
+    pub(crate) async fn fixture_periodic_before_return(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        volume: Uuid,
+        epoch: u64,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        let serial = serial.to_owned();
+        let periodic = self.db.create_trx().unwrap();
+        let mandatory = self.db.create_trx().unwrap();
+        for tr in [&periodic, &mandatory] {
+            assert!(
+                self.checkpoint_turn_at(tr, &serial, route, volume, epoch, true)
+                    .await
+                    .unwrap()
+            );
+            // Exercise the same gate conflict without changing any catalog key.
+            tr.set(
+                format!("test/seal/{}", Uuid::new_v4()).as_bytes(),
+                b"must conflict before seal",
+            );
+        }
+        async move {
+            assert!(
+                !ManagedCatalog::commit_checkpoint_seal(periodic)
+                    .await
+                    .unwrap()
+            );
+            let busy = ManagedCatalog::commit_maintenance_seal(mandatory, &serial, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                busy,
+                crate::error::TapeError::MaintenanceBusy { .. }
+            ));
+            assert!(!crate::scsi::reservation::ownership_lost(&busy));
+        }
+    }
+
+    pub(crate) async fn fixture_conflict_append_tail(
+        &self,
+        serial: &str,
+        volume: Uuid,
+        epoch: u64,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let (ns, head) = active_volume::observed_index_with_namespace_at(&tr, serial, volume)
+            .await
+            .unwrap();
+        let key = volume_write_binding::append_tail_key(ns, volume);
+        let tail = tr.get(&key, false).await.unwrap().unwrap();
+        let eod = volume_write_binding::current_append_eod(&tail, epoch, head)
+            .unwrap()
+            .unwrap();
+        tr.set(
+            &key,
+            &volume_write_binding::append_tail(epoch, head, eod + 1).unwrap(),
+        );
+        tr.commit().await.unwrap();
+    }
+
+    pub(crate) async fn fixture_require_pending_unload(
+        &self,
+        serial: &str,
+        volume: Uuid,
+        operation: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        // Validate the original binding in a throwaway transaction.
+        unload::preserve_pending_at(&tr, serial, volume, operation, || Ok(()))
+            .await
+            .unwrap();
+    }
+
     pub(crate) async fn fixture_confirmed_unload(&self, volume: Uuid) -> Option<Uuid> {
         unload::fixture_confirmed(&self.db.create_trx().unwrap(), volume).await
     }
+}
+
+#[test]
+#[ignore = "隔离 FDB，原退带准入提交后丢失回执，重查时归槽预约缺失"]
+fn paged_home_return_retries_lost_admission_after_home_restored() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgLostAdmissionReply,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，原退带准入提交后丢失回执，重查时同代尾部冲突"]
+fn paged_home_return_retains_unsent_command_after_writer_recheck_error() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgAdmissionTailConflict,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB；SG 归槽时 PR 注册变化后恢复原键，首次走带前停止"]
+fn paged_home_return_sg_registration_change_stops_before_positioning() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgRegistrationChanged,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB；SG 最终 PR 和退带发令前各遇一次路径复核，保留原任务并重验"]
+fn paged_home_return_sg_rechecks_path_before_pr_and_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgRevalidated,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 同代 IP 追平结清后 DP 卷尾改变，带位和 VCR 保持不变"]
+fn paged_sg_ip_catchup_hidden_append_blocks_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgIpHiddenTail,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 同代 IP 追平结清后实际卷尾相符，最终 VCR 改变"]
+fn paged_sg_ip_catchup_final_vcr_change_blocks_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgIpChangedVcr,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 联合提交结清后 DP 卷尾改变，带位和 VCR 保持不变"]
+fn paged_sg_joint_home_hidden_append_blocks_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointHiddenTail,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB；SG 双分区归槽准入后同轮另一通道定位，禁止沿用旧核验退带"]
+fn paged_home_return_sg_rejects_sibling_after_admission() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgSibling,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，归槽先恢复已封存分页 DP，随后 IP 封存冲突仍可续作"]
+fn paged_home_return_retries_busy_ip_after_sealed_dp() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SealedDp,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB；普通分页真实 worker 在 IP 完成 UNLOAD 并记录原任务回执"]
+fn paged_home_return_direct_ip_records_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::Direct,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB；原归槽准入后第二句柄仅定位，禁止发出 UNLOAD"]
+fn paged_home_return_direct_ip_rejects_position_change() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::Moved,
+    ));
 }
 
 #[test]
@@ -3295,6 +3482,128 @@ fn common_checkpoint_hot_two_original_groups() {
 }
 
 #[test]
+#[ignore = "隔离 FDB 与模拟介质，增量归槽先核验原 IP 再进入 DP"]
+fn common_checkpoint_incremental_home_verifies_old_ip_before_dp() {
+    run_body_fixture(BodyCase::CommonIncrementalHome(false));
+}
+
+#[test]
+#[ignore = "隔离 FDB 与模拟 SG，增量归槽保留原 IP 晚读并结清"]
+fn common_checkpoint_incremental_home_sg_keeps_late_verification() {
+    run_body_fixture(BodyCase::CommonIncrementalHome(true));
+}
+
+#[test]
+#[ignore = "隔离 FDB 与模拟 SG，增量归槽新写 VCI 回读不符，按原计划恢复"]
+fn common_checkpoint_incremental_home_recovers_missing_vci() {
+    run_body_fixture(BodyCase::IncrementalHomeFault(
+        incremental_home::HomeFault::MissingDp,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 与模拟带，另一句柄在两个 VCI 回读之间改写 IP 属性"]
+fn common_checkpoint_incremental_home_rejects_changed_ip_vci() {
+    run_body_fixture(BodyCase::IncrementalHomeFault(
+        incremental_home::HomeFault::ChangedIp,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 与模拟 SG，增量结清后另一句柄追加再复位，拒绝原退带"]
+fn common_checkpoint_incremental_home_sg_hidden_append_blocks_unload() {
+    run_body_fixture(BodyCase::IncrementalHomeUnload(IncrementalHome::HiddenTail));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，同区复核后原任务退带、搬带和确认到槽"]
+fn common_checkpoint_incremental_home_sg_returns_original_request() {
+    run_body_fixture(BodyCase::IncrementalHomeUnload(IncrementalHome::Return));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，写驱恢复结清原增量后新归槽任务不再写带"]
+fn common_checkpoint_recovered_writer_home_sg_without_writes() {
+    run_body_fixture(BodyCase::IncrementalHomeUnload(
+        IncrementalHome::RecoveredWriter,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，末次 PR 时失去许可，禁止清债"]
+fn common_checkpoint_incremental_home_sg_loss_before_publication() {
+    run_body_fixture(BodyCase::IncrementalHomeFault(
+        incremental_home::HomeFault::LostGuard,
+    ));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB，原 SG 写驱完成增量后两次跨区归槽"]
+fn common_checkpoint_incremental_home_writer_two_crossings() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(
+        incremental_home::Writer::Continuous,
+    ));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB，原写驱归槽前 VCR 改变时不得走带"]
+fn common_checkpoint_incremental_home_rejects_changed_writer_vcr() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(
+        incremental_home::Writer::ChangedVcr,
+    ));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB，原写驱归槽准入期间同句柄定位"]
+fn common_checkpoint_incremental_home_rejects_interleaved_locate() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(
+        incremental_home::Writer::Moved,
+    ));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB，恢复挂载后原写驱会话失效"]
+fn common_checkpoint_incremental_home_writer_reopened() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(
+        incremental_home::Writer::Reopened,
+    ));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB，原写驱写完 DP 后发现旧 IP 冲突"]
+fn common_checkpoint_incremental_home_writer_conflict_and_recovery() {
+    run_body_fixture(BodyCase::IncrementalWriterHome(
+        incremental_home::Writer::Conflict,
+    ));
+}
+
+#[test]
+#[ignore = "需要隔离 FDB，DP Full 写实后的原 IP 冲突与原计划恢复"]
+fn common_checkpoint_incremental_home_conflicting_old_ip_on_resume() {
+    run_body_fixture(BodyCase::IncrementalHomeFault(
+        incremental_home::HomeFault::BeforeIp,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，连续 SG 周期 Full 复核 VCR 后确认实际 DP 卷尾"]
+fn common_checkpoint_periodic_full_sg() {
+    run_body_fixture(BodyCase::PeriodicSgFull(incremental_home::Vcr::Valid));
+}
+
+#[test]
+#[ignore = "隔离 FDB，SG 周期 Full 属性回读后丢失 VCR，禁止结清或重写"]
+fn common_checkpoint_periodic_full_missing_final_vcr() {
+    run_body_fixture(BodyCase::PeriodicSgFull(incremental_home::Vcr::Missing));
+}
+
+#[test]
+#[ignore = "隔离 FDB，DP 周期下刷属性回读后 VCR 改变，保留原计划再恢复"]
+fn common_checkpoint_periodic_full_changed_vcr_after_vci() {
+    run_body_fixture(BodyCase::PeriodicSgFull(incremental_home::Vcr::Changed));
+}
+
+#[test]
 #[ignore = "需要隔离 FDB_TEST_CLUSTER，两组共用 DP Full 和保留原 IP"]
 fn common_checkpoint_dp_full_two_original_groups() {
     run_body_fixture(BodyCase::CommonDpFull);
@@ -3560,6 +3869,8 @@ enum BodyCase {
     Direct,
     Range,
     RangeAbort,
+    ForcedReadbackFault,
+    PeriodicWithoutVcr,
     DpOnlyFull,
     ReleaseScope,
     DpOnlyChain,
@@ -3577,6 +3888,8 @@ enum BodyCase {
     PagedDirectoryCheckpoint,
     PagedDirectoryNormalCheckpoint(bool, bool, bool),
     PagedIpReadback(IpFault),
+    PagedIpDirect,
+    PagedIpCold,
     PagedIpStaleSeal,
     PagedIpConflict,
     PagedIpLayoutConflict,
@@ -3625,7 +3938,12 @@ enum BodyCase {
     MixedFrontier,
     MixedWrite(u8),
     CommonHot,
+    CommonIncrementalHome(bool),
+    IncrementalWriterHome(incremental_home::Writer),
+    IncrementalHomeFault(incremental_home::HomeFault),
+    IncrementalHomeUnload(IncrementalHome),
     CommonDpFull,
+    PeriodicSgFull(incremental_home::Vcr),
     CommonCold,
     CommonLostReply,
     CommonInterrupted,
@@ -4033,6 +4351,43 @@ async fn assert_migrated_shared_versions(
 }
 
 async fn run_body_execution(case: BodyCase) {
+    let home_fault = match case {
+        BodyCase::IncrementalHomeFault(fault) => Some(fault),
+        _ => None,
+    };
+    let writer = match case {
+        BodyCase::IncrementalWriterHome(writer) => Some(writer),
+        _ => None,
+    };
+    let writer_home = writer.is_some();
+    let stale_writer = writer == Some(incremental_home::Writer::Reopened);
+    let incremental_sg_home = case == BodyCase::CommonIncrementalHome(true);
+    let incremental_home = writer_home || matches!(case, BodyCase::CommonIncrementalHome(_));
+    let worker_home = match case {
+        BodyCase::IncrementalHomeUnload(scenario) => Some(scenario),
+        _ => None,
+    };
+    let recovered_writer = worker_home == Some(IncrementalHome::RecoveredWriter);
+    use incremental_home::Vcr;
+    let periodic_sg = matches!(case, BodyCase::PeriodicSgFull(_));
+    let final_vcr = match case {
+        BodyCase::PeriodicSgFull(vcr) => vcr,
+        _ => Vcr::Valid,
+    };
+    let case = if periodic_sg {
+        BodyCase::CommonDpFull
+    } else if incremental_home || home_fault.is_some() || worker_home.is_some() {
+        BodyCase::CommonHot
+    } else {
+        case
+    };
+    let missing_vcr = case == BodyCase::PeriodicWithoutVcr;
+    let forced_readback = missing_vcr || case == BodyCase::ForcedReadbackFault;
+    let case = if forced_readback {
+        BodyCase::Deferred
+    } else {
+        case
+    };
     let unsealed_release = case == BodyCase::ReleaseScope;
     let case = if unsealed_release {
         BodyCase::DpOnlyFull
@@ -4067,26 +4422,54 @@ async fn run_body_execution(case: BodyCase) {
         case
     };
     // Reuse the exact physical/FDB scenario with only SG observations.
-    let sg_epoch = matches!(
-        case,
-        BodyCase::MixedWrite(30 | 31 | 32)
-            | BodyCase::SharedDeferredFault(8)
-            | BodyCase::PagedSharedAfterIpDebtSg
-    );
+    let sg_joint = matches!(case, BodyCase::HomeReturn(home) if home.sg_joint());
+    let sg_home = sg_joint
+        || matches!(
+            case,
+            BodyCase::HomeReturn(
+                crate::daemon::drive::HomeReturnCase::SgSibling
+                    | crate::daemon::drive::HomeReturnCase::SgIpHiddenTail
+                    | crate::daemon::drive::HomeReturnCase::SgIpChangedVcr
+                    | crate::daemon::drive::HomeReturnCase::SgRevalidated
+                    | crate::daemon::drive::HomeReturnCase::SgLostAdmissionReply
+                    | crate::daemon::drive::HomeReturnCase::SgAdmissionTailConflict
+                    | crate::daemon::drive::HomeReturnCase::SgRegistrationChanged
+            )
+        );
+    let sg_epoch = recovered_writer
+        || periodic_sg
+        || writer_home
+        || sg_home
+        || matches!(
+            case,
+            BodyCase::MixedWrite(30 | 31 | 32)
+                | BodyCase::SharedDeferredFault(8)
+                | BodyCase::PagedSharedAfterIpDebtSg
+        );
     let mixed_metadata = matches!(case, BodyCase::MixedWrite(32..=34));
-    let shared_group = matches!(
-        case,
-        BodyCase::PagedSharedFault
-            | BodyCase::HomeReturn(_)
-            | BodyCase::PagedSharedRange
-            | BodyCase::PagedSharedIpCatchupFault
-            | BodyCase::PagedSharedAfterIpDebt
-            | BodyCase::PagedSharedAfterIpDebtSg
-            | BodyCase::PagedSharedRecoveryAfterIpDebt
-            | BodyCase::PagedSharedTypedRecovery
-            | BodyCase::PagedSharedRangeRecovery
-            | BodyCase::PagedSharedPending
-    );
+    let direct_home = sg_home
+        || matches!(
+            case,
+            BodyCase::HomeReturn(
+                crate::daemon::drive::HomeReturnCase::Direct
+                    | crate::daemon::drive::HomeReturnCase::Moved
+                    | crate::daemon::drive::HomeReturnCase::SealedDp
+            )
+        );
+    let shared_group = !direct_home
+        && matches!(
+            case,
+            BodyCase::PagedSharedFault
+                | BodyCase::HomeReturn(_)
+                | BodyCase::PagedSharedRange
+                | BodyCase::PagedSharedIpCatchupFault
+                | BodyCase::PagedSharedAfterIpDebt
+                | BodyCase::PagedSharedAfterIpDebtSg
+                | BodyCase::PagedSharedRecoveryAfterIpDebt
+                | BodyCase::PagedSharedTypedRecovery
+                | BodyCase::PagedSharedRangeRecovery
+                | BodyCase::PagedSharedPending
+        );
     let prior_ip_debt = matches!(
         case,
         BodyCase::PagedSharedAfterIpDebt
@@ -4108,6 +4491,13 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PagedAutomatic(scenario) => Some(scenario),
         _ => None,
     };
+    let cold_ip = matches!(case, BodyCase::PagedIpCold);
+    let direct_ip = cold_ip
+        || matches!(
+            case,
+            BodyCase::PagedIpDirect
+                | BodyCase::PagedIpReadback(IpFault::DataMutation | IpFault::MoveBeforeSettlement)
+        );
     let bad_layout = matches!(case, BodyCase::PagedIpLayoutConflict);
     let bad_ip = bad_layout || matches!(case, BodyCase::PagedIpConflict);
     let ip_fault = match case {
@@ -4119,7 +4509,18 @@ async fn run_body_execution(case: BodyCase) {
         .unwrap_or((false, IpOutcome::WithHints));
     let stale_ip_seal = matches!(case, BodyCase::PagedIpStaleSeal) || recover_ip;
     let case = match case {
+        BodyCase::HomeReturn(crate::daemon::drive::HomeReturnCase::SealedDp) => {
+            BodyCase::PagedWorkerCohort(true, true, true, false, 0, false, false)
+        }
+        BodyCase::HomeReturn(_) if sg_joint => {
+            BodyCase::PagedWorkerCohort(true, true, false, false, 0, false, false)
+        }
+        BodyCase::HomeReturn(_) if direct_home => {
+            BodyCase::PagedWorkerCohort(true, false, false, false, 0, false, false)
+        }
         BodyCase::PagedIpReadback(_)
+        | BodyCase::PagedIpDirect
+        | BodyCase::PagedIpCold
         | BodyCase::PagedIpStaleSeal
         | BodyCase::PagedIpConflict
         | BodyCase::PagedIpLayoutConflict => {
@@ -4213,6 +4614,9 @@ async fn run_body_execution(case: BodyCase) {
         if case == BodyCase::Performance
             && (registration_fault != NoFault || lost_publication || hot || partial_abort || group)
         {
+            continue;
+        }
+        if forced_readback && (!hot || group || hot_fault || aged_ip) {
             continue;
         }
         if common && !(group && hot) {
@@ -4310,6 +4714,7 @@ async fn run_body_execution(case: BodyCase) {
         let library = if routing_alternate {
             SimLibrary::with_serials(&serial, vec![drive.clone(), alternate_drive.clone()], 2, 1)
         } else if home.is_some()
+            || worker_home.is_some()
             || matches!(
                 automatic,
                 Some(AutomaticPaged::NativeShort | AutomaticPaged::S3ShortRetry)
@@ -4394,7 +4799,7 @@ async fn run_body_execution(case: BodyCase) {
         } else {
             library.load_into_drive(barcode, 0).unwrap();
         }
-        let device = if matches!(
+        let device = if recovered_writer || matches!(
             case,
             BodyCase::WorkerSingleton(_)
                 | BodyCase::PagedWorkerCohort(..)
@@ -4416,7 +4821,11 @@ async fn run_body_execution(case: BodyCase) {
             library.drive(0)
         };
         let device = if sg_epoch {
-            device.fixture_sg_epoch()
+            let mut drive = device.fixture_sg_epoch();
+            if final_vcr == Vcr::Changed {
+                incremental_home::change_vcr_after_vci(&mut drive, library.clone(), barcode);
+            }
+            drive
         } else {
             device
         };
@@ -4488,6 +4897,18 @@ async fn run_body_execution(case: BodyCase) {
         };
         let mut reservation = owner.claim.reservation();
         fence(&device, reservation).unwrap();
+        // This fixture seeds the original drive owner directly. Include its
+        // confirmed FC port pair for the normal successor fence protocol.
+        let initial_port = (sg_joint || recovered_writer).then(|| {
+            use crate::scsi::reservation::{FcPrNexus, read_fc_registration_evidence};
+            let path = FcPrNexus::try_read(&device).unwrap().unwrap();
+            assert!(
+                read_fc_registration_evidence(&device)
+                    .unwrap()
+                    .confirms(reservation.0, Some(path))
+            );
+            path
+        });
         let mut volume = LtfsVolume::mount(&device).unwrap();
         volume.set_reservation_guard(Some(reservation));
         let base = volume.verified_committed_index_construct().unwrap();
@@ -4568,6 +4989,14 @@ async fn run_body_execution(case: BodyCase) {
         let mut active = routing::encode_active(route);
         active[0] = routing::DRIVE_ROUTE_VERSION;
         tr.set(&routing::active_key(&serial), &active);
+        if let Some(path) = initial_port {
+            tr.set(
+                &crate::managed_catalog::drive_ownership::predecessor_path_key(
+                    namespace, &serial, &drive,
+                ),
+                &serde_json::to_vec(&(owner.claim, path)).unwrap(),
+            );
+        }
         store(
             &tr,
             &owner_key(namespace, &serial, &drive),
@@ -10097,7 +10526,9 @@ async fn run_body_execution(case: BodyCase) {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
-        if group && hot {
+        // The restart case needs the original confirmed FC path through the
+        // incremental checkpoint. Its real successor fences the drive below.
+        if group && hot && !recovered_writer {
             // An actual reset loses PR and position. Only the new claim can
             // recover the original FDB head and proceed with the batch below.
             drop(volume);
@@ -12318,6 +12749,25 @@ async fn run_body_execution(case: BodyCase) {
                             );
                         }
                         if !force {
+                            if direct_ip {
+                                let attested = library.drive(0);
+                                attested.fixture_set_execution_guard(Some((
+                                    owner.claim.round,
+                                    &paged_get_permission as *const _ as usize,
+                                )));
+                                crate::scsi::reservation::verify_holder_without_ua_retry(
+                                    &attested,
+                                    reservation,
+                                )
+                                .unwrap();
+                                if !cold_ip {
+                                    crate::ltfs::volume::read_label_pair(&attested).unwrap();
+                                }
+                                crate::tape::commands::TapeDrive::new(&attested)
+                                    .deferred_locate(1, None)
+                                    .unwrap();
+                                device = attested;
+                            }
                             device.start_timing(std::time::Instant::now());
                             let injection =
                                 ip_fault.map(|fault| fault.inject(&mut device, library.drive(0)));
@@ -12328,6 +12778,7 @@ async fn run_body_execution(case: BodyCase) {
                                 volume_id,
                                 reservation,
                                 &device,
+                                true,
                                 || true,
                             ))
                             .await;
@@ -12373,6 +12824,74 @@ async fn run_body_execution(case: BodyCase) {
                                     1,
                                     "recover the sealed original with just one IP write"
                                 );
+                            } else if direct_ip {
+                                use crate::scsi::cdb;
+                                let locates: Vec<_> = trace
+                                    .iter()
+                                    .filter(|c| c.cdb[0] == cdb::opcode::LOCATE_16)
+                                    .map(|c| c.cdb.as_slice())
+                                    .collect();
+                                let at = locates
+                                    .iter()
+                                    .position(|&c| c == cdb::locate_16(0, 2, true, false))
+                                    .unwrap();
+                                let dp_label = cdb::locate_16(1, 2, true, false);
+                                assert_eq!(
+                                    locates.iter().filter(|&&c| c == dp_label).count(),
+                                    usize::from(cold_ip)
+                                );
+                                assert_eq!(
+                                    locates[at - 1],
+                                    if cold_ip {
+                                        dp_label
+                                    } else {
+                                        cdb::locate_eod_16(1)
+                                    }
+                                );
+                                let mut path: Vec<_> = locates.iter().map(|c| c[3]).collect();
+                                path.dedup();
+                                assert_eq!(path, [1, 0], "no DP return for continuous media");
+                                let end = done.unload_end.expect("IP end valid for home");
+                                let before = device.command_log().len();
+                                assert_eq!(
+                                    end.confirm_unload_position(&device, reservation).unwrap().1,
+                                    dp.len() as u64,
+                                    "the physical IP end is not the DP append frontier"
+                                );
+                                assert_eq!(
+                                    &device.command_log()[before..],
+                                    &[cdb::opcode::READ_POSITION]
+                                );
+                                let end = end.into_dispatch().unwrap();
+                                if cold_ip {
+                                    let drive = crate::tape::commands::TapeDrive::new(&device);
+                                    let pin = end.check_dispatch(&device, reservation).unwrap();
+                                    drive.set_threaded_once(false).unwrap();
+                                    drop(pin);
+                                    drop(end);
+                                    assert_eq!(
+                                        &device.command_log()[before..],
+                                        &[cdb::opcode::READ_POSITION, cdb::opcode::LOAD_UNLOAD]
+                                    );
+                                    drive.set_threaded_once(true).unwrap();
+                                } else {
+                                    // Simulate another initiator moving the head
+                                    // *after* the last software check. Controller
+                                    // arbitration must reject the original UNLOAD.
+                                    let pin = end.check_dispatch(&device, reservation).unwrap();
+                                    let other = library.drive(0);
+                                    let peer = crate::tape::commands::TapeDrive::new(&other);
+                                    peer.deferred_locate(1, None).unwrap();
+                                    let original = crate::tape::commands::TapeDrive::new(&device);
+                                    assert!(original.set_threaded_once(false).is_err());
+                                    drop(pin);
+                                    peer.deferred_position(1, dp.len() as u64).unwrap();
+                                    let other = crate::tape::commands::TapeDrive::new(&other);
+                                    other.deferred_body_barrier().unwrap();
+                                    let log = device.command_log().len();
+                                    assert!(end.check_dispatch(&device, reservation).is_err());
+                                    assert_eq!(device.command_log().len(), log);
+                                }
                             } else if sg && !readback_fault {
                                 // Each old VCI is inspected, updated, and independently read back.
                                 assert_fresh_checkpoint_mam_reads(&trace, &[0, 0, 1, 1]);
@@ -12444,16 +12963,8 @@ async fn run_body_execution(case: BodyCase) {
                                     1
                                 );
                                 let end = done.unload_end.expect("fresh SG DP end");
-                                let start = device.command_log().len();
-                                assert_eq!(
-                                    end.confirm_unload_position(&device, reservation).unwrap(),
-                                    dp.len() as u64,
-                                );
                                 use crate::scsi::cdb::opcode;
-                                assert_eq!(
-                                    &device.command_log()[start..],
-                                    &[opcode::READ_POSITION, opcode::READ_ATTRIBUTE]
-                                );
+                                use crate::scsi::transport::ScsiTransport;
                                 // Another handle moves the tape without changing
                                 // this SG session or the medium's VCR.
                                 let other = library.drive(0);
@@ -12466,19 +12977,22 @@ async fn run_body_execution(case: BodyCase) {
                                     &[opcode::READ_POSITION]
                                 );
                                 drive.deferred_locate(1, None).unwrap();
-                                // Same position and local epoch, changed media elsewhere.
-                                let vcr = library.cartridge(barcode).unwrap().vcr;
-                                assert!(library.with_cartridge_mut(barcode, |tape| tape.vcr += 1));
-                                assert!(matches!(
-                                    end.confirm_unload_position(&device, reservation),
-                                    Err(crate::error::TapeError::ReadIntegrity(
-                                        "归槽前 DP 卷尾 VCR 改变"
-                                    ))
-                                ));
-                                assert!(library.with_cartridge_mut(barcode, |tape| tape.vcr = vcr));
-                                crate::tape::commands::TapeDrive::new(&device)
-                                    .deferred_locate(1, None)
-                                    .unwrap();
+                                let session = device.session_epoch().unwrap();
+                                let start = device.command_log().len();
+                                assert_eq!(
+                                    end.confirm_unload_position(&device, reservation).unwrap(),
+                                    (session + 1, dp.len() as u64),
+                                );
+                                assert_eq!(
+                                    &device.command_log()[start..],
+                                    &[
+                                        opcode::READ_POSITION,
+                                        opcode::SPACE_6,
+                                        opcode::READ_POSITION,
+                                        opcode::READ_ATTRIBUTE,
+                                    ]
+                                );
+                                // SPACE advanced the session. The old proof cannot be reused.
                                 let before = device.command_log().len();
                                 assert!(end.confirm_unload_position(&device, reservation).is_err());
                                 assert_eq!(device.command_log().len(), before);
@@ -15637,6 +16151,9 @@ async fn run_body_execution(case: BodyCase) {
                     vec![PublishOutcome::Applied(1); member_count]
                 );
                 if matches!(case, BodyCase::MixedFrontier | BodyCase::MixedWrite(_)) {
+                    // Keep the mixed recovery matrix off the incremental home
+                    // worker's debug-build stack.
+                    return Box::pin(async {
                     use crate::managed_catalog::shared_records::{
                         PackedSharedRecords, SharedRecordPlan, SharedTail,
                     };
@@ -17131,7 +17648,7 @@ async fn run_body_execution(case: BodyCase) {
                         assert!(c.active_upload_result(&intent.request(), route).await.unwrap().is_some());
                     }
                     std::fs::remove_dir_all(root).unwrap();
-                    return;
+                    }).await;
                 }
                 if case == BodyCase::CommonHot {
                     c.fixture_toggle_deferred_digest_page(&intents[0])
@@ -17440,10 +17957,17 @@ async fn run_body_execution(case: BodyCase) {
                         .await
                         .unwrap();
                 }
+                let mut original_writer = None;
                 let settled = if matches!(case, BodyCase::CommonHot | BodyCase::CommonDpFull) {
                     let before = device.command_log().len();
                     let old_ip = library.cartridge(barcode).unwrap().partitions[0].objects.clone();
-                    let result = Box::pin(c.checkpoint_continuous_deferred_body_policy(
+                    if writer_home || periodic_sg {
+                        device.start_timing(std::time::Instant::now());
+                    }
+                    if final_vcr == Vcr::Missing {
+                        incremental_home::omit_final_vcr(&device);
+                    }
+                    let checkpoint = Box::pin(c.checkpoint_continuous_deferred_body_policy(
                         &next,
                         route,
                         epoch,
@@ -17451,16 +17975,40 @@ async fn run_body_execution(case: BodyCase) {
                         &mut volume,
                         true,
                     ))
-                    .await
-                    .unwrap()
-                    .0;
-                    assert!(
-                        !device.command_log()[before..].contains(&crate::scsi::cdb::opcode::READ_6)
-                    );
-                    assert_eq!(result.incremental, case == BodyCase::CommonHot);
-                    assert_eq!(library.cartridge(barcode).unwrap().partitions[0].objects, old_ip);
-                    drop(volume);
-                    result
+                    .await;
+                    if writer_home || periodic_sg {
+                        incremental_home::assert_periodic_end(&device.finish_timing(), final_vcr);
+                    }
+                    if final_vcr != Vcr::Valid {
+                        assert!(matches!(checkpoint, Err(crate::error::TapeError::ReadIntegrity(_))));
+                        assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), base.into());
+                        for member in intents.iter().chain(std::iter::once(&next)) {
+                            assert!(c.active_file_attempt(&member.request(), route).await.unwrap().is_some());
+                        }
+                        drop(volume);
+                        let before_recovery = device.command_log().len();
+                        let recovered = Box::pin(c.checkpoint_published_deferred_body(
+                            &next, route, epoch, reservation, &device,
+                        )).await.unwrap();
+                        assert_eq!(recovered.generation, base.generation + 1);
+                        assert!(!recovered.incremental);
+                        assert!(!device.command_log()[before_recovery..].contains(&crate::scsi::cdb::opcode::WRITE_6));
+                        assert_eq!(library.cartridge(barcode).unwrap().partitions[0].objects, old_ip);
+                        recovered
+                    } else {
+                        let (result, witness) = checkpoint.unwrap();
+                        assert!(
+                            !device.command_log()[before..].contains(&crate::scsi::cdb::opcode::READ_6)
+                        );
+                        assert_eq!(result.incremental, case == BodyCase::CommonHot);
+                        assert_eq!(library.cartridge(barcode).unwrap().partitions[0].objects, old_ip);
+                        if writer_home {
+                            original_writer = Some(Box::new(volume.into_clean_deferred_session(witness.unwrap()).unwrap()));
+                        } else {
+                            drop(volume);
+                        }
+                        result
+                    }
                 } else {
                     drop(volume);
                     library.power_cut();
@@ -17562,6 +18110,9 @@ async fn run_body_execution(case: BodyCase) {
                         c.publish_deferred_group(leader).await.unwrap(),
                         vec![PublishOutcome::AlreadyApplied(1); count],
                     );
+                    // Replaying a checkpoint performs a real recovery mount.
+                    // Keep that invalidation in the separate stale-writer case.
+                    if recovered_writer || (writer_home && !stale_writer) { continue; }
                     assert_eq!(
                         Box::pin(c.checkpoint_published_deferred_body(
                             leader,
@@ -17585,15 +18136,116 @@ async fn run_body_execution(case: BodyCase) {
                         .unwrap()
                         .is_none()
                 );
-                if case == BodyCase::CommonHot {
+                if let Some(scenario) = worker_home {
+                    assert_eq!(
+                        active_volume::deferred_ip_debt_at(&c.db.create_trx().unwrap(), volume_id).await.unwrap(),
+                        Some(settled),
+                    );
+                    Box::pin(crate::daemon::drive::fixture_incremental_gap(
+                        crate::daemon::executor::DeviceCatalog {
+                            catalog: std::sync::Arc::new(c.clone()), serial:serial.clone(),route,storage:Default::default(),
+                        },
+                        owner.clone(),epoch,pool.id,barcode,
+                        crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
+                        &library, scenario,
+                    )).await;
+                    if recovered_writer {
+                        let head = c.observed_active_volume_index(&serial, volume_id).await.unwrap();
+                        assert!(!head.incremental);
+                        assert_eq!(head.generation, settled.generation + 1);
+                        let tr = c.db.create_trx().unwrap();
+                        assert!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap().is_none());
+                        volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, head).await.unwrap();
+                        for intent in intents.iter().chain(std::iter::once(&next)) {
+                            let path = intent.ltfs_path().unwrap();
+                            let Some(ResolvedPath::File { id, head, copy, .. }) =
+                                file(&c, &serial, route, pool.id, &path).await
+                            else {
+                                panic!("归槽后未找到原文件 {path}");
+                            };
+                            assert_eq!((id, head.version), (intent.file_id, 1));
+                            assert_eq!(copy.content_digest, intent.expected_digest);
+                            assert_eq!(
+                                c.active_upload_result(&intent.request(), route).await.unwrap(),
+                                Some(PublishOutcome::AlreadyApplied(1)),
+                            );
+                        }
+                    }
+                    std::fs::remove_dir_all(root).unwrap();
+                    return;
+                }
+                let home_fixture = incremental_home::Fixture {
+                    catalog:&c, serial:&serial, route, epoch, reservation, library:&library, barcode, settled,
+                };
+                if writer_home {
+                    assert!(library.with_cartridge_mut(barcode, |cart| {
+                        cart.mam.insert((0, 0x0007), (0, 1u32.to_be_bytes().to_vec()));
+                    }));
+                }
+                if let Some(fault @ (incremental_home::Writer::ChangedVcr | incremental_home::Writer::Moved)) = writer {
+                    Box::pin(incremental_home::reject_changed_writer(home_fixture, &device, original_writer.unwrap(), fault)).await;
+                } else if writer == Some(incremental_home::Writer::Conflict) {
+                    Box::pin(incremental_home::writer_conflict(home_fixture, &device, original_writer.unwrap())).await;
+                } else if let Some(fault) = home_fault {
+                    Box::pin(incremental_home::recover_interruption(home_fixture, fault)).await;
+                } else if case == BodyCase::CommonHot {
                     use crate::scsi::cdb::opcode;
-                    device.start_timing(std::time::Instant::now());
-                    let full = Box::pin(c.checkpoint_deferred_ip_maintenance(
-                        &serial, route, epoch, volume_id, reservation, &device,
-                    )).await.unwrap().unwrap();
+                    if incremental_home && !incremental_sg_home && !writer_home {
+                        Box::pin(incremental_home::check_preflight(home_fixture, &device)).await;
+                    }
+                    let simulated_sg;
+                    let drive = if incremental_sg_home {
+                        simulated_sg = library.drive(0).fixture_sg_epoch();
+                        simulated_sg.fixture_set_execution_guard(Some((101, 42)));
+                        &simulated_sg
+                    } else {
+                        &device
+                    };
+                    if let Some(session) = &original_writer {
+                        assert_eq!(session.matches_deferred_device(drive,reservation), !stale_writer);
+                    }
+                    drive.start_timing(std::time::Instant::now());
+                    let full = if incremental_home {
+                        let completed = Box::pin(c.checkpoint_ip_for_unload_in_session(
+                            &serial, route, epoch, volume_id, reservation, drive, true, original_writer, || true,
+                        )).await.unwrap().unwrap();
+                        if incremental_sg_home || writer_home {
+                            let end = completed.unload_end.expect("SG 需保留原带位并再次实际查找 EOD");
+                            let dp = library.cartridge(barcode).unwrap().partitions[1].objects.len() as u64;
+                            let pos = drive.command_log().len();
+                            let session = crate::scsi::transport::ScsiTransport::session_epoch(drive).unwrap();
+                            assert_eq!(end.confirm_unload_position(drive, reservation).unwrap(), (session + 1, dp));
+                            use crate::scsi::cdb::opcode;
+                            assert_eq!(&drive.command_log()[pos..], &[opcode::SPACE_6, opcode::READ_POSITION]);
+                            assert!(end.into_dispatch().is_none(), "SG 无跨句柄退带证明");
+                        } else {
+                            incremental_home::verify_return_end(
+                                completed.unload_end.expect("A1 结清后应保留受保护的实际 DP 末端"),
+                                drive, reservation, &library, barcode,
+                            );
+                        }
+                        completed.index
+                    } else {
+                        Box::pin(c.checkpoint_deferred_ip_maintenance(
+                            &serial, route, epoch, volume_id, reservation, drive,
+                        )).await.unwrap().unwrap()
+                    };
                     assert_eq!(full.generation, settled.generation + 1);
                     assert!(!full.incremental);
-                    let trace = device.finish_timing();
+                    let trace = drive.finish_timing();
+                    if incremental_home {
+                        if writer_home && !stale_writer {
+                            incremental_home::assert_writer_home(&trace);
+                        } else if incremental_sg_home || stale_writer {
+                            incremental_home::assert_old_ip_read(&trace, true);
+                        } else {
+                            incremental_home::assert_retained_home(&trace);
+                        }
+                        incremental_home::assert_new_pair(&trace);
+                        let tr = c.db.create_trx().unwrap();
+                        assert!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap().is_none());
+                        assert_eq!(c.observed_active_volume_index(&serial, volume_id).await.unwrap(), full);
+                    }
                     let mut partition = None;
                     let mut writes = [None; 2];
                     let mut reads = [Vec::new(), Vec::new()];
@@ -18399,6 +19051,85 @@ async fn run_body_execution(case: BodyCase) {
             let session = volume.into_deferred_session().unwrap();
             let before = device.command_log().len();
             let mut volume = session.resume(&device, reservation).unwrap();
+            if forced_readback {
+                use crate::scsi::cdb::opcode;
+                use crate::scsi::onboarding_test_fixture::{Fault, FaultAction};
+                if missing_vcr {
+                    // A four-byte empty attribute list omits the post-barrier VCR
+                    // without changing the medium or invalidating the live session.
+                    device.inject(Fault {
+                        opcode: opcode::READ_ATTRIBUTE,
+                        action: FaultAction::GoodShort(4),
+                        after: 0,
+                        remaining: 1,
+                    });
+                }
+                device.inject(Fault {
+                    opcode: opcode::READ_6,
+                    after: 0,
+                    remaining: 1,
+                    action: FaultAction::CheckCondition {
+                        sense_key: 3,
+                        asc: 0x11,
+                        ascq: 0,
+                    },
+                });
+                let result = Box::pin(c.checkpoint_continuous_deferred_body_with_admission(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &mut volume,
+                    if missing_vcr {
+                        crate::managed_catalog::DeferredCheckpointGoal::Periodic { dp_only: true }
+                    } else {
+                        crate::managed_catalog::DeferredCheckpointGoal::Unload
+                    },
+                    || true,
+                ))
+                .await;
+                assert!(
+                    result.is_err(),
+                    "missing or invalid VCR must require physical verification"
+                );
+                let trace = device.command_log();
+                let issued = &trace[before..];
+                assert!(issued.contains(&opcode::READ_6));
+                assert_eq!(
+                    issued
+                        .iter()
+                        .filter(|&&op| op == opcode::WRITE_ATTRIBUTE)
+                        .count(),
+                    if missing_vcr { 0 } else { 2 }
+                );
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    base.into()
+                );
+                assert_eq!(c.fixture_confirmed_unload(volume_id).await, None);
+                drop(volume);
+                let settled = Box::pin(c.checkpoint_published_deferred_body(
+                    &intent,
+                    route,
+                    epoch,
+                    reservation,
+                    &device,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(settled.generation, base.generation + 1);
+                assert!(!device.command_log()[trace.len()..].contains(&opcode::WRITE_6));
+                assert_eq!(
+                    c.observed_active_volume_index(&serial, volume_id)
+                        .await
+                        .unwrap(),
+                    settled
+                );
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
             if hot_fault {
                 device.inject(crate::scsi::onboarding_test_fixture::Fault {
                     opcode: crate::scsi::cdb::opcode::WRITE_ATTRIBUTE,
@@ -21166,4 +21897,128 @@ impl std::io::Write for PerfDigest {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "隔离 FDB，归槽先于周期下刷，只更新一轮 VCI"]
+fn paged_home_return_before_idle_commits_one_attribute_pair() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::BeforeIdle,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，联合提交的实读失败不得提前登记结清"]
+fn forced_home_readback_failure_recovers_original_pair_without_rewrite() {
+    run_body_fixture(BodyCase::ForcedReadbackFault);
+}
+
+#[test]
+#[ignore = "隔离 FDB，周期 DP 缺少有效 VCR 时必须核验实际介质"]
+fn dp_only_checkpoint_without_vcr_requires_physical_verification() {
+    run_body_fixture(BodyCase::PeriodicWithoutVcr);
+}
+
+#[test]
+#[ignore = "隔离 FDB，监听唤醒后搬带一次，原任务确认空驱和到槽"]
+fn paged_home_return_confirms_arrival_after_wake() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::Arrived,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，已结清的写卷归槽不重写任何索引、文件标记或属性"]
+fn paged_home_return_settled_writer_moves_once_without_writes() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SettledWriter,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，写卷已结清但同代追加卷尾与实物冲突，保留原归槽任务"]
+fn paged_home_return_settled_writer_rejects_conflicting_tail() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SettledWriterTailConflict,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 固定分页归槽联合提交只跨区两次"]
+fn paged_joint_home_verifies_ip_then_dp_once_before_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgBeforeIdle,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 联合归槽单组也必须在属性更新后实读两区"]
+fn paged_joint_home_single_group_verifies_both_indexes() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointSingle,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 联合归槽实读 DP 失败保留原卷头，禁止退带"]
+fn paged_joint_home_read_failure_keeps_original_head() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointReadFault,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 结清后失权禁止原节点退带，后继核验原计划并归槽"]
+fn paged_joint_home_lost_authority_stops_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointHandoff,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 联合归槽 DP 卷标不一致禁止确认与退带"]
+fn paged_joint_home_mismatched_dp_label_stops_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointLabelConflict,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 按版本 GET 后不复用原写会话的归槽证明"]
+fn paged_joint_home_after_get_keeps_separate_checks() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgHomeAfterGet,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 联合归槽介质读错仅隔离故障卷，接管不解禁"]
+fn paged_joint_home_medium_error_preserves_volume_isolation() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointMediumError,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 联合归槽读取被拒后，接管核验原计划，不重写索引或 MAM"]
+fn paged_joint_home_refusal_recovers_original_pair_and_unloads_once() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointRefused,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 退带后未登记回执即取消，接管只观察原命令，归槽一次且不签发成功凭证"]
+fn paged_joint_home_cancelled_before_receipt_observes_original_unload() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointCancelled,
+    ));
+}
+
+#[test]
+#[ignore = "隔离 FDB，模拟 SG 退带回执已登记后失权，接管保留原回执且仅搬带一次"]
+fn paged_joint_home_confirmed_before_takeover_keeps_original_receipt() {
+    run_body_fixture(BodyCase::HomeReturn(
+        crate::daemon::drive::HomeReturnCase::SgJointConfirmed,
+    ));
 }

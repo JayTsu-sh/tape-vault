@@ -288,7 +288,7 @@ async fn writer_for_ip_at(
 
 /// Point proof of the unchanged active prefix and original writer. Each
 /// member is authenticated in its own bounded original-group transaction.
-async fn active_at(
+pub(in super::super) async fn active_at(
     tr: &Transaction,
     prefix: &PagedPrefixProof,
     route: ActiveLibraryRoute,
@@ -549,6 +549,20 @@ fn verify_checkpoint_group(
 }
 
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn fixture_joint_plan(
+        &self,
+        member: &ActiveFileIntent,
+    ) -> DeferredCheckpointDescription {
+        let tr = self.db.create_trx().unwrap();
+        let (prefix, _) = paged::checkpoint_prefix_for_member_at(&tr, member)
+            .await
+            .unwrap();
+        let issued = issued_at(&tr, &prefix).await.unwrap().unwrap();
+        assert!(issued.plan.updates_ip());
+        issued.plan
+    }
+
     /// Read the exact archived heterogeneous prefix under the retained
     /// strict lane before authorizing same-generation IP catch-up.
     pub(in super::super) async fn verify_paged_shared_prefix_for_ip<'a>(
@@ -1118,10 +1132,14 @@ impl ManagedCatalog {
         // body evidence only when the current lane proves every command
         // transition. This applies to ordinary qualified SG lanes too;
         // unsupported ordinary lanes keep the independent recovery path.
-        let fresh_dp = recorded.is_none()
-            && dp_only
-            && crate::scsi::transport::shared_medium_evidence(device).is_ok();
-        let strict = (prefix.has_shared || fresh_dp)
+        let strict_lane = can_reuse_checkpoint_lane(
+            device,
+            recorded.is_none(),
+            dp_only,
+            retained.pending.is_some(),
+        );
+        let fresh_dp = strict_lane && dp_only;
+        let strict = (prefix.has_shared || strict_lane)
             .then(|| SharedCheckpointTransport::new(device))
             .transpose()?;
         let device: &dyn ScsiTransport = strict
@@ -1130,7 +1148,7 @@ impl ManagedCatalog {
         let (handle, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
         let session = take_retained_paged_session(
             &mut retained.pending,
-            fresh_dp,
+            strict_lane,
             prefix,
             device,
             reservation,
@@ -1305,19 +1323,31 @@ impl ManagedCatalog {
             if volume.original_checkpoint_issue_fingerprint(&prepared, epoch)? != fingerprint {
                 return Err(TapeError::ReadIntegrity("分页原封存发令通道改变"));
             }
-            if !admit() {
+            let admitted = self
+                .checkpoint_turn_at(
+                    &tr,
+                    &leader.library_serial,
+                    route,
+                    leader.volume_id,
+                    epoch,
+                    dp_only,
+                )
+                .await
+                .map_err(catalog)?
+                && admit();
+            let sealed = if admitted {
+                tr.set(&key_for(leader), &issued.raw);
+                tr.set(&issue_key(leader), &issued.issue);
+                Self::commit_checkpoint_seal(tr).await.map_err(catalog)?
+            } else {
+                false
+            };
+            if !sealed {
                 if hot {
                     retained.pending = save_retained_paged_session(volume, usage);
                 }
                 return Ok(None);
             }
-            tr.set(&key_for(leader), &issued.raw);
-            tr.set(&issue_key(leader), &issued.issue);
-            tr.commit()
-                .await
-                .map_err(foundationdb::FdbError::from)
-                .map_err(CatalogError::from)
-                .map_err(catalog)?;
             {
                 let tr = self.scalable_tr()?;
                 if active_at(&tr, prefix, route, epoch, reservation)
@@ -1345,6 +1375,10 @@ impl ManagedCatalog {
                 volume.commit_fresh_dp_checkpoint(&sealed, &mut retained.read_label, || {
                     transport.check()
                 })?
+            } else if retained.original_home_writer
+                && self.fresh_sg_home_pair(device, prefix, hot, dp_only)
+            {
+                volume.commit_paged_home_pair(&sealed, retained)?
             } else {
                 volume.commit_sealed_deferred_checkpoint(&sealed)?
             };

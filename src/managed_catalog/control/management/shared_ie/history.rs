@@ -89,6 +89,32 @@ impl ManagedCatalog {
         map
     }
 
+    pub(crate) async fn fixture_home_reservation(
+        &self,
+        ns: Uuid,
+        serial: &str,
+        plan: &MovePlan,
+        occupant: Option<&str>,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        if tr
+            .get(&barcode_key(serial, &plan.barcode), false)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            record_first_intake(&tr, ns, serial, None, Uuid::new_v4(), plan)
+                .await
+                .unwrap();
+        }
+        let key = home_key(serial, plan.destination.address);
+        match occupant {
+            Some(barcode) => write(&tr, &key, &barcode).unwrap(),
+            None => tr.clear(&key),
+        }
+        tr.commit().await.unwrap();
+    }
+
     pub(crate) async fn drive_home_fault_fixture(&self, serial: &str, fault: Option<&str>) {
         let tr = self.db.create_trx().unwrap();
         let barcode = "T001L8";

@@ -31,6 +31,11 @@ def tail():
     return [cmd(6, UNLOAD), cmd(8, bytes.fromhex("a5000000000103ef00000000"),device="robot")]
 
 
+def periodic_commit():
+    raw = [LEADING_MARK, bytes.fromhex("0a0000004000"), TRAILING_MARK, SYNC, VCR, *WRITE_VCI, *VCI]
+    return [cmd(-10+i, c, "dp") for i, c in enumerate(raw)]
+
+
 def polled_unload(writer_epoch=None):
     trace = events()
     for event, phase in zip(trace[2:5], ("unloading", "unloading", "moving")):
@@ -66,6 +71,24 @@ def full_pair():
 
 
 class ReturnTiming(unittest.TestCase):
+    def test_return_counts_include_pr_and_probes_but_exclude_periodic_work(self):
+        probe = dict(cmd(2, report.DRIVE_INQUIRIES[0], "ip"), source="bg")
+        rows = periodic_commit() + [
+                cmd(-1, locate(0), "dp"), dict(probe, phase="dp", offset_s="-.5"),
+                cmd(1, locate(1, 2), "ip"), probe, dict(probe, device="HH8"),
+                cmd(2, FULL_STATUS, "ip"), cmd(3, locate(1, 4), "ip"),
+                cmd(4, locate(0, 2), "ip"), cmd(5, locate(1, 2), "ip"),
+                tail()[0], dict(probe, device="robot", phase="unload", offset_s="7"), tail()[1]]
+        result = report.measure("B-write", events(), rows)
+        self.assertEqual(result["periodic"]["index_writes"], 1)
+        self.assertEqual(result["forced"]["index_writes"], 0)
+        self.assertEqual(result["return_commands"], {
+            "TD8": {"fg": 6, "bg": 1}, "HH8": {"fg": 0, "bg": 1}, "robot": {"fg": 1, "bg": 1},
+        })
+        self.assertEqual(result["forced"]["observed_partition_changes"], 2)
+        self.assertIsNone(result["cpu_s"])
+        self.assertIsNone(result["fdb_s"])
+
     def test_clean_role_has_no_attribute_writes_and_counts_client_only_once(self):
         for role in ["B-read", "B-write"]:
             row = report.measure(role, events(), tail())
@@ -234,8 +257,8 @@ class ReturnTiming(unittest.TestCase):
         for key in ('A1', 'A2', 'A3'):
             dp, ip = full_pair()
             work = ip if key == "A2" else dp + ip
-            commit = [LEADING_MARK, bytes.fromhex("0a0000004000"), TRAILING_MARK, SYNC, VCR, *WRITE_VCI, *VCI]
-            rows = [cmd(-10+i, c, "dp") for i, c in enumerate(commit)] + work + tail()
+            commit = periodic_commit()
+            rows = commit + work + tail()
             if key != "A2":
                 wrong = [dict(r) for r in rows]
                 i = len(commit) + 1
@@ -290,6 +313,14 @@ class ReturnTiming(unittest.TestCase):
         for first in (dp, [POSITION, *dp], dp[1:]):
             raw = admission + first + prepare + commit + pair + finish
             self.assertEqual(measure(raw)["index_writes"], 1)
+            current = measure(raw[:-1] + [FULL_STATUS, report.SPACE_EOD, FULL_STATUS, POSITION, VCR])
+            self.assertTrue(current["final_dp_eod_recheck"])
+            self.assertEqual(current["eod_space_s"], .02)
+            self.assertFalse(measure(raw)["final_dp_eod_recheck"])
+        for bad in ([report.SPACE_EOD, VCR], [POSITION, VCR], [VCR, report.SPACE_EOD, POSITION],
+                    [report.SPACE_EOD, POSITION, VCR, POSITION]):
+            with self.subTest(checks=bad), self.assertRaises(ValueError):
+                measure(raw[:-1] + bad)
         for first in (dp[2:], [POSITION, dp[0], *dp[2:]], [POSITION, *dp[1:]]):
             with self.subTest(first=first), self.assertRaises(ValueError):
                 measure(admission + first + prepare + commit + pair + finish)
@@ -488,6 +519,33 @@ class ReturnTiming(unittest.TestCase):
         self.assertIsNone(exit_leg(via_ip))
         self.assertIsNone(exit_leg(anchor + via_ip[:-1]))
         self.assertIsNone(exit_leg(anchor + [VCR, POSITION, SYNC, VCR]))
+
+    def test_a3_reports_final_dp_recheck_only_after_original_position_and_before_vcr(self):
+        dp, ip = full_pair()
+        space = bytes.fromhex("110300000000")
+        anchor = [locate(1), POSITION, VCR]
+        current = [POSITION, FULL_STATUS, space, FULL_STATUS, POSITION, FULL_STATUS, VCR]
+
+        def measure(checks, start=anchor, role="A3"):
+            rows = [cmd(5.5+i/32, c, "ip", ms="31.25") for i, c in enumerate(start + checks)]
+            return report.measure(role, events(), dp + ip + rows + tail())["forced"]
+
+        checked = measure(current)
+        self.assertTrue(checked["final_dp_eod_recheck"])
+        self.assertEqual(checked["joint"]["dp_exit"], {"unload_partition": 1, "until_unloaded_s": .75})
+        self.assertEqual(checked["joint"]["after_vci"]["eod_space_s"], .03125)
+        self.assertFalse(measure([POSITION, VCR])["final_dp_eod_recheck"])
+        with self.assertRaises(ValueError):
+            measure(current, role="A1")
+        for start in ([], [locate(0), POSITION, VCR], anchor[:-1], [locate(1), VCR]):
+            with self.subTest(start=start), self.assertRaises(ValueError):
+                measure(current, start)
+        for wrong in (current[1:], current[:-1], [POSITION, space, VCR], [space, POSITION, POSITION, VCR],
+                      [POSITION, POSITION, VCR], [VCR, POSITION], [POSITION], [POSITION, VCR, POSITION],
+                      [POSITION, VCR, space, POSITION], [POSITION, space, space, POSITION, VCR],
+                      [space, *current], [POSITION, space, POSITION, VCR, TEST_READY]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                measure(wrong)
 
     def test_writer_rechecks_listed_vcr_only_after_direct_samples_on_two_crossings(self):
         listed = bytes.fromhex("8c000000000000000007000002000000")

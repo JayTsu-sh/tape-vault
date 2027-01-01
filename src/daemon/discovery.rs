@@ -2552,6 +2552,19 @@ struct RecordingTransport {
     log: Arc<Mutex<SimTopologyState>>,
 }
 
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) fn fixture_recording_transport(
+    inner: Box<dyn ScsiTransport + Send>,
+) -> Box<dyn ScsiTransport + Send> {
+    Box::new(RecordingTransport {
+        node_id: 1,
+        device_path: inner.identity().to_owned(),
+        inner,
+        target_wwpn: None,
+        log: Default::default(),
+    })
+}
+
 #[cfg(any(test, feature = "onboarding-test-fixtures"))]
 impl ScsiTransport for RecordingTransport {
     #[cfg(feature = "fdb")]
@@ -2584,6 +2597,19 @@ impl ScsiTransport for RecordingTransport {
 
     fn session_epoch(&self) -> Option<u64> {
         self.inner.session_epoch()
+    }
+
+    #[cfg(feature = "fdb")]
+    fn retained_home_read(&self) -> Result<Option<crate::scsi::transport::RetainedHomeRead>> {
+        self.inner.retained_home_read()
+    }
+
+    fn retained_partition_record(
+        &self,
+        partition: u8,
+        block: u64,
+    ) -> Result<Option<crate::scsi::transport::RetainedPartitionRecord>> {
+        self.inner.retained_partition_record(partition, block)
     }
 
     fn medium_change_token(&self) -> Option<[u8; 32]> {

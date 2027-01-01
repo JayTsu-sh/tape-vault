@@ -1069,18 +1069,28 @@ impl ManagedCatalog {
             {
                 return Err(tape(corrupt()));
             }
-            if !admit() {
+            if !self
+                .checkpoint_turn_at(
+                    &tr,
+                    &first.library_serial,
+                    route,
+                    first.volume_id,
+                    epoch,
+                    !force_ip,
+                )
+                .await
+                .map_err(tape)?
+                || !admit()
+            {
                 return Ok(None);
             }
             guard.check()?;
             tr.set(&original.phase_key(b"mixed-envelope/"), &envelope);
             tr.set(&original.phase_key(b"mixed-plan/"), &raw);
             tr.set(&original.phase_key(b"mixed-issued/"), &issue);
-            tr.commit()
-                .await
-                .map_err(foundationdb::FdbError::from)
-                .map_err(CatalogError::from)
-                .map_err(tape)?;
+            if !Self::commit_checkpoint_seal(tr).await.map_err(tape)? {
+                return Ok(None);
+            }
             after_issue.await?;
             let tr = self
                 .db

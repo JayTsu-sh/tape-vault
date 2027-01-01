@@ -1464,6 +1464,10 @@ pub(super) fn store(tr: &Transaction, key: &[u8], mut record: Record) -> Result<
         record.recall_mount = None;
         record.identity_wait = false;
     }
+    store_record(tr, key, record)
+}
+
+fn store_record(tr: &Transaction, key: &[u8], record: Record) -> Result<()> {
     let bytes = serde_json::to_vec(&record)
         .map_err(|_| CatalogError::Invalid("驱动器 owner 记录无法编码"))?;
     tr.set(key, &bytes);
@@ -2821,8 +2825,10 @@ impl ManagedCatalog {
                             return Err(CatalogError::OwnerFenced);
                         }
                         if record.identity_wait != paused {
+                            // This changes only the pause bit on the original
+                            // claim and mount. No new loaded owner is admitted.
                             record.identity_wait = paused;
-                            store(&tr, &key, record)?;
+                            store_record(&tr, &key, record)?;
                         }
                         Ok(())
                     }.await,

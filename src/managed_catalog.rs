@@ -75,6 +75,14 @@ pub(crate) use device_claim::DeviceClaim;
 mod drive_ownership;
 mod unload;
 pub(crate) use unload::UnloadEvidence;
+#[cfg(feature = "fdb")]
+pub(crate) use unload::WriterReturnPlan;
+/// Only applies before sealing. A recorded plan always wins on recovery.
+#[cfg(feature = "fdb")]
+pub(crate) enum DeferredCheckpointGoal {
+    Periodic { dp_only: bool },
+    Unload,
+}
 mod volume_write_binding;
 mod write_isolation;
 pub(crate) use control::management::handoff::drive::{
@@ -101,6 +109,8 @@ pub(crate) use drive_ownership::{
     ReadCatalogFence, RecallMount,
 };
 pub(crate) use volume_write_binding::DriveAppendBoundary;
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) use write_isolation::WriteRestrictionScope;
 pub(crate) use write_isolation::{WriteFault, WriteTransferEvidence};
 mod ee_internal;
 mod history;
@@ -668,6 +678,9 @@ enum ScanAction {
 
 #[derive(Clone)]
 pub struct ManagedCatalog {
+    /// Set only on the stack-local handle used to seal one original return.
+    #[cfg(feature = "fdb")]
+    home_checkpoint: Option<std::sync::Arc<(DriveReadOwner, Uuid)>>,
     db: std::sync::Arc<Database>,
 }
 
@@ -678,6 +691,8 @@ impl ManagedCatalog {
         db.set_option(DatabaseOption::TransactionRetryLimit(8))?;
         Ok(Self {
             db: std::sync::Arc::new(db),
+            #[cfg(feature = "fdb")]
+            home_checkpoint: None,
         })
     }
 
