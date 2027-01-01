@@ -204,8 +204,7 @@ pub(super) async fn catch_up(
     );
     let [ip_len, dp_len] = assert_pair(&after, full);
     assert_eq!(writes, [BATCH_RECORD_BYTES, ip_len - BATCH_RECORD_BYTES]);
-    assert_fresh_checkpoint_mam_reads(&trace, &[0, 0, 1, 1]);
-    assert_fresh_ip_dp_readbacks(&trace, full.location.start_block);
+    super::ordinary_home::assert_dp_first(&trace, full, &dp.objects);
     let expected = [ip_len, dp_len].map(|len| [0, BATCH_RECORD_BYTES, len - BATCH_RECORD_BYTES, 0]);
     let readbacks =
         ip_readback::assert_final_full_readback(&trace, full.location.start_block, false);
@@ -300,6 +299,7 @@ async fn unknown_second_write(
             .to_vec()
     };
     let sealed = verify().await;
+    assert_eq!((sealed.len(), sealed[32]), (323, 7));
     device.start_timing(std::time::Instant::now());
     assert!(attempt().await.is_err());
     let recovery = device.finish_timing();

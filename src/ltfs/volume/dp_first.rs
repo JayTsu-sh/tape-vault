@@ -16,11 +16,13 @@ pub(crate) enum FullHeadRead {
     AfterLabel,
     FixedPaged,
     FixedPagedHome,
+    OrdinaryHome,
 }
 
 pub(crate) struct PendingIpRead<'a> {
     lane: &'a SharedCheckpointTransport<'a>,
     key: ReservationKey,
+    access: FullHeadRead,
     early_label: Option<LtfsLabel>,
     hints: [Option<VolumeCoherencyInfo>; 2],
     dp: recovery::PartitionScan,
@@ -29,6 +31,43 @@ pub(crate) struct PendingIpRead<'a> {
 }
 
 impl<'a> LtfsVolume<'a> {
+    // On a cold v7 mount the IP can be either the original Full or the
+    // already written target. Only the actual complete construct decides
+    // which VCI is credible. Never let a generic scan discard a conflict.
+    pub(crate) fn mount_ordinary_ip_copy(
+        device: &'a dyn ScsiTransport,
+        key: ReservationKey,
+        expected_ip: CommittedIndexConstruct,
+        base: CommittedIndexConstruct,
+        sealed_target: Option<CommittedIndexConstruct>,
+    ) -> Result<Self> {
+        Self::guarded_recovery_mount(device, key, |probe| {
+            let data = read_data_label(probe)?;
+            let label = verify_label_pair(read_index_label(probe)?, data)?;
+            let (_, hints) = checked_hints(probe, expected_ip, base, None, sealed_target)?;
+            let ip_generation = hints[0].as_ref().map(|hint| hint.generation);
+            let evidence = MountEvidence::ReadLabel(
+                label,
+                Some(recovery::MountPreflight::CheckedHints(hints)),
+            );
+            let mounted = Self::mount_checking_ip(device, probe, evidence, |_, _, _| Ok(()))?;
+            let actual = mounted
+                .retained_deferred_ip()
+                .ok_or(TapeError::ReadIntegrity("同代追平缺少完整 IP"))?;
+            if mounted.committed_construct != base
+                || (actual != expected_ip && Some(actual) != sealed_target)
+                // Old IP cannot be preceded by a target VCI. A physically
+                // verified target may still have its exact original VCI.
+                || (actual == expected_ip && ip_generation.is_some_and(|generation| generation != actual.generation))
+            {
+                return Err(TapeError::ReadIntegrity(
+                    "同代追平实读索引与原计划或新鲜 VCI 冲突",
+                ));
+            }
+            Ok(mounted)
+        })
+    }
+
     pub(crate) fn prepare_dp_first(
         lane: &'a SharedCheckpointTransport<'a>,
         key: ReservationKey,
@@ -100,6 +139,7 @@ impl<'a> LtfsVolume<'a> {
         Ok(Some(PendingIpRead {
             lane,
             key,
+            access,
             early_label,
             hints,
             dp,
@@ -128,7 +168,6 @@ impl<'a> PendingIpRead<'a> {
     pub(crate) fn commit(
         self,
         recorded: &RecordedDeferredCheckpoint,
-        ordinary_home: bool,
         permit_barrier: impl FnOnce() -> Result<()>,
         permit_overwrite: impl FnOnce() -> Result<()>,
     ) -> Result<(LtfsVolume<'a>, VerifiedDeferredCheckpoint)> {
@@ -159,7 +198,10 @@ impl<'a> PendingIpRead<'a> {
         // record. First use still reads the label before leaving DP. The
         // global lane guards the interval from DP verification to sampling.
         let retained = || {
-            if ordinary_home && medium.is_some() {
+            if self.access == FullHeadRead::FixedPagedHome
+                && !lane.has_sg_session_epoch()
+                && medium.is_some()
+            {
                 lane.retained_partition_record(1, LABEL_BLOCK)
             } else {
                 Ok(None)
@@ -177,7 +219,7 @@ impl<'a> PendingIpRead<'a> {
         };
         require_data_identity(&data, self.description.dp)?;
         if data.blocksize as usize != BATCH_RECORD_BYTES {
-            return Err(TapeError::ReadIntegrity("同代追平 DP 块长与原分页证明不同"));
+            return Err(TapeError::ReadIntegrity("同代追平 DP 块长与原准入不同"));
         }
         let label = verify_label_pair(read_index_label(lane)?, data)?;
         verify_holder_without_ua_retry(lane, key)?;
@@ -220,7 +262,13 @@ impl<'a> PendingIpRead<'a> {
                 key,
                 &xml,
                 Some(lane),
-                dp_revision,
+                match dp_revision {
+                    Some(revision) => FullReadback::Attested(revision),
+                    None if self.access == FullHeadRead::OrdinaryHome => {
+                        FullReadback::OrdinaryHome(self.old_ip)
+                    }
+                    None => FullReadback::Standard,
+                },
                 || lane.check_retained_mount_lane(lane),
             )?
             .ok_or(TapeError::ReadIntegrity("缺少同代追平物理回执"))?;
@@ -234,7 +282,7 @@ fn fresh_hints(
     base: CommittedIndexConstruct,
     direct: Option<[u8; 4]>,
 ) -> Result<Option<(Bytes, [Option<VolumeCoherencyInfo>; 2])>> {
-    let (vcr, hints) = checked_hints(device, old_ip, base, direct)?;
+    let (vcr, hints) = checked_hints(device, old_ip, base, direct, None)?;
     Ok(vcr
         .filter(|_| hints.iter().all(Option::is_some))
         .map(|vcr| (vcr, hints)))
@@ -245,6 +293,7 @@ pub(super) fn checked_hints(
     old_ip: CommittedIndexConstruct,
     base: CommittedIndexConstruct,
     direct: Option<[u8; 4]>,
+    sealed_target: Option<CommittedIndexConstruct>,
 ) -> Result<(Option<Bytes>, [Option<VolumeCoherencyInfo>; 2])> {
     let mam = Mam::with_partition(device, 0);
     let vcr = if let Some(baseline) = direct {
@@ -271,8 +320,8 @@ pub(super) fn checked_hints(
             continue;
         }
         if vci.volume_uuid != base.volume_uuid
-            || vci.generation != expected.generation
-            || vci.block != expected.location.start_block
+            || !(expected.matches_vci(&vci)
+                || (partition == 0 && sealed_target.is_some_and(|target| target.matches_vci(&vci))))
         {
             return Err(TapeError::ReadIntegrity("新鲜 VCI 与 FDB 原索引冲突"));
         }

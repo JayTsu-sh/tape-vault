@@ -103,6 +103,13 @@ pub struct CommittedIndexConstruct {
 }
 
 impl CommittedIndexConstruct {
+    #[cfg(feature = "fdb")]
+    fn matches_vci(&self, vci: &VolumeCoherencyInfo) -> bool {
+        self.volume_uuid == vci.volume_uuid
+            && self.generation == vci.generation
+            && self.location.start_block == vci.block
+    }
+
     fn recovered(candidate: &recovery::IndexCandidate) -> Self {
         Self {
             volume_uuid: candidate.index.volume_uuid,
@@ -136,6 +143,18 @@ pub(crate) struct DeferredIncrementalProof {
 }
 
 impl DeferredCheckpointDescription {
+    #[cfg(feature = "fdb")]
+    pub(crate) fn target_ip(&self) -> CommittedIndexConstruct {
+        CommittedIndexConstruct {
+            location: IndexLocation {
+                partition: super::label::PART_INDEX,
+                start_block: P0_INDEX_BLOCK,
+            },
+            sha256: self.ip_sha256,
+            ..self.dp
+        }
+    }
+
     pub(crate) fn updates_ip(&self) -> bool {
         self.ip_sha256 != [0; 32]
     }
@@ -174,6 +193,7 @@ impl PreparedIpCatchup<'_, '_> {
             Some(self.original),
             None,
             self.transport,
+            false,
         )
     }
 }
@@ -232,6 +252,16 @@ pub(crate) struct PagedCheckpointSession {
     pub(crate) pending: Option<Box<DeferredVolumeSession>>,
     pub(crate) read_label: Option<Box<CheckpointReadLabel>>,
     pub(crate) unload_end: Option<VerifiedUnloadEnd>,
+}
+
+#[cfg(feature = "fdb")]
+enum FullReadback {
+    Standard,
+    IncrementalHome,
+    // The exact old IP VCI may still be present after writing the target
+    // even if the device has not changed its VCR.
+    OrdinaryHome(CommittedIndexConstruct),
+    Attested(crate::scsi::transport::PartitionRevision),
 }
 
 #[cfg(feature = "fdb")]
@@ -2190,7 +2220,7 @@ impl<'a> LtfsVolume<'a> {
             // VCR may become readable after the IP label. A fresh VCI
             // conflict must never degrade to a generic scan hint, on any path.
             let label = read_label_only(probe)?;
-            let (_, hints) = dp_first::checked_hints(probe, expected, head, None)?;
+            let (_, hints) = dp_first::checked_hints(probe, expected, head, None, None)?;
             let evidence = MountEvidence::ReadLabel(
                 label,
                 Some(recovery::MountPreflight::CheckedHints(hints)),
@@ -4652,7 +4682,7 @@ impl<'a> LtfsVolume<'a> {
             sealed.prepared().description(),
             sealed.prepared().reservation(),
             baseline,
-            false,
+            FullReadback::Standard,
         )
     }
 
@@ -4958,7 +4988,11 @@ impl<'a> LtfsVolume<'a> {
                 description,
                 reservation,
                 None,
-                matches!(readback, ContinuousReadback::IncrementalHome { .. }),
+                if matches!(readback, ContinuousReadback::IncrementalHome { .. }) {
+                    FullReadback::IncrementalHome
+                } else {
+                    FullReadback::Standard
+                },
             );
         };
         if verify_home_pair {
@@ -5249,8 +5283,15 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
         original: &DeferredIncrementalProof,
+        require_final_label_pair: bool,
     ) -> Result<VerifiedDeferredCheckpoint> {
-        self.recover_completed_deferred_checkpoint_inner(recorded, Some(original), None, None)
+        self.recover_completed_deferred_checkpoint_inner(
+            recorded,
+            Some(original),
+            None,
+            None,
+            require_final_label_pair,
+        )
     }
 
     /// Lost physical-checkpoint response: verify the recorded original Full
@@ -5260,7 +5301,7 @@ impl<'a> LtfsVolume<'a> {
         &mut self,
         recorded: &crate::managed_catalog::RecordedDeferredCheckpoint,
     ) -> Result<VerifiedDeferredCheckpoint> {
-        self.recover_completed_deferred_checkpoint_inner(recorded, None, None, None)
+        self.recover_completed_deferred_checkpoint_inner(recorded, None, None, None, false)
     }
 
     #[cfg(feature = "fdb")]
@@ -5282,6 +5323,7 @@ impl<'a> LtfsVolume<'a> {
             None,
             Some(original.retained_ip),
             None,
+            true,
         )
     }
 
@@ -5294,6 +5336,7 @@ impl<'a> LtfsVolume<'a> {
         retained_transport: Option<
             &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
         >,
+        require_final_label_pair: bool,
     ) -> Result<VerifiedDeferredCheckpoint> {
         let description = recorded.description();
         let reservation = recorded.reservation();
@@ -5334,6 +5377,23 @@ impl<'a> LtfsVolume<'a> {
         // current guard. Check that exact observation, never a replacement.
         let mut remounted = if retained_transport.is_some() || home_ip.is_some() {
             None
+        } else if let Some(original) = catchup.filter(|_| require_final_label_pair) {
+            // The first mount resolved old vs completed IP. A second mount
+            // cannot substitute the other construct before the first barrier.
+            let actual = self
+                .retained_deferred_ip()
+                .ok_or(TapeError::ReadIntegrity("普通 IP 追平缺少原挂载证明"))?;
+            let current = Self::mount_ordinary_ip_copy(
+                device,
+                reservation,
+                original.retained_ip,
+                description.dp,
+                Some(description.target_ip()),
+            )?;
+            if current.retained_deferred_ip() != Some(actual) {
+                return Err(TapeError::ReadIntegrity("普通 IP 追平复挂载期间实物改变"));
+            }
+            Some(current)
         } else {
             Some(Self::mount_recovery_labels(
                 device,
@@ -5459,7 +5519,7 @@ impl<'a> LtfsVolume<'a> {
                 reservation,
                 &xml,
                 retained_transport,
-                None,
+                FullReadback::Standard,
                 check_lane,
             )? {
                 return Ok(verified);
@@ -5473,8 +5533,15 @@ impl<'a> LtfsVolume<'a> {
         if let Some(observed) = remounted {
             *self = observed;
         }
+        // Recovered ordinary home plans may have sealed before reading
+        // either label. Check both again on the independent final mount.
+        let readback = match (require_final_label_pair, catchup) {
+            (true, Some(original)) => FullReadback::OrdinaryHome(original.retained_ip),
+            (true, None) => FullReadback::IncrementalHome,
+            (false, _) => FullReadback::Standard,
+        };
         let verified =
-            self.verify_full_with_barrier_vcr(description, reservation, None, home_ip.is_some())?;
+            self.verify_full_with_barrier_vcr(description, reservation, None, readback)?;
         check_lane()?;
         Ok(verified)
     }
@@ -5488,7 +5555,7 @@ impl<'a> LtfsVolume<'a> {
         retained_transport: Option<
             &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
         >,
-        dp_revision: Option<crate::scsi::transport::PartitionRevision>,
+        readback: FullReadback,
         check_lane: impl Fn() -> Result<()>,
     ) -> Result<Option<VerifiedDeferredCheckpoint>> {
         check_lane()?;
@@ -5512,7 +5579,7 @@ impl<'a> LtfsVolume<'a> {
                 reservation,
                 xml,
                 transport,
-                dp_revision,
+                readback,
             )?;
             check_lane()?;
             return Ok(Some(verified));
@@ -5530,7 +5597,7 @@ impl<'a> LtfsVolume<'a> {
         reservation: crate::scsi::reservation::ReservationKey,
         xml: &[u8],
         transport: &crate::managed_catalog::shared_records::SharedCheckpointTransport<'_>,
-        dp_revision: Option<crate::scsi::transport::PartitionRevision>,
+        readback: FullReadback,
     ) -> Result<VerifiedDeferredCheckpoint> {
         transport.check_retained_mount_lane(self.device)?;
         let dp = self
@@ -5587,23 +5654,28 @@ impl<'a> LtfsVolume<'a> {
             .filter(|vcr| super::mam::vcr_is_valid(vcr))
         else {
             transport.check_retained_mount_lane(self.device)?;
+            if matches!(readback, FullReadback::OrdinaryHome(_)) {
+                // A DP-first read carries no independent mount. Keep v7
+                // pending for cold recovery with both physical labels.
+                return Err(TapeError::ReadIntegrity("普通 IP 追平写后缺少有效 VCR"));
+            }
             return self.verify_deferred_full_checkpoint_on_media(description, reservation);
         };
         self.last_ip = Some((description.dp.generation, P0_INDEX_BLOCK));
-        if let Some(revision) = &dp_revision {
+        if let FullReadback::Attested(revision) = &readback {
             require_dp_revision(self.device, revision)?;
         }
         let readback_baseline_vcr = self.repair_full_vci_before_readback(
             description,
             reservation,
             Some(vcr.clone()),
-            dp_revision.is_some(),
+            &readback,
         )?;
         transport.check_retained_mount_lane(self.device)?;
         // IP and MAM mutations legitimately change the global token. Only
         // a separately attested DP can retain its pre-overwrite readback.
         let medium = self.device.medium_change_token();
-        let position = if let Some(dp_revision) = dp_revision {
+        let position = if let FullReadback::Attested(dp_revision) = readback {
             self.verify_deferred_index_records(0, &ip, reservation)?;
             self.require_checkpoint_vcr(&vcr)?;
             require_dp_revision(self.device, &dp_revision)?;
@@ -5807,7 +5879,7 @@ impl<'a> LtfsVolume<'a> {
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
     ) -> Result<VerifiedDeferredCheckpoint> {
-        self.verify_full_with_barrier_vcr(description, reservation, None, false)
+        self.verify_full_with_barrier_vcr(description, reservation, None, FullReadback::Standard)
     }
 
     #[cfg(feature = "fdb")]
@@ -5816,7 +5888,7 @@ impl<'a> LtfsVolume<'a> {
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
         baseline: Option<Bytes>,
-        require_home_labels: bool,
+        readback: FullReadback,
     ) -> Result<VerifiedDeferredCheckpoint> {
         if !description.updates_ip() {
             return self.verify_deferred_dp_checkpoint_on_media(description, reservation, baseline);
@@ -5838,8 +5910,21 @@ impl<'a> LtfsVolume<'a> {
             .transpose()?;
         // Both physical constructs are independently recovered under the
         // current guard, not inferred from a successful WRITE or memory view.
-        let mut observed =
-            Self::mount_recovery_labels(self.device, reservation, require_home_labels)?;
+        let require_home_labels = matches!(
+            readback,
+            FullReadback::IncrementalHome | FullReadback::OrdinaryHome(_)
+        );
+        let mut observed = if let FullReadback::OrdinaryHome(old_ip) = readback {
+            Self::mount_ordinary_ip_copy(
+                self.device,
+                reservation,
+                old_ip,
+                description.dp,
+                Some(description.target_ip()),
+            )?
+        } else {
+            Self::mount_recovery_labels(self.device, reservation, require_home_labels)?
+        };
         if require_home_labels || description.base == description.dp {
             self.require_same_catchup_label(&observed)?;
         }
@@ -5903,7 +5988,7 @@ impl<'a> LtfsVolume<'a> {
             description,
             reservation,
             baseline.clone(),
-            false,
+            &readback,
         )?;
         let expected_medium = observed.device.medium_change_token();
         if let Some(vcr) = readback_baseline_vcr.as_deref() {
@@ -6148,21 +6233,27 @@ impl<'a> LtfsVolume<'a> {
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
         post_barrier_vcr: Option<Bytes>,
-        attested_dp: bool,
+        readback: &FullReadback,
     ) -> Result<Option<Bytes>> {
-        if !attested_dp
-            && (!self.device.has_sg_session_epoch() || self.device.medium_change_token().is_some())
-        {
-            self.repair_deferred_checkpoint_vci(description, reservation, post_barrier_vcr)?;
-            return Ok(None);
-        }
-        let baseline =
-            self.repair_checkpoint_vci_pair(description, reservation, post_barrier_vcr)?;
-        if baseline.is_some() {
+        let immediate = !matches!(readback, FullReadback::Attested(_))
+            && (!self.device.has_sg_session_epoch() || self.device.medium_change_token().is_some());
+        let baseline = self.repair_checkpoint_vci_pair(
+            description,
+            reservation,
+            post_barrier_vcr,
+            match readback {
+                FullReadback::OrdinaryHome(old_ip) => Some(*old_ip),
+                _ => None,
+            },
+        )?;
+        if let Some(vcr) = &baseline {
+            if immediate {
+                self.require_checkpoint_vcr(vcr)?;
+            }
             crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
             self.check_deferred_handle()?;
         }
-        Ok(baseline)
+        Ok(baseline.filter(|_| !immediate))
     }
 
     /// The DP and IP Full constructs were already independently verified.
@@ -6175,7 +6266,7 @@ impl<'a> LtfsVolume<'a> {
         post_barrier_vcr: Option<Bytes>,
     ) -> Result<()> {
         if let Some(vcr) =
-            self.repair_checkpoint_vci_pair(description, reservation, post_barrier_vcr)?
+            self.repair_checkpoint_vci_pair(description, reservation, post_barrier_vcr, None)?
         {
             self.require_checkpoint_vcr(&vcr)?;
             crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
@@ -6190,6 +6281,7 @@ impl<'a> LtfsVolume<'a> {
         description: &DeferredCheckpointDescription,
         reservation: crate::scsi::reservation::ReservationKey,
         post_barrier_vcr: Option<Bytes>,
+        ordinary_old_ip: Option<CommittedIndexConstruct>,
     ) -> Result<Option<Bytes>> {
         crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
         self.check_deferred_handle()?;
@@ -6231,20 +6323,29 @@ impl<'a> LtfsVolume<'a> {
                 volume_uuid: description.dp.volume_uuid,
             };
             let mam = Mam::with_partition(self.device, partition);
-            let same = |actual: Option<VolumeCoherencyInfo>| {
-                actual.is_some_and(|actual| {
-                    super::mam::vcr_matches(&actual.vcr, &expected.vcr)
-                        && actual.generation == expected.generation
-                        && actual.block == expected.block
-                        && actual.volume_uuid == expected.volume_uuid
-                })
+            let fresh =
+                |actual: &VolumeCoherencyInfo| super::mam::vcr_matches(&actual.vcr, &expected.vcr);
+            let same = |actual: &VolumeCoherencyInfo| {
+                fresh(actual)
+                    && actual.generation == expected.generation
+                    && actual.block == expected.block
+                    && actual.volume_uuid == expected.volume_uuid
             };
-            if !same(mam.read_vci_deferred()?) {
+            let actual = mam.read_vci_deferred()?;
+            if !actual.as_ref().is_some_and(same) {
+                if let Some(old_ip) = ordinary_old_ip
+                    && let Some(current) = actual.as_ref().filter(|vci| fresh(vci))
+                    && (partition != 0 || !old_ip.matches_vci(current))
+                {
+                    return Err(TapeError::ReadIntegrity(
+                        "普通 IP 追平新鲜 VCI 与已核验索引冲突",
+                    ));
+                }
                 crate::scsi::reservation::verify_holder_without_ua_retry(self.device, reservation)?;
                 self.check_deferred_handle()?;
                 mam.write_vci_deferred(&expected)?;
                 self.check_deferred_handle()?;
-                if !same(mam.read_vci_deferred()?) {
+                if !mam.read_vci_deferred()?.as_ref().is_some_and(same) {
                     return Err(TapeError::ReadIntegrity("原延迟索引 VCI 回读不同"));
                 }
             }

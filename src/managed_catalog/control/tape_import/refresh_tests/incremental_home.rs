@@ -270,6 +270,7 @@ pub(super) async fn idle_dp_full(
     }
 
     // The original return must copy this exact Full to IP without another DP write.
+    device.start_timing(std::time::Instant::now());
     let pair = Box::pin(c.checkpoint_ip_for_unload_in_session(
         serial,
         route,
@@ -285,6 +286,27 @@ pub(super) async fn idle_dp_full(
     .unwrap()
     .unwrap();
     assert_eq!(pair.index, full);
+    super::ordinary_home::assert_dp_first(
+        &device.finish_timing(),
+        full,
+        &after.partitions[1].objects,
+    );
+    let pos = device.command_log().len();
+    let end = pair.unload_end.unwrap();
+    assert_eq!(
+        end.confirm_unload_position(device, reservation).unwrap().1,
+        after.partitions[1].objects.len() as u64
+    );
+    assert_eq!(
+        &device.command_log()[pos..],
+        &[
+            opcode::READ_POSITION,
+            opcode::SPACE_6,
+            opcode::READ_POSITION,
+            opcode::READ_ATTRIBUTE
+        ]
+    );
+    assert!(end.into_dispatch().is_none());
     assert_eq!(
         library.cartridge(barcode).unwrap().partitions[1].objects,
         after.partitions[1].objects
@@ -299,6 +321,22 @@ pub(super) async fn idle_dp_full(
     volume_write_binding::require_settled_eviction(&tr, serial, volume, full)
         .await
         .unwrap();
+    let source = tr
+        .get(
+            &active_volume::deferred_maintenance_history_key(full),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&*source, &*history);
+    let copy = tr
+        .get(&active_volume::deferred_ip_catchup_history_key(full), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((copy.len(), copy[32]), (323, 7));
+    assert_eq!(&copy[259..291], &Sha256::digest(&*source)[..]);
 }
 
 pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport, idle: bool) {

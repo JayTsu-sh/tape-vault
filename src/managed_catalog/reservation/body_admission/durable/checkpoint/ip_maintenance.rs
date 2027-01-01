@@ -18,11 +18,21 @@ impl ManagedCatalog {
 const FIXED_PAGED_IP: u8 = 5;
 // Older nodes must not replay an attempt sealed before the old IP was read.
 const WRITER_HOME: u8 = 6;
+// The original ordinary body members, not a paged leader, prove the
+// record size for this same-generation copy sealed before either label.
+const ORDINARY_HOME_IP: u8 = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanProof {
+    Standard,
+    FixedPaged,
+    WriterHome([u8; 32]),
+    OrdinaryHome,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MaintenancePlan {
-    writer_label: Option<[u8; 32]>,
-    fixed_paged_ip: bool,
+    proof: PlanProof,
     operation: Uuid,
     namespace: Uuid,
     scan: Uuid,
@@ -31,15 +41,24 @@ struct MaintenancePlan {
 }
 
 impl MaintenancePlan {
+    fn writer_label(&self) -> Option<[u8; 32]> {
+        match self.proof {
+            PlanProof::WriterHome(digest) => Some(digest),
+            _ => None,
+        }
+    }
+
     fn ip_catchup(&self) -> bool {
         self.description.base == self.description.dp
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
         let plan = &self.description;
-        if self.writer_label.is_some_and(|digest| {
-            digest == [0; 32] || !plan.base.incremental || !plan.updates_ip() || self.fixed_paged_ip
-        }) || (self.fixed_paged_ip && !self.ip_catchup())
+        if self
+            .writer_label()
+            .is_some_and(|digest| digest == [0; 32] || !plan.base.incremental || !plan.updates_ip())
+            || (matches!(self.proof, PlanProof::FixedPaged | PlanProof::OrdinaryHome)
+                && !self.ip_catchup())
             || self.operation.is_nil()
             || self.namespace.is_nil()
             || self.scan.is_nil()
@@ -66,18 +85,14 @@ impl MaintenancePlan {
         }
         .validate()
         .map_err(|_| CatalogError::Invalid("周期 Full 检查点时间无效"))?;
-        let mut payload = vec![if !plan.updates_ip() {
-            4
-        } else if self.writer_label.is_some() {
-            WRITER_HOME
-        } else if self.fixed_paged_ip {
-            FIXED_PAGED_IP
-        } else if self.ip_catchup() {
-            3
-        } else if plan.base.incremental {
-            1
-        } else {
-            2
+        let mut payload = vec![match self.proof {
+            PlanProof::WriterHome(_) => WRITER_HOME,
+            PlanProof::FixedPaged => FIXED_PAGED_IP,
+            PlanProof::OrdinaryHome => ORDINARY_HOME_IP,
+            PlanProof::Standard if !plan.updates_ip() => 4,
+            PlanProof::Standard if self.ip_catchup() => 3,
+            PlanProof::Standard if plan.base.incremental => 1,
+            PlanProof::Standard => 2,
         }];
         payload.extend_from_slice(self.operation.as_bytes());
         payload.extend_from_slice(self.namespace.as_bytes());
@@ -109,7 +124,7 @@ impl MaintenancePlan {
             payload.extend_from_slice(&proof.materialized_sha256);
             payload.extend_from_slice(proof.ip_update_time.as_bytes());
         }
-        if let Some(label) = self.writer_label {
+        if let Some(label) = self.writer_label() {
             payload.extend_from_slice(&label);
         }
         let mut raw = Sha256::new()
@@ -126,14 +141,21 @@ impl MaintenancePlan {
         let corrupt = || CatalogError::Corrupt("周期 Full 检查点原计划损坏");
         if !matches!(
             (raw.len(), raw.get(32).copied()),
-            (323, Some(1..=3 | FIXED_PAGED_IP)) | (435, Some(4)) | (355, Some(WRITER_HOME))
+            (323, Some(1..=3 | FIXED_PAGED_IP | ORDINARY_HOME_IP))
+                | (435, Some(4))
+                | (355, Some(WRITER_HOME))
         ) {
             return Err(corrupt());
         }
         let plan = Self {
-            writer_label: (raw[32] == WRITER_HOME)
-                .then(|| raw[323..355].try_into().expect("fixed label digest")),
-            fixed_paged_ip: raw[32] == FIXED_PAGED_IP,
+            proof: match raw[32] {
+                WRITER_HOME => {
+                    PlanProof::WriterHome(raw[323..355].try_into().expect("fixed label digest"))
+                }
+                FIXED_PAGED_IP => PlanProof::FixedPaged,
+                ORDINARY_HOME_IP => PlanProof::OrdinaryHome,
+                _ => PlanProof::Standard,
+            },
             operation: uuid_from(&raw[33..49])?,
             namespace: uuid_from(&raw[49..65])?,
             scan: uuid_from(&raw[65..81])?,
@@ -179,13 +201,13 @@ enum StrictOrigin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IncrementalSource {
+struct OrdinarySource {
     history: active_volume::DeferredCheckpointHistory,
     plan: Vec<u8>,
 }
 
 struct MaintenanceOrigin {
-    incremental: Option<Box<IncrementalSource>>,
+    body: Option<Box<OrdinarySource>>,
     namespace: Uuid,
     scan: Uuid,
     file_count: u64,
@@ -222,7 +244,7 @@ async fn original_body_at(
         }
         return Ok((
             MaintenanceOrigin {
-                incremental: None,
+                body: None,
                 namespace: history.namespace,
                 scan: history.scan,
                 file_count: history.file_count,
@@ -233,9 +255,8 @@ async fn original_body_at(
             proof,
         ));
     };
-    // For same-generation Full catch-up only typed leaders prove the 512 KiB
-    // layout without reading the DP label first. A fresh incremental return
-    // checks its own retired body members. Shared plans use their own path.
+    // Keep the original plan here. Member reconstruction belongs only to
+    // physical maintenance, never the settled-history checks on GET/PUT.
     let typed = typed_checkpoint::is_typed_plan(&raw);
     let paged_shared = if typed {
         Box::pin(typed_checkpoint::require_optional_history_at(
@@ -274,9 +295,7 @@ async fn original_body_at(
             plan_sha: history.plan_sha,
             fixed_paged: typed && !paged_shared,
             origin: paged_shared.then_some(StrictOrigin::PagedShared),
-            incremental: base
-                .incremental
-                .then(|| Box::new(IncrementalSource { history, plan: raw })),
+            body: (!typed).then(|| Box::new(OrdinarySource { history, plan: raw })),
         },
         proof,
     ))
@@ -388,13 +407,14 @@ async fn verified_ip_catchup_at(
     tr: &Transaction,
     index: ActiveIndexIdentity,
 ) -> Result<MaintenancePlan> {
-    let raw = match tr
+    let copy = tr
         .get(
             &active_volume::deferred_ip_catchup_history_key(index),
             false,
         )
-        .await?
-    {
+        .await?;
+    let in_copy_history = copy.is_some();
+    let raw = match copy {
         Some(raw) => raw,
         None => tr
             .get(
@@ -407,7 +427,12 @@ async fn verified_ip_catchup_at(
     let plan = MaintenancePlan::decode(index.volume_uuid, &raw)?;
     let (original, proof) = original_at(tr, index).await?;
     if !plan.ip_catchup()
-        || (plan.fixed_paged_ip && !original.fixed_paged)
+        || (plan.proof == PlanProof::FixedPaged && !original.fixed_paged)
+        || (plan.proof == PlanProof::OrdinaryHome
+            && !original
+                .body
+                .as_ref()
+                .is_some_and(|body| body.history.index.incremental == in_copy_history))
         || ActiveIndexIdentity::from(plan.description.dp) != index
         || plan.namespace != original.namespace
         || plan.scan != original.scan
@@ -442,7 +467,7 @@ pub(in crate::managed_catalog) async fn shared_ip_catchup_description_at(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Context {
-    incremental: Option<Box<IncrementalSource>>,
+    body: Option<Box<OrdinarySource>>,
     namespace: Uuid,
     scan: Uuid,
     base: ActiveIndexIdentity,
@@ -533,6 +558,27 @@ async fn maintenance_for_writer_at(
     }
     let (scan, observed) = active_volume::observed_at(tr, serial, volume).await?;
     let (history, original) = original_at(tr, base).await?;
+    if !base.incremental
+        && let Some(body) = &history.body
+    {
+        // A direct Full owns m only after catch-up. An idle Full already
+        // has its authenticated v4 in m. Neither may have a completed mi.
+        if tr
+            .get(&active_volume::deferred_ip_catchup_history_key(base), false)
+            .await?
+            .is_some()
+            || (!body.history.index.incremental
+                && tr
+                    .get(
+                        &active_volume::deferred_maintenance_history_key(base),
+                        false,
+                    )
+                    .await?
+                    .is_some())
+        {
+            return Err(CatalogError::Corrupt("普通 IP 原欠账与已结清历史冲突"));
+        }
+    }
     if history.origin == Some(StrictOrigin::Mixed) {
         for key in [
             active_volume::deferred_maintenance_history_key(base),
@@ -559,7 +605,8 @@ async fn maintenance_for_writer_at(
         return Err(CatalogError::Corrupt("周期 Full 欠账与当前卷不同"));
     }
     if stored.as_ref().is_some_and(|plan| {
-        (plan.fixed_paged_ip && !history.fixed_paged)
+        (plan.proof == PlanProof::FixedPaged && !history.fixed_paged)
+            || (plan.proof == PlanProof::OrdinaryHome && history.body.is_none())
             || plan.namespace != namespace
             || plan.scan != scan.id
             || plan.file_count != history.file_count
@@ -578,11 +625,7 @@ async fn maintenance_for_writer_at(
         return Err(CatalogError::Corrupt("周期 Full 封存计划与原欠账不同"));
     }
     Ok(Some(Context {
-        incremental: if base.incremental {
-            history.incremental
-        } else {
-            None
-        },
+        body: history.body,
         namespace,
         scan: scan.id,
         base,
@@ -701,6 +744,7 @@ async fn ordinary_ip_retained_eod_at(
     tr: &Transaction,
     context: &Context,
     epoch: u64,
+    check_original_layout: bool,
 ) -> Result<Option<u64>> {
     let Some(raw) = tr
         .get(
@@ -711,7 +755,7 @@ async fn ordinary_ip_retained_eod_at(
     else {
         return Ok(None);
     };
-    let eod = if context.base.incremental {
+    let eod = if check_original_layout {
         let Some(eod) = volume_write_binding::current_append_eod(&raw, epoch, context.base)? else {
             return Ok(None);
         };
@@ -741,49 +785,79 @@ async fn ordinary_ip_retained_eod_at(
 // A missing or stale tail changes read order, never the layout that
 // the original durable body members have proven for this generation.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct IncrementalLayout {
+struct BodyLayout {
+    route: ActiveLibraryRoute,
+    epoch: u64,
+    reservation: ReservationKey,
     block_size: u32,
     current_eod: Option<u64>,
 }
 
-impl IncrementalLayout {
+impl BodyLayout {
+    fn original_writer(
+        self,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+    ) -> bool {
+        self.route == route && self.epoch == epoch && self.reservation == reservation
+    }
+
     fn dp_first_eod(self) -> Option<u64> {
         self.current_eod
             .filter(|_| self.block_size as usize == crate::tape::commands::BATCH_RECORD_BYTES)
     }
 }
 
-async fn incremental_layout_at(
+async fn body_layout_at(
     tr: &Transaction,
+    serial: &str,
     context: &Context,
     epoch: u64,
-) -> Result<IncrementalLayout> {
-    let current_eod = ordinary_ip_retained_eod_at(tr, context, epoch).await?;
-    let original = context
-        .incremental
-        .as_ref()
-        .ok_or(CatalogError::Incomplete)?;
+) -> Result<BodyLayout> {
+    let current_eod = ordinary_ip_retained_eod_at(tr, context, epoch, true).await?;
+    // A current tail already checked execution in this transaction. A
+    // missing or stale one requires the same isolation check for A2, even
+    // after the last device command and before publishing the receipt.
+    if !context.base.incremental && current_eod.is_none() {
+        volume_write_binding::require_execution_at(
+            tr,
+            context.namespace,
+            context.base.volume_uuid,
+            epoch,
+        )
+        .await?;
+    }
+    let original = context.body.as_ref().ok_or(CatalogError::Incomplete)?;
     let members = Box::pin(super::super::original_checkpoint_members(
         tr,
         &original.history,
         &original.plan,
     ))
     .await?;
-    let block_size = members
-        .first()
-        .ok_or(CatalogError::Incomplete)?
-        .0
-        .admission
-        .block_size;
-    if block_size == 0
-        || members
-            .iter()
-            .any(|(member, _)| member.admission.block_size != block_size)
+    let first = &members.first().ok_or(CatalogError::Incomplete)?.0.admission;
+    if first.block_size == 0
+        || members.iter().any(|(member, _)| {
+            let admission = &member.admission;
+            let intent = &admission.original;
+            admission.block_size != first.block_size
+                || (!context.base.incremental
+                    && (admission.route != first.route
+                        || admission.reservation != first.reservation
+                        || intent.owner_epoch != first.original.owner_epoch
+                        || intent.namespace != context.namespace
+                        || intent.volume_id != context.base.volume_uuid
+                        || intent.volume_scan_id != context.scan
+                        || intent.library_serial != serial))
+        })
     {
-        return Err(CatalogError::Corrupt("原增量检查点成员块长不同"));
+        return Err(CatalogError::Corrupt("原检查点成员布局或写驱身份不同"));
     }
-    Ok(IncrementalLayout {
-        block_size,
+    Ok(BodyLayout {
+        block_size: first.block_size,
+        route: first.route,
+        epoch: first.original.owner_epoch,
+        reservation: first.reservation,
         current_eod,
     })
 }
@@ -799,6 +873,7 @@ struct RetainedIpCatchupScope<'a, 'device> {
 
 #[derive(Clone, Copy)]
 struct MaintenanceRequest<'a> {
+    copy_layout: Option<BodyLayout>,
     fresh_incremental: bool,
     serial: &'a str,
     route: ActiveLibraryRoute,
@@ -806,6 +881,39 @@ struct MaintenanceRequest<'a> {
     volume_id: Uuid,
     reservation: ReservationKey,
     context: &'a Context,
+}
+
+impl MaintenanceRequest<'_> {
+    // Only live ordinary A2 attempts pay for the retired group. Check the
+    // same immutable source again at each FDB boundary before proceeding.
+    async fn recheck_copy_at(
+        self,
+        tr: &Transaction,
+        fresh: &Context,
+        scope: Option<RetainedIpCatchupScope<'_, '_>>,
+        eod: u64,
+    ) -> Result<()> {
+        if let Some(layout) = self.copy_layout {
+            if fresh.body != self.context.body
+                || Box::pin(body_layout_at(tr, self.serial, fresh, self.epoch)).await? != layout
+                || layout.current_eod.is_some_and(|tail| tail != eod)
+            {
+                return Err(CatalogError::Incomplete);
+            }
+            // Even a prior writer's same-generation tail must agree with
+            // the independent mount. Missing evidence never grants DP-first.
+            if layout.current_eod.is_none() {
+                volume_write_binding::require_review_tail_at(tr, fresh.namespace, fresh.base, eod)
+                    .await?;
+            }
+        } else if let Some(scope) = scope.filter(|s| s.origin.is_none())
+            && ordinary_ip_retained_eod_at(tr, fresh, self.epoch, false).await?
+                != Some(scope.dp_eod)
+        {
+            return Err(CatalogError::Incomplete);
+        }
+        Ok(())
+    }
 }
 
 enum MaintenancePurpose {
@@ -1399,7 +1507,7 @@ impl ManagedCatalog {
             });
         }
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
-        let (context, incremental_layout) = {
+        let (context, body_layout) = {
             let tr = self
                 .db
                 .create_trx()
@@ -1425,24 +1533,48 @@ impl ManagedCatalog {
             require_quiet(&tr, &context).await.map_err(catalog)?;
             // An idle SG promotion can read both original partitions in the
             // same order as a fresh return, without borrowing its writer.
-            let incremental_layout = if (ordinary_home || idle_sg)
+            let fresh_incremental = (ordinary_home || idle_sg)
                 && context.stored.is_none()
                 && context.origin.is_none()
                 && context.base.incremental
                 && strict_scope.is_none()
+                && verified_mount.is_none();
+            let ordinary_copy = !context.base.incremental
+                && context.body.is_some()
                 && verified_mount.is_none()
-            {
+                && context
+                    .stored
+                    .as_ref()
+                    .map_or(ordinary_home, |plan| plan.proof == PlanProof::OrdinaryHome);
+            let layout = if fresh_incremental || ordinary_copy {
                 Some(
-                    Box::pin(incremental_layout_at(&tr, &context, epoch))
+                    Box::pin(body_layout_at(&tr, serial, &context, epoch))
                         .await
                         .map_err(catalog)?,
                 )
             } else {
                 None
             };
-            (context, incremental_layout)
+            (context, layout)
         };
-        let fresh_incremental = incremental_layout.is_some();
+        let fresh_incremental = context.base.incremental && body_layout.is_some();
+        let copy_layout = body_layout.filter(|_| !fresh_incremental);
+        // A foreground admission callback can coincide with losing the
+        // original execution grant. Do not requalify a replacement grant
+        // for the capability probes or the independent recovery mount.
+        let check_copy_grant = || {
+            if copy_layout.is_some()
+                && (execution.is_none() || device.execution_guard() != execution)
+            {
+                return Err(crate::error::TapeError::ReadIntegrity(
+                    "普通 IP 追平原执行许可改变",
+                ));
+            }
+            Ok(())
+        };
+        let original_eod = copy_layout
+            .filter(|layout| layout.original_writer(route, epoch, reservation))
+            .and_then(BodyLayout::dp_first_eod);
         if strict_scope.is_none() && context.origin == Some(StrictOrigin::Mixed) {
             if !force_ip && context.stored.is_none() {
                 return Ok(None);
@@ -1534,13 +1666,15 @@ impl ManagedCatalog {
             && device.execution_guard().is_some()
             && crate::scsi::transport::shared_medium_evidence(device).is_ok()
         {
-            let dp_eod = {
+            let dp_eod = if copy_layout.is_some() {
+                original_eod
+            } else {
                 let tr = self
                     .db
                     .create_trx()
                     .map_err(CatalogError::from)
                     .map_err(catalog)?;
-                ordinary_ip_retained_eod_at(&tr, &context, epoch)
+                ordinary_ip_retained_eod_at(&tr, &context, epoch, false)
                     .await
                     .map_err(catalog)?
             };
@@ -1548,18 +1682,25 @@ impl ManagedCatalog {
                 if !admit() {
                     return Ok(None);
                 }
+                check_copy_grant()?;
                 // Capability probes are read-only. Unsupported MAM or
                 // append-only overwrite authorization remain on the
                 // established ordinary, independently remounted path.
                 let (handle, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
                 let execution = device.execution_guard();
                 let medium = crate::scsi::transport::shared_medium_evidence(device)?;
-                let supported = crate::tape::commands::TapeDrive::new(device)
-                    .deferred_append_only_mode()
-                    .is_ok_and(|append_only| !append_only)
-                    && crate::ltfs::mam::Mam::with_partition(device, 0)
-                        .read_vcr_deferred()
-                        .is_ok_and(|vcr| vcr.is_some_and(|v| crate::ltfs::mam::vcr_is_valid(&v)));
+                let probe = || -> crate::error::Result<bool> {
+                    Ok(!crate::tape::commands::TapeDrive::new(device)
+                        .deferred_append_only_mode()?
+                        && crate::ltfs::mam::Mam::with_partition(device, 0)
+                            .read_vcr_deferred()?
+                            .is_some_and(|v| crate::ltfs::mam::vcr_is_valid(&v)))
+                };
+                let supported = if copy_layout.is_some() {
+                    probe()?
+                } else {
+                    probe().unwrap_or(false)
+                };
                 if device.guarded_handle_id() != Some(handle)
                     || device.execution_guard() != execution
                     || crate::scsi::transport::shared_medium_evidence(device)? != medium
@@ -1607,6 +1748,7 @@ impl ManagedCatalog {
                     && !context.base.incremental
                     && context.base == scope.base
                     && context.source_proof == scope.plan_sha
+                    && (copy_layout.is_none() || original_eod == Some(scope.dp_eod))
                     && context
                         .stored
                         .as_ref()
@@ -1623,6 +1765,7 @@ impl ManagedCatalog {
         if context.stored.is_none() && !admit() {
             return Ok(None);
         }
+        check_copy_grant()?;
         if fresh_incremental
             && idle_sg
             && (execution.is_none()
@@ -1634,6 +1777,7 @@ impl ManagedCatalog {
             ));
         }
         let request = MaintenanceRequest {
+            copy_layout,
             fresh_incremental,
             serial,
             route,
@@ -1642,10 +1786,20 @@ impl ManagedCatalog {
             reservation,
             context: &context,
         };
+        let admit_copy = || {
+            let admitted = admit();
+            check_copy_grant()?;
+            Ok(admitted)
+        };
         if let Some(scope) = strict_scope.filter(|scope| scope.origin.is_none()) {
             use crate::ltfs::volume::FullHeadRead;
             let lane = scope.transport;
             let access = match (context.fixed_paged, &purpose) {
+                (false, MaintenancePurpose::OrdinaryHome(_))
+                    if original_eod == Some(scope.dp_eod) =>
+                {
+                    FullHeadRead::OrdinaryHome
+                }
                 (false, _) => FullHeadRead::AfterLabel,
                 (true, MaintenancePurpose::OrdinaryHome(_)) => FullHeadRead::FixedPagedHome,
                 (true, _) => FullHeadRead::FixedPaged,
@@ -1660,14 +1814,20 @@ impl ManagedCatalog {
                 context.source_proof,
             )? {
                 let Some((plan, recorded)) = self
-                    .seal_ip_copy(request, strict_scope, admit, prepared.description().clone())
+                    .seal_ip_copy(
+                        request,
+                        strict_scope,
+                        admit_copy,
+                        prepared.description().clone(),
+                        scope.dp_eod,
+                        access == FullHeadRead::OrdinaryHome,
+                    )
                     .await?
                 else {
                     return Ok(None);
                 };
                 let (volume, receipt) = prepared.commit(
                     &recorded,
-                    ordinary_home,
                     || lane.permit_recovery_body_barrier(),
                     || lane.permit_mutations(),
                 )?;
@@ -1677,7 +1837,10 @@ impl ManagedCatalog {
             }
             lane.permit_mutations()?;
         }
-        let sealed_label = context.stored.as_ref().and_then(|plan| plan.writer_label);
+        let sealed_label = context
+            .stored
+            .as_ref()
+            .and_then(MaintenancePlan::writer_label);
         let (mut volume, home_ip) = match verified_mount {
             Some(mounted) => (mounted, None),
             None if fresh_incremental => LtfsVolume::mount_incremental_maintenance(
@@ -1685,12 +1848,25 @@ impl ManagedCatalog {
                 reservation,
                 context.original.retained_ip,
                 committed(context.base),
-                incremental_layout.and_then(IncrementalLayout::dp_first_eod),
+                body_layout.and_then(BodyLayout::dp_first_eod),
                 match purpose {
                     MaintenancePurpose::OrdinaryHome(session) => session,
                     _ => None,
                 },
             )?,
+            None if copy_layout.is_some() => (
+                LtfsVolume::mount_ordinary_ip_copy(
+                    device,
+                    reservation,
+                    context.original.retained_ip,
+                    committed(context.base),
+                    context
+                        .stored
+                        .as_ref()
+                        .map(|plan| plan.description.target_ip()),
+                )?,
+                None,
+            ),
             // Never bypass a conflicting DP label just because a fresh
             // attempt sealed its plan before reaching the original IP.
             None => (
@@ -1713,15 +1889,19 @@ impl ManagedCatalog {
         }
         // A sealed catch-up can resume under the idle policy as well. Two
         // matching physical labels alone cannot supersede the original layout.
-        if (context.fixed_paged
+        if ((context.fixed_paged
+            || context
+                .stored
+                .as_ref()
+                .is_some_and(|plan| plan.proof == PlanProof::OrdinaryHome))
             && volume.block_size() as usize != crate::tape::commands::BATCH_RECORD_BYTES)
-            || incremental_layout.is_some_and(|layout| layout.block_size != volume.block_size())
+            || body_layout.is_some_and(|layout| layout.block_size != volume.block_size())
         {
             return Err(crate::error::TapeError::ReadIntegrity(
                 "维护恢复卷标块长与 FDB 原准入不同",
             ));
         }
-        if incremental_layout
+        if body_layout
             .and_then(|layout| layout.current_eod)
             .is_some_and(|end| volume.recovery().dp.eod != end)
         {
@@ -1776,13 +1956,21 @@ impl ManagedCatalog {
                     return Err(catalog(CatalogError::Incomplete));
                 }
                 require_quiet(&tr, &context).await.map_err(catalog)?;
+                request
+                    .recheck_copy_at(&tr, &context, strict_scope, volume.recovery().dp.eod)
+                    .await
+                    .map_err(catalog)?;
             }
             let recorded = RecordedDeferredCheckpoint {
                 description: plan.description.clone(),
                 reservation,
             };
             let receipt = if plan.ip_catchup() {
-                volume.recover_deferred_ip_catchup(&recorded, &context.original)?
+                volume.recover_deferred_ip_catchup(
+                    &recorded,
+                    &context.original,
+                    plan.proof == PlanProof::OrdinaryHome,
+                )?
             } else if plan.description.base.incremental && plan.description.updates_ip() {
                 volume.recover_incremental_home_pair(&recorded, &context.original)?
             } else {
@@ -1792,6 +1980,7 @@ impl ManagedCatalog {
         } else if context.stored.is_none() && !context.base.incremental {
             let retained_scope = strict_scope
                 .filter(|scope| matches!(scope.origin, None | Some(StrictOrigin::PagedShared)));
+            let dp_eod = volume.recovery().dp.eod;
             let prepared = volume.prepare_deferred_ip_catchup(
                 committed(context.base),
                 &context.original,
@@ -1802,13 +1991,16 @@ impl ManagedCatalog {
                 .seal_ip_copy(
                     request,
                     retained_scope,
-                    admit,
+                    admit_copy,
                     prepared.description().clone(),
+                    dp_eod,
+                    false,
                 )
                 .await?
             else {
                 return Ok(None);
             };
+            check_copy_grant()?;
             let receipt = prepared.commit(&recorded)?;
             (plan, receipt)
         } else {
@@ -1829,12 +2021,14 @@ impl ManagedCatalog {
                 home_ip,
             )?;
             let plan = MaintenancePlan {
-                writer_label: if prepared.checks_ip_before_overwrite() {
-                    Some(Sha256::digest(volume.label().to_xml()?).into())
+                proof: if prepared.checks_ip_before_overwrite() {
+                    PlanProof::WriterHome(Sha256::digest(volume.label().to_xml()?).into())
                 } else {
-                    context.stored.as_ref().and_then(|p| p.writer_label)
+                    context
+                        .stored
+                        .as_ref()
+                        .map_or(PlanProof::Standard, |p| p.proof)
                 },
-                fixed_paged_ip: false,
                 operation: context
                     .stored
                     .as_ref()
@@ -1877,10 +2071,10 @@ impl ManagedCatalog {
                         .as_ref()
                         .ok_or_else(|| catalog(CatalogError::Incomplete))?;
                     if Some(
-                        Box::pin(incremental_layout_at(&tr, original, epoch))
+                        Box::pin(body_layout_at(&tr, serial, original, epoch))
                             .await
                             .map_err(catalog)?,
-                    ) != incremental_layout
+                    ) != body_layout
                     {
                         return Err(catalog(CatalogError::Incomplete));
                     }
@@ -1907,7 +2101,7 @@ impl ManagedCatalog {
             // A takeover may have verified the old IP at mount. Its v6
             // plan still requires both labels if the final VCR is unusable.
             let fresh_incremental_home = ordinary_home && fresh_incremental;
-            let receipt = if fresh_incremental_home || plan.writer_label.is_some() {
+            let receipt = if fresh_incremental_home || plan.writer_label().is_some() {
                 volume.commit_incremental_home_pair(&sealed, fresh_incremental_home)?
             } else {
                 volume.commit_continuous_deferred_checkpoint(&sealed, true)?
@@ -1922,22 +2116,29 @@ impl ManagedCatalog {
         &self,
         request: MaintenanceRequest<'_>,
         retained_scope: Option<RetainedIpCatchupScope<'_, '_>>,
-        admit: &mut dyn FnMut() -> bool,
+        admit: impl FnOnce() -> crate::error::Result<bool>,
         description: DeferredCheckpointDescription,
+        dp_eod: u64,
+        deferred_ordinary_labels: bool,
     ) -> crate::error::Result<Option<(MaintenancePlan, RecordedDeferredCheckpoint)>> {
         let MaintenanceRequest {
-            fresh_incremental: _,
             serial,
             route,
             epoch,
             volume_id,
             reservation,
             context,
+            ..
         } = request;
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         let plan = MaintenancePlan {
-            writer_label: None,
-            fixed_paged_ip: context.fixed_paged,
+            proof: if deferred_ordinary_labels {
+                PlanProof::OrdinaryHome
+            } else if context.fixed_paged {
+                PlanProof::FixedPaged
+            } else {
+                PlanProof::Standard
+            },
             operation: Uuid::new_v4(),
             namespace: context.namespace,
             scan: context.scan,
@@ -1958,21 +2159,18 @@ impl ManagedCatalog {
                 return Err(catalog(CatalogError::Incomplete));
             }
             require_quiet(&tr, context).await.map_err(catalog)?;
+            request
+                .recheck_copy_at(&tr, context, retained_scope, dp_eod)
+                .await
+                .map_err(catalog)?;
             if let Some(scope) = retained_scope.filter(|scope| scope.origin.is_none()) {
-                if ordinary_ip_retained_eod_at(&tr, context, epoch)
-                    .await
-                    .map_err(catalog)?
-                    != Some(scope.dp_eod)
-                {
-                    return Err(catalog(CatalogError::Incomplete));
-                }
                 scope.transport.check()?;
             }
             if !self
                 .checkpoint_turn_at(&tr, serial, route, volume_id, epoch, false)
                 .await
                 .map_err(catalog)?
-                || !admit()
+                || !admit()?
             {
                 return Ok(None);
             }
@@ -2007,15 +2205,14 @@ impl ManagedCatalog {
                 .ok_or_else(|| catalog(CatalogError::Incomplete))?;
             let mut expected = context.clone();
             expected.stored = Some(plan.clone());
-            if fresh != expected
-                || ordinary_ip_retained_eod_at(&tr, &fresh, epoch)
-                    .await
-                    .map_err(catalog)?
-                    != Some(scope.dp_eod)
-            {
+            if fresh != expected {
                 return Err(catalog(CatalogError::Incomplete));
             }
             require_quiet(&tr, &fresh).await.map_err(catalog)?;
+            request
+                .recheck_copy_at(&tr, &fresh, retained_scope, dp_eod)
+                .await
+                .map_err(catalog)?;
             scope.transport.check()?;
         }
         Ok(Some((plan, recorded)))
@@ -2037,6 +2234,7 @@ impl ManagedCatalog {
             volume_id,
             reservation,
             context,
+            ..
         } = request;
         let catalog = |error: CatalogError| crate::error::TapeError::Catalog(error.to_string());
         if receipt.description() != &plan.description
@@ -2065,8 +2263,13 @@ impl ManagedCatalog {
                 )?;
             }
             Some(witness)
-        } else if fresh_incremental || plan.writer_label.is_some() {
-            // Recovered v6 attempts also pin their own readback through FDB.
+        } else if fresh_incremental
+            || matches!(
+                plan.proof,
+                PlanProof::WriterHome(_) | PlanProof::OrdinaryHome
+            )
+        {
+            // Recovered v6/v7 attempts also pin their own readback through FDB.
             // SG has no controller lease to export to UNLOAD, but must
             // still hold its original local permission at FDB settlement.
             Some(volume.shared_verified_checkpoint_witness(&receipt)?)
@@ -2088,15 +2291,10 @@ impl ManagedCatalog {
                 return Err(catalog(CatalogError::Incomplete));
             }
             require_quiet(&tr, &fresh).await.map_err(catalog)?;
-            if let Some(scope) = strict_scope.filter(|scope| scope.origin.is_none()) {
-                if ordinary_ip_retained_eod_at(&tr, &fresh, epoch)
-                    .await
-                    .map_err(catalog)?
-                    != Some(scope.dp_eod)
-                {
-                    return Err(catalog(CatalogError::Incomplete));
-                }
-            }
+            request
+                .recheck_copy_at(&tr, &fresh, strict_scope, receipt.dp_eod())
+                .await
+                .map_err(catalog)?;
             active_volume::record_deferred_maintenance_at(
                 &tr,
                 serial,

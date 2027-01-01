@@ -370,6 +370,9 @@ pub enum FaultAction {
     /// An attribute read succeeds after another user of this handle seeks DP EOD.
     #[cfg(test)]
     InterleaveDpLocate,
+    /// Apply the actual MAM write, then lose its successful response.
+    #[cfg(test)]
+    LoseAttributeReply,
     /// Shared medium evidence changes while the original read succeeds.
     InvalidateMediumEvidence,
     /// The original read succeeds after loss of local lane continuity.
@@ -1013,7 +1016,12 @@ impl SimTransport {
         }
         let fault = self.take_fault(op);
         #[cfg(test)]
-        let fault = if matches!(fault, Some(FaultAction::InterleaveDpLocate)) {
+        let lose_reply = matches!(fault, Some(FaultAction::LoseAttributeReply));
+        #[cfg(test)]
+        let fault = if lose_reply {
+            assert_eq!(op, opcode::WRITE_ATTRIBUTE);
+            None
+        } else if matches!(fault, Some(FaultAction::InterleaveDpLocate)) {
             assert_eq!(op, opcode::READ_ATTRIBUTE);
             crate::tape::commands::TapeDrive::new(self).deferred_locate(1, None)?;
             None
@@ -1078,7 +1086,9 @@ impl SimTransport {
                         &self.identity,
                     ),
                     #[cfg(test)]
-                    FaultAction::InterleaveDpLocate => unreachable!("already positioned"),
+                    FaultAction::InterleaveDpLocate | FaultAction::LoseAttributeReply => {
+                        unreachable!("handled before fault return")
+                    }
                     FaultAction::InvalidateMediumEvidence | FaultAction::InvalidateGuardedLane => {
                         unreachable!("handled before fault return")
                     }
@@ -1153,6 +1163,11 @@ impl SimTransport {
             } else {
                 st.invalidate_change_evidence();
             }
+        }
+        #[cfg(test)]
+        if lose_reply && outcome.as_ref().is_ok_and(|r| r.status == 0) {
+            st.invalidate_change_evidence();
+            return Err(TapeError::ScsiHost(3));
         }
         // This is positive evidence from the actual modeled device command.
         // Fault-injected early returns never reach this point, even if they

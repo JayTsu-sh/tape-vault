@@ -1,6 +1,7 @@
 mod incremental_home;
 mod ip_readback;
 mod multi_record;
+mod ordinary_home;
 mod paged_publication;
 
 use ip_readback::{IpFault, IpOutcome};
@@ -3959,6 +3960,7 @@ enum BodyCase {
     IncrementalHomeFault(incremental_home::HomeFault),
     IncrementalHomeUnload(IncrementalHome),
     CommonDpFull,
+    OrdinaryHome(ordinary_home::Case),
     PeriodicSgFull(incremental_home::Vcr),
     CommonCold,
     CommonLostReply,
@@ -4395,12 +4397,16 @@ async fn run_body_execution(case: BodyCase) {
     };
     let recovered_writer = worker_home == Some(IncrementalHome::RecoveredWriter);
     use incremental_home::Vcr;
+    let ordinary_copy = match case {
+        BodyCase::OrdinaryHome(scenario) => Some(scenario),
+        _ => None,
+    };
     let periodic_sg = matches!(case, BodyCase::PeriodicSgFull(_));
     let final_vcr = match case {
         BodyCase::PeriodicSgFull(vcr) => vcr,
         _ => Vcr::Valid,
     };
-    let case = if periodic_sg {
+    let case = if periodic_sg || ordinary_copy.is_some() {
         BodyCase::CommonDpFull
     } else if idle_sg || incremental_home || home_fault.is_some() || worker_home.is_some() {
         BodyCase::CommonHot
@@ -4462,7 +4468,8 @@ async fn run_body_execution(case: BodyCase) {
                     | crate::daemon::drive::HomeReturnCase::SgRegistrationChanged
             )
         );
-    let sg_epoch = recovered_writer
+    let sg_epoch = ordinary_copy.is_some()
+        || recovered_writer
         || idle_sg
         || periodic_sg
         || writer_home
@@ -18212,7 +18219,9 @@ async fn run_body_execution(case: BodyCase) {
                         cart.mam.insert((0, 0x0007), (0, 1u32.to_be_bytes().to_vec()));
                     }));
                 }
-                if let Some(fault @ (incremental_home::Writer::ChangedVcr | incremental_home::Writer::Moved)) = writer {
+                if let Some(scenario) = ordinary_copy {
+                    Box::pin(ordinary_home::direct(home_fixture, &device, &intents[1], scenario)).await;
+                } else if let Some(fault @ (incremental_home::Writer::ChangedVcr | incremental_home::Writer::Moved)) = writer {
                     Box::pin(incremental_home::reject_changed_writer(home_fixture, &device, original_writer.unwrap(), fault)).await;
                 } else if writer == Some(incremental_home::Writer::Conflict) {
                     Box::pin(incremental_home::writer_conflict(home_fixture, &device, original_writer.unwrap())).await;
@@ -18316,7 +18325,7 @@ async fn run_body_execution(case: BodyCase) {
                         assert_eq!(*records, written);
                     }
                 }
-                if case == BodyCase::CommonDpFull {
+                if case == BodyCase::CommonDpFull && ordinary_copy.is_none() {
                     let tr = c.db.create_trx().unwrap();
                     assert_eq!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap(), Some(settled));
                     assert!(volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, settled).await.is_err());
@@ -18332,7 +18341,15 @@ async fn run_body_execution(case: BodyCase) {
                         assert_eq!(c.active_upload_result(&intent.request(), route).await.unwrap(), Some(PublishOutcome::AlreadyApplied(1)));
                     }
                 }
-                let mounted = LtfsVolume::mount(&device).unwrap();
+                // After actual PR takeover the former initiator is fenced.
+                let successor;
+                let reader = if ordinary_copy == Some(ordinary_home::Case::LateDrive) {
+                    successor = library.drive_as(0, 2);
+                    &successor
+                } else {
+                    &device
+                };
+                let mounted = LtfsVolume::mount(reader).unwrap();
                 for (intent, source) in intents
                     .iter()
                     .zip(&sources)
