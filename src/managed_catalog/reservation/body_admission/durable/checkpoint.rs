@@ -557,7 +557,7 @@ async fn verify_large_checkpoint_pages(
 
 impl ManagedCatalog {
     #[cfg(test)]
-    async fn seal_deferred_full_checkpoint(
+    pub(in crate::managed_catalog) async fn seal_deferred_full_checkpoint(
         &self,
         intent: &ActiveFileIntent,
         route: ActiveLibraryRoute,

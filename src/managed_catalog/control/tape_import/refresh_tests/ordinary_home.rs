@@ -104,6 +104,116 @@ pub(super) fn assert_dp_first(
     assert_fresh_checkpoint_mam_reads(trace, &[0, 0, 1, 1]);
 }
 
+#[test]
+#[ignore = "隔离 FDB 和模拟 SG，原 v7 结清后同卷追加、按版本读取并归槽"]
+fn ordinary_a2_settled_v7_allows_append_and_versioned_get_before_home() {
+    run_body_fixture(BodyCase::IncrementalHomeUnload(IncrementalHome::AfterV7));
+}
+
+pub(super) async fn original_receipt(
+    c: &ManagedCatalog,
+    route: ActiveLibraryRoute,
+    intent: &crate::managed_catalog::ActiveFileIntent,
+) -> crate::managed_catalog::CommitReceipt {
+    let crate::managed_catalog::UploadReceiptOutcome::Committed(original) = c
+        .active_upload_receipt(&intent.request(), route, 1 << 20)
+        .await
+        .unwrap()
+    else {
+        panic!("原发布回执丢失")
+    };
+    assert_eq!(
+        (original.receipt.file_id, original.version),
+        (intent.file_id, 1)
+    );
+    assert_eq!(original.receipt.operation_id, intent.operation_id);
+    original.receipt
+}
+
+pub(super) async fn v7_history(
+    tr: &foundationdb::Transaction,
+    full: ActiveIndexIdentity,
+) -> Vec<u8> {
+    assert!(!full.incremental);
+    crate::managed_catalog::reservation::require_deferred_ip_catchup_at(tr, full)
+        .await
+        .unwrap();
+    let source = active_volume::deferred_checkpoint_history_at(tr, full)
+        .await
+        .unwrap()
+        .unwrap();
+    let record = tr
+        .get(
+            &active_volume::deferred_maintenance_history_key(full),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((record.len(), record[32]), (323, 7));
+    assert_eq!(record[259..291], source.plan_sha);
+    assert!(
+        tr.get(&active_volume::deferred_ip_catchup_history_key(full), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    record.to_vec()
+}
+
+impl ManagedCatalog {
+    pub(crate) fn fixture_assert_ordinary_home(
+        trace: &[SimCommandTiming],
+        full: ActiveIndexIdentity,
+        request: &crate::managed_catalog::ActiveFileRequest,
+        extent: &Extent,
+        before: &SimCartridge,
+        after: &SimCartridge,
+    ) {
+        let dp = &before.partitions[1].objects;
+        assert_dp_first(trace, full, dp);
+        assert_eq!(after.partitions[1].objects, *dp);
+        let index = |part: usize, block: u64| {
+            let LogicalObject::Record(xml) = &after.partitions[part].objects[block as usize] else {
+                panic!("缺少分区 {part} 的同代 Full 记录")
+            };
+            if part == 1 {
+                assert_eq!(<[u8; 32]>::from(Sha256::digest(xml)), full.sha256);
+            }
+            (LtfsIndex::parse(xml).unwrap(), xml.len())
+        };
+        let (dp, dp_len) = index(1, full.location.start_block);
+        assert!(!dp.incremental);
+        assert_eq!(dp.generation, full.generation);
+        let path = request.ltfs_path().unwrap();
+        let file = dp.find_file(&path).expect("DP Full 缺少追加文件");
+        assert_eq!(file.length, request.expected_size);
+        assert_eq!(file.extents, std::slice::from_ref(extent));
+        let (ip, ip_len) = index(0, crate::ltfs::volume::P0_INDEX_BLOCK);
+        let unload = trace
+            .iter()
+            .position(|cmd| cmd.cdb == cdb::load_unload(false))
+            .unwrap();
+        let readbacks = ip_readback::assert_final_full_readback(
+            &trace[..unload],
+            full.location.start_block,
+            false,
+        );
+        assert_eq!(
+            readbacks,
+            [[0, ip_len, 0], [0, dp_len, 0]],
+            "退带前须实读新 IP、同代 DP 和两端文件标记"
+        );
+        assert!(ip.root == dp.root, "同代 IP/DP 目录不同");
+        assert_eq!(
+            (ip.volume_uuid, ip.generation),
+            (full.volume_uuid, full.generation)
+        );
+        assert!(!ip.incremental);
+        assert_eq!(ip.previous_location, Some(full.location));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Case {
     Direct,
@@ -640,14 +750,7 @@ pub(super) async fn direct(
     volume_write_binding::require_settled_eviction(&tr, serial, volume, full)
         .await
         .unwrap();
-    let source = active_volume::deferred_checkpoint_history_at(&tr, full)
-        .await
-        .unwrap()
-        .unwrap();
-    let record = tr.get(&history, false).await.unwrap().unwrap();
-    assert_eq!((record.len(), record[32]), (323, 7));
-    assert_eq!(record[259..291], source.plan_sha);
-    assert!(tr.get(&copy, false).await.unwrap().is_none());
+    let record = v7_history(&tr, full).await;
     let closed_cursor = tr.get(cursor, false).await.unwrap().unwrap();
     tr.clear(&history);
     tr.set(&copy, &record);

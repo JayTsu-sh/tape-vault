@@ -1,8 +1,9 @@
 //! Test-only successor on the original simulated drive and FDB return task.
 use super::*;
+use crate::ltfs::index::Extent;
 use crate::ltfs::volume::DeferredCheckpointDescription;
 use crate::scsi::onboarding_test_fixture::{
-    FaultAction, SimCartridge, SimCommandTiming, SimLibrary, SimTimingHandle,
+    FaultAction, SimCartridge, SimCommandTiming, SimLibrary, SimTimingHandle, SimTransport,
 };
 
 pub(super) struct JointReadFault {
@@ -189,7 +190,25 @@ struct Successor {
     active: ActiveDrive,
     next: Arc<Permission>,
     timing: SimTimingHandle,
-    positions: Arc<std::sync::Mutex<Vec<(u8, usize)>>>,
+    positions: ReadPositions,
+}
+
+type ReadPositions = Arc<std::sync::Mutex<Vec<(u8, usize)>>>;
+
+fn observe_reads(raw: &mut SimTransport, library: &SimLibrary) -> ReadPositions {
+    use crate::scsi::cdb::opcode;
+    let positions = ReadPositions::default();
+    let observed = positions.clone();
+    let observer = library.clone();
+    raw.before_command = Some(Box::new(move |cdb| {
+        if cdb[0] == opcode::READ_6 {
+            observed
+                .lock()
+                .unwrap()
+                .push(observer.fixture_read_position(0));
+        }
+    }));
+    positions
 }
 
 async fn fence_successor(
@@ -197,7 +216,6 @@ async fn fence_successor(
     library: &SimLibrary,
     owner: &DriveReadOwner,
 ) -> Successor {
-    use crate::scsi::cdb::opcode;
     let round = owner.claim.round + 1;
     let next = Arc::new(Permission::default());
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -214,17 +232,7 @@ async fn fence_successor(
     let mut raw = library
         .drive_as(0, u32::from(successor.node))
         .fixture_sg_epoch();
-    let positions = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let observed = positions.clone();
-    let observer = library.clone();
-    raw.before_command = Some(Box::new(move |cdb| {
-        if cdb[0] == opcode::READ_6 {
-            observed
-                .lock()
-                .unwrap()
-                .push(observer.fixture_read_position(0));
-        }
-    }));
+    let positions = observe_reads(&mut raw, library);
     raw.start_timing(Instant::now());
     let timing = raw.fixture_timing_handle();
     let slot = std::sync::Mutex::new(Some(raw));
@@ -468,6 +476,7 @@ pub(crate) enum IncrementalHome {
     Return,
     HiddenTail,
     RecoveredWriter,
+    AfterV7,
 }
 
 fn incremental_drive(
@@ -481,8 +490,6 @@ fn incremental_drive(
     use crate::scsi::cdb::{locate_eod_16, opcode};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut raw = library.drive(0).fixture_sg_epoch();
-    raw.start_timing(Instant::now());
-    let timing = raw.fixture_timing_handle();
     let attributes = AtomicUsize::new(0);
     let other = library.drive(0);
     let media = library.clone();
@@ -516,6 +523,16 @@ fn incremental_drive(
             assert_eq!(media.cartridge(&id).unwrap().vcr, before.vcr);
         }
     }));
+    serving_writer(raw, owner, epoch)
+}
+
+fn serving_writer(
+    raw: SimTransport,
+    owner: &DriveReadOwner,
+    epoch: u64,
+) -> (ActiveDrive, Arc<Permission>, SimTimingHandle) {
+    raw.start_timing(Instant::now());
+    let timing = raw.fixture_timing_handle();
     let permit = Arc::new(Permission::default());
     let deadline = Instant::now() + Duration::from_secs(120);
     for phase in [Phase::Fencing, Phase::Execution, Phase::Serving] {
@@ -560,6 +577,167 @@ fn require_clean_writer_home(commands: &[SimCommandTiming], partition: u8) {
     );
 }
 
+async fn append_and_read(
+    worker: &Worker,
+    active: &mut ActiveDrive,
+    permit: &Permission,
+    pool: uuid::Uuid,
+    barcode: &str,
+    (timing, positions): (&SimTimingHandle, &ReadPositions),
+) -> (ActiveIndexIdentity, ActiveFileRequest, Extent) {
+    use crate::daemon::executor::write_queue::WriteArrival;
+    use crate::managed_catalog::{ContentDigest, UploadReceiptOutcome};
+    use crate::scsi::cdb::opcode;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let owner = active.owner.clone().unwrap();
+    let control = &worker.control;
+    let catalog = &control.catalog;
+    let route = control.route;
+    let data = vec![0x57; 512 << 10];
+    let digest = Sha256::digest(&data).into();
+    let spec = ActiveUploadSpec {
+        pool_id: pool,
+        path: b"/after-v7".to_vec(),
+        operation_id: uuid::Uuid::new_v4(),
+        expected_version: None,
+        size: data.len() as u64,
+        digest: ContentDigest::Sha256(digest),
+    };
+    let request = catalog
+        .prepare_active_upload(
+            &control.serial,
+            route,
+            active.writer.unwrap(),
+            barcode,
+            &spec,
+        )
+        .await
+        .unwrap()
+        .request();
+    let (body, sender) = WriteBody::try_stream().unwrap();
+    crate::daemon::http::receive_stream(
+        axum::body::Body::from(data.clone()),
+        sender,
+        spec.size,
+        digest,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    let (reply, received) = mpsc::channel();
+    let write = QueuedWrite {
+        request: request.clone(),
+        queue: WriteArrival {
+            independent: true,
+            parent_plan_free: true,
+            at: Instant::now(),
+        },
+        body,
+        reply,
+    };
+    let lost = Box::pin(worker.write_loaded(active, permit, vec![write], None)).await;
+    assert_eq!(lost, None);
+    let version = received.try_recv().unwrap().unwrap();
+    assert_eq!(version, 1);
+    let UploadReceiptOutcome::Committed(original) = catalog
+        .active_upload_receipt(&request, route, 1 << 20)
+        .await
+        .unwrap()
+    else {
+        panic!("追加缺少原发布回执")
+    };
+    assert_eq!(
+        (original.receipt.file_id, original.version),
+        (request.file_id, version)
+    );
+    assert_eq!(original.receipt.volume_id, owner.volume);
+    assert_eq!(original.receipt.operation_id, spec.operation_id);
+    assert_eq!(original.receipt.content_digest, spec.digest);
+    assert_eq!(original.receipt.size, spec.size);
+    assert!(
+        Box::pin(worker.checkpoint_pending_deferred_body(active, permit, || true))
+            .await
+            .unwrap()
+    );
+    let full = catalog
+        .observed_active_volume_index(&control.serial, owner.volume)
+        .await
+        .unwrap();
+    assert!(!full.incremental, "周期维护须生成新的 DP Full");
+    assert_eq!(full.generation, original.receipt.volume_generation);
+
+    let path = crate::managed_catalog::pool_catalog_path(pool, &spec.path).unwrap();
+    let source = catalog
+        .resolve_active_read_source_for_drive(&control.serial, &path, route, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = source.metadata();
+    assert_eq!((meta.id, meta.head.version), (request.file_id, version));
+    let layout = source.body_layout(catalog, 1 << 20).await.unwrap().unwrap();
+    let [extent] = layout.extents() else {
+        panic!("追加正文应在单一 extent 内")
+    };
+    assert_eq!(extent.partition, full.location.partition);
+    assert_eq!(extent.byte_count, spec.size);
+
+    let get_start = timing.lock().unwrap().as_ref().unwrap().1.len();
+    let read_start = positions.lock().unwrap().len();
+    worker
+        .read_drive(Some(active), owner.claim.round, owner.volume, None)
+        .await
+        .unwrap();
+    let _activity = permit.begin_device_activity(active.claim.round).unwrap();
+    let start = active.device.session_epoch();
+    let tracked = crate::daemon::executor::monitor::Tracked::new(&active.device, "read");
+    let mut saved = active.read_session.take();
+    let mut file = worker
+        .reader_on(&tracked, active.claim, permit)
+        .read_loaded_with_session(
+            &owner,
+            &path,
+            pool,
+            worker.files.spool_dir(),
+            (&mut saved, active.recalled_label.take()),
+            Some((request.file_id, version)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    worker
+        .note_catalog_read(&owner, permit, &active.device, &tracked, true)
+        .await;
+    active.finish_catalog_read(saved, start, route, true);
+    active.finish_checkpoint_read(route, None, true);
+    let mut actual = Vec::new();
+    file.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual.as_slice(), data.as_slice());
+    // Pair each READ with the simulator's actual position, including cold label reads.
+    let log = timing.lock().unwrap();
+    let get = &log.as_ref().unwrap().1[get_start..];
+    let reads = get.iter().filter(|cmd| cmd.cdb[0] == opcode::READ_6);
+    let positions = &positions.lock().unwrap()[read_start..];
+    assert_eq!(reads.clone().count(), positions.len());
+    let mut labels = std::collections::BTreeSet::new();
+    let mut body = Vec::new();
+    for (cmd, &(partition, block)) in reads.zip(positions) {
+        let bytes = cmd.transferred_bytes.unwrap();
+        if block as u64 == crate::ltfs::volume::LABEL_BLOCK {
+            assert!(bytes > 0 && labels.insert(partition));
+        } else {
+            assert_eq!(cmd.status, Some(0));
+            body.push((partition, block as u64, bytes as u64));
+        }
+    }
+    assert_eq!(
+        body,
+        [(1, extent.start_block, extent.byte_count)],
+        "GET 只能按 FDB 布局读取正文与必要卷标"
+    );
+    (full, request, extent.clone())
+}
+
 pub(crate) async fn fixture_incremental_gap(
     control: DeviceCatalog,
     owner: DriveReadOwner,
@@ -585,6 +763,7 @@ pub(crate) async fn fixture_incremental_gap(
     let hidden_tail = scenario == IncrementalHome::HiddenTail;
     let moves = library.move_commands();
     let end_checks = Arc::new(AtomicUsize::new(0));
+    let mut positions = None;
     let (worker, mut active, permit, timing) = if scenario == IncrementalHome::RecoveredWriter {
         // No home request yet. The next serving writer must settle the
         // incremental head during ordinary recovery of the loaded cartridge.
@@ -638,6 +817,11 @@ pub(crate) async fn fixture_incremental_gap(
         );
         drop(recovered);
         (worker, active, next, timing)
+    } else if scenario == IncrementalHome::AfterV7 {
+        let mut raw = library.drive(0).fixture_sg_epoch();
+        positions = Some(observe_reads(&mut raw, library));
+        let (active, permit, timing) = serving_writer(raw, &owner, epoch);
+        (worker, active, permit, timing)
     } else {
         let (active, permit, timing) = incremental_drive(
             &owner,
@@ -654,6 +838,39 @@ pub(crate) async fn fixture_incremental_gap(
     let serial = &worker.control.serial;
     let route = worker.control.route;
     assert_eq!(catalog.fixture_confirmed_unload(owner.volume).await, None);
+    let follow = if let Some(positions) = positions {
+        let (full, request, extent) = Box::pin(append_and_read(
+            &worker,
+            &mut active,
+            &permit,
+            pool,
+            barcode,
+            (&timing, &positions),
+        ))
+        .await;
+        let before = library.cartridge(barcode).unwrap();
+        let eod = before.partitions[1].objects.len() as u64;
+        catalog
+            .verify_append_tail(serial, route, epoch, full, eod)
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .writer_return_plan(
+                    serial,
+                    route,
+                    epoch,
+                    owner.volume,
+                    owner.claim.reservation()
+                )
+                .await
+                .unwrap(),
+            crate::managed_catalog::WriterReturnPlan::IpOnly
+        ));
+        Some((full, request, extent, before))
+    } else {
+        None
+    };
     let home_start = timing.lock().unwrap().as_ref().unwrap().1.len();
     let partition = library.fixture_read_position(0).0;
     let (changer, request, plan) = home_plan(&worker, &owner, library, pool, barcode).await;
@@ -691,11 +908,70 @@ pub(crate) async fn fixture_incremental_gap(
     assert!(pending.ordinary_managed_home());
     assert_eq!(pending.writer_epoch, active.writer);
     let result = Box::pin(worker.unload_for_move(&mut active, &permit)).await;
-    let (_, log) = timing.lock().unwrap().take().unwrap();
-    let commands = &log[home_start..];
+    let (_, mut log) = timing.lock().unwrap().take().unwrap();
+    let mut home = log.split_off(home_start);
+    if follow.is_some() {
+        // SPACE and the last READ POSITION are bracketed by PR checks.
+        // After VCR, keep its closing check, the writer boundary proof and
+        // the independent pre-UNLOAD check. Earlier pairs cannot stand in.
+        for (op, pairs) in [(opcode::READ_POSITION, 2), (opcode::LOAD_UNLOAD, 3)] {
+            let at = home.iter().rposition(|cmd| cmd.cdb[0] == op).unwrap();
+            let checks: Vec<_> = home[at - 2 * pairs..at]
+                .iter()
+                .map(|cmd| {
+                    assert_eq!(cmd.cdb[0], opcode::PERSISTENT_RESERVE_IN);
+                    assert_eq!(cmd.status, Some(0));
+                    (cmd.cdb[1], cmd.transferred_bytes.unwrap())
+                })
+                .collect();
+            // READ KEYS (one key) and READ RESERVATION (one holder).
+            assert_eq!(checks, [(0, 16), (1, 24)].repeat(pairs));
+        }
+        home.retain(|cmd| {
+            if cmd.cdb[0] != opcode::PERSISTENT_RESERVE_IN {
+                return true;
+            }
+            assert_eq!(cmd.status, Some(0));
+            false
+        });
+        // The worker also confirms the SG EOD and VCR after settlement.
+        // Check that extra read at the unload boundary before comparing
+        // the full remaining command stream to the bare A2 checkpoint.
+        let last = home
+            .iter()
+            .rposition(|cmd| cmd.cdb[0] == opcode::READ_ATTRIBUTE)
+            .unwrap();
+        let vcr = home.remove(last);
+        assert_eq!(vcr.status, Some(0));
+        assert_eq!(vcr.cdb[7], 0);
+        assert_eq!(vcr.cdb[8..10], crate::ltfs::mam::ATTR_VCR.to_be_bytes());
+        assert_eq!(home[last - 2].cdb, crate::scsi::cdb::space(3, 0));
+        assert_eq!(home[last - 1].cdb[0], opcode::READ_POSITION);
+        assert!(
+            home[last..]
+                .iter()
+                .any(|cmd| cmd.cdb[0] == opcode::LOAD_UNLOAD)
+        );
+    }
+    let commands = home.as_slice();
     if scenario == IncrementalHome::RecoveredWriter {
         assert!(result.is_ok(), "{result:?}");
         require_clean_writer_home(commands, partition);
+    } else if let Some((full, request, extent, before)) = follow {
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(partition, 1);
+        crate::managed_catalog::ManagedCatalog::fixture_assert_ordinary_home(
+            commands,
+            full,
+            &request,
+            &extent,
+            &before,
+            &library.cartridge(barcode).unwrap(),
+        );
+        assert_eq!(
+            catalog.active_upload_result(&request, route).await.unwrap(),
+            Some(PublishOutcome::AlreadyApplied(1))
+        );
     } else {
         assert_eq!(end_checks.load(Ordering::SeqCst), 2, "{result:?}");
     }

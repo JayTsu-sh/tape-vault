@@ -4395,6 +4395,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::IncrementalHomeUnload(scenario) => Some(scenario),
         _ => None,
     };
+    let follow_v7 = worker_home == Some(IncrementalHome::AfterV7);
     let recovered_writer = worker_home == Some(IncrementalHome::RecoveredWriter);
     use incremental_home::Vcr;
     let ordinary_copy = match case {
@@ -4406,7 +4407,7 @@ async fn run_body_execution(case: BodyCase) {
         BodyCase::PeriodicSgFull(vcr) => vcr,
         _ => Vcr::Valid,
     };
-    let case = if periodic_sg || ordinary_copy.is_some() {
+    let case = if periodic_sg || ordinary_copy.is_some() || follow_v7 {
         BodyCase::CommonDpFull
     } else if idle_sg || incremental_home || home_fault.is_some() || worker_home.is_some() {
         BodyCase::CommonHot
@@ -4469,6 +4470,7 @@ async fn run_body_execution(case: BodyCase) {
             )
         );
     let sg_epoch = ordinary_copy.is_some()
+        || follow_v7
         || recovered_writer
         || idle_sg
         || periodic_sg
@@ -18004,6 +18006,14 @@ async fn run_body_execution(case: BodyCase) {
                     if final_vcr == Vcr::Missing {
                         incremental_home::omit_final_vcr(&device);
                     }
+                    if follow_v7 {
+                        // Date the original plan before sealing it, so the next ordinary
+                        // periodic turn is due for a Full without sleeping five minutes.
+                        let first = volume.prepare_periodic_deferred_checkpoint(
+                            "2020-01-02T00:00:00.000000000Z".into(), true,
+                        ).unwrap();
+                        c.seal_deferred_full_checkpoint(&next, route, epoch, &first).await.unwrap();
+                    }
                     let checkpoint = Box::pin(c.checkpoint_continuous_deferred_body_policy(
                         &next,
                         route,
@@ -18149,7 +18159,7 @@ async fn run_body_execution(case: BodyCase) {
                     );
                     // Replaying a checkpoint performs a real recovery mount.
                     // Keep that invalidation in the separate stale-writer case.
-                    if idle_sg || recovered_writer || (writer_home && !stale_writer) { continue; }
+                    if idle_sg || recovered_writer || follow_v7 || (writer_home && !stale_writer) { continue; }
                     assert_eq!(
                         Box::pin(c.checkpoint_published_deferred_body(
                             leader,
@@ -18178,6 +18188,18 @@ async fn run_body_execution(case: BodyCase) {
                         active_volume::deferred_ip_debt_at(&c.db.create_trx().unwrap(), volume_id).await.unwrap(),
                         Some(settled),
                     );
+                    let history = if follow_v7 {
+                        device.start_timing(std::time::Instant::now());
+                        let first = Box::pin(c.checkpoint_ip_for_unload(
+                            &serial, route, epoch, volume_id, reservation, &device, true, || true,
+                        )).await.unwrap().unwrap();
+                        assert_eq!(first.index, settled);
+                        ordinary_home::assert_dp_first(&device.finish_timing(), settled, &dp);
+                        let tr = c.db.create_trx().unwrap();
+                        volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, settled).await.unwrap();
+                        let record = ordinary_home::v7_history(&tr, settled).await;
+                        Some((record, ordinary_home::original_receipt(&c, route, &next).await))
+                    } else { None };
                     Box::pin(crate::daemon::drive::fixture_incremental_gap(
                         crate::daemon::executor::DeviceCatalog {
                             catalog: std::sync::Arc::new(c.clone()), serial:serial.clone(),route,storage:Default::default(),
@@ -18186,13 +18208,18 @@ async fn run_body_execution(case: BodyCase) {
                         crate::daemon::file_service::FileService::new(root.join("spool")).unwrap(),
                         &library, scenario,
                     )).await;
-                    if recovered_writer {
+                    if recovered_writer || follow_v7 {
                         let head = c.observed_active_volume_index(&serial, volume_id).await.unwrap();
                         assert!(!head.incremental);
                         assert_eq!(head.generation, settled.generation + 1);
                         let tr = c.db.create_trx().unwrap();
                         assert!(active_volume::deferred_ip_debt_at(&tr, volume_id).await.unwrap().is_none());
                         volume_write_binding::require_settled_eviction(&tr, &serial, volume_id, head).await.unwrap();
+                        if let Some((history, receipt)) = history {
+                            ordinary_home::v7_history(&tr, head).await;
+                            assert_eq!(ordinary_home::v7_history(&tr, settled).await, history);
+                            assert_eq!(ordinary_home::original_receipt(&c, route, &next).await, receipt);
+                        }
                         for intent in intents.iter().chain(std::iter::once(&next)) {
                             let path = intent.ltfs_path().unwrap();
                             let Some(ResolvedPath::File { id, head, copy, .. }) =
