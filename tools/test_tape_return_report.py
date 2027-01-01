@@ -1,0 +1,658 @@
+"""按受管归槽原任务验证离线时间报告。"""
+import unittest
+
+import tape_return_report as report
+from tape_unload_audit import (
+    GOOD, UNLOAD, VCR, VCI, SYNC, locate, WRITE_VCI, LEADING_MARK, TRAILING_MARK,
+    FULL_STATUS, TEST_READY, POLL_QUERIES, POSITION, INDEX_READ, CHECK, MODE_DEVICE,
+)
+
+
+def events():
+    request = dict(epoch=1, operation="op", change=dict(kind="media-move", destination="homeslot",
+                                              barcode="vol", volume="v"))
+    task = dict(operation="op", request=request, status="queued")
+    result = {"from": 1, "to": 1007, "barcode": "vol", "home_address": 1007}
+    def event(i, response, method='GET'):
+        return dict(url="/tasks/1/op", method=method, status=202 if method=='POST' else 200,
+                    elapsed_s=0.25, start_ns=i * 10**9,
+                    response=dict(response, library_serial="library", namespace="ns"))
+    return [event(0, dict(tape=dict(barcode="vol", address=1, volume_uuid="v"))),
+            event(1, task, 'POST'), event(3, task),event(5, task),event(7, task),event(9, dict(task,status="succeeded",result=result)),
+            event(10,dict(tape=dict(barcode="vol", address=1007,volume_uuid="v")))]
+
+
+def cmd(at, cdb, phase="unload", device="TD8", ms="500"):
+    return dict(node="one", device=device, source="fg", cdb_hex=cdb.hex(), status=GOOD,
+                offset_s=str(at), duration_ms=ms, phase=phase)
+
+
+def tail():
+    return [cmd(6, UNLOAD), cmd(8, bytes.fromhex("a5000000000103ef00000000"),device="robot")]
+
+
+def polled_unload(writer_epoch=None):
+    trace = events()
+    for event, phase in zip(trace[2:5], ("unloading", "unloading", "moving")):
+        unload = dict(volume="v", command="original-unload", writer_epoch=writer_epoch,
+                      settled=phase == "moving")
+        step = dict(phase=phase, unload=unload)
+        if phase == "moving":
+            step["command"] = "original-move"
+        event["response"].update(status="running", execution=step)
+    return trace
+
+
+def full_pair():
+    dp = [cmd(-.5, locate(1), "forced_dp", ms="250"),
+          cmd(-.25, LEADING_MARK, "forced_dp", ms="250"),
+          cmd(0, bytes.fromhex("0a0000004100"), "forced_dp", ms="250"),
+          cmd(.25, TRAILING_MARK, "forced_dp", ms="250"), cmd(.5, SYNC, "forced_dp")]
+    ip = [cmd(1, locate(0, 4), "ip"), cmd(1.5, LEADING_MARK, "ip"),
+          cmd(2, bytes.fromhex("0a0000004000"), "ip", ms="250"),
+          cmd(2.25, TRAILING_MARK, "ip", ms="250"), cmd(2.5, SYNC, "ip"), cmd(3, VCR, "ip")]
+    for part in (0, 1):
+        ip.extend([cmd(3.5+part, WRITE_VCI[part], "ip"), cmd(4+part, VCI[part], "ip")])
+    return dp, ip
+
+
+class ReturnTiming(unittest.TestCase):
+    def test_clean_role_has_no_attribute_writes_and_counts_client_only_once(self):
+        for role in ["B-read", "B-write"]:
+            row = report.measure(role, events(), tail())
+            self.assertEqual(row["client_s"],10.25)
+            self.assertEqual(row["wait_move_s"],1.5)
+            self.assertEqual(row["move_s"],0.5)
+            self.assertEqual(row["forced"]["attribute_writes"],0)
+            self.assertIsNone(row["forced"]["vci_window_s"])
+            self.assertIsNone(row["periodic"])
+            self.assertFalse(row["authorization"])
+
+    def test_client_edges_are_individually_known_only_on_a_shared_timeline(self):
+        issued = [cmd(2, TEST_READY, "ip")] + tail()
+        stages = dict(all=dict(total=3, s=11.25), ip=dict(total=1, s=5), unload=dict(total=2, s=5.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        sample = report.measure("B-read", events(), issued, capture)
+        self.assertEqual(sample["client_to_drive_s"], 1)
+        self.assertEqual(sample["move_to_client_s"], 2.75)
+        self.assertEqual(sample["client_edges_s"], 3.75)
+        unknown = report.measure("B-read", events(), issued)
+        self.assertIsNone(unknown["client_to_drive_s"])
+        self.assertIsNone(unknown["move_to_client_s"])
+
+    def test_role_comes_from_the_original_unload_even_when_the_receipt_omits_it(self):
+        writer = (1 << 63) + 1
+        for scenario, epoch, role in (("B-read", None, "reader"), ("B-write", writer, "writer")):
+            sample = report.measure(scenario, polled_unload(epoch), tail())
+            self.assertEqual(sample["unload_role"], role)
+            self.assertEqual(sample["scenario_source"], "operator")
+            with self.assertRaises(ValueError):
+                report.measure(scenario, polled_unload(None if epoch else writer), tail())
+            self.assertIsNone(report.measure(scenario, events(), tail())["unload_role"])
+        for epoch in (0, True, "1", 1 << 64):
+            with self.assertRaises(ValueError):
+                report.measure("B-write", polled_unload(epoch), tail())
+        with self.assertRaises(ValueError):
+            report.measure("A2", polled_unload(), full_pair()[1] + tail())
+
+    def test_polled_unload_keeps_original_volume_command_epoch_and_settlement(self):
+        epoch = (1 << 63) + 1
+        for i, updates in ((2, dict(volume="other")), (3, dict(command="reissued")),
+                           (4, dict(writer_epoch=epoch+1)), (4, dict(settled=False)),
+                           (2, dict(settled=True)), (3, dict(settled=1))):
+            trace = polled_unload(epoch)
+            trace[i]["response"]["execution"]["unload"].update(updates)
+            with self.subTest(changes=updates), self.assertRaises(ValueError):
+                report.measure("B-write", trace, tail())
+        trace = polled_unload(epoch)
+        trace[3]["response"]["execution"].update(phase="moving", command="other-move")
+        trace[3]["response"]["execution"]["unload"]["settled"] = True
+        with self.assertRaises(ValueError):
+            report.measure("B-write", trace, tail())
+        sample = report.measure("B-write", polled_unload(epoch), tail())
+        self.assertTrue(sample["unload_settled"])
+        self.assertIsNone(report.measure("B-write", events(), tail())["unload_settled"])
+        for field in ("writer_epoch", "command", "volume"):
+            trace = polled_unload(epoch)
+            for event in trace[2:5]:
+                del event["response"]["execution"]["unload"][field]
+            self.assertIsNone(report.measure("B-write", trace, tail())["unload_role"])
+
+    def test_settled_unload_cannot_precede_the_device_completion(self):
+        stages = dict(all=dict(total=2, s=10.25), unload=dict(total=2, s=4.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        self.assertTrue(report.measure("B-read", polled_unload(), tail(), capture)["unload_settled"])
+        early = polled_unload()
+        early[3]["response"]["execution"]["unload"]["settled"] = True
+        with self.assertRaises(ValueError):
+            report.measure("B-read", early, tail(), capture)
+        wrong = polled_unload()
+        wrong[3]["response"]["epoch"] = 2
+        with self.assertRaises(ValueError):
+            report.measure("B-read", wrong, tail(), capture)
+
+    def test_debt_scenarios_measure_only_final_pair_and_keep_maintenance_separate(self):
+        for key in ('A1', 'A2', 'A3'):
+            dp, ip = full_pair()
+            work = ip if key == "A2" else dp + ip
+            rows = [cmd(-2, VCR, "dp")] + work + tail()
+            if key != "A2":
+                wrong = [dict(r) for r in rows]
+                wrong[2]['cdb_hex'], wrong[3]['cdb_hex'] = wrong[3]['cdb_hex'], wrong[2]['cdb_hex']
+                with self.assertRaises(ValueError):
+                    report.measure(key, events(), wrong)
+            result = report.measure(key, events(), rows)
+            self.assertEqual(result["forced"]["vci_window_s"],1.5)
+            self.assertEqual(result["periodic"]["vcr_s"],0.5)
+            self.assertEqual(result["forced"]["write_attribute_s"],1.0)
+            self.assertEqual(result["forced"]["vcr_s"],0.5)
+            self.assertEqual(result["client_s"],10.25)
+            with self.assertRaises(ValueError):
+                report.measure(key, events(), rows[:-3]+tail())
+
+    def test_a2_requires_one_ip_commit_and_exact_vci_pair(self):
+        _, ip = full_pair()
+        self.assertEqual(report.measure("A2", events(), ip + tail())["forced"]["index_writes"], 1)
+        for pos, replacement in [(0, locate(1, 4)), (0, locate(0, 5)), (1, TRAILING_MARK),
+                                 (2, bytes.fromhex("0a0008000100")), (3, LEADING_MARK),
+                                 (6, bytes.fromhex("8d0000000000000000000000004f0000"))]:
+            bad = ip.copy()
+            bad[pos] = dict(ip[pos], cdb_hex=replacement.hex())
+            with self.subTest(pos=pos, replacement=replacement), self.assertRaises(ValueError):
+                report.measure("A2", events(), bad + tail())
+        for pos in range(len(ip)):
+            with self.subTest(missing=pos), self.assertRaises(ValueError):
+                report.measure("A2", events(), ip[:pos] + ip[pos+1:] + tail())
+        for extra in (LEADING_MARK, SYNC, locate(1), bytes.fromhex("0a0000004000")):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                report.measure("A2", events(), [cmd(.5, extra, "ip")] + ip + tail())
+
+    def test_a2_checks_the_old_index_and_readbacks_around_ip_overwrite(self):
+        records = [POSITION, *([INDEX_READ, POSITION] * 3)]
+        dp = [locate(1, 44), *records, locate(1), POSITION]
+        ip = [locate(0, 4), *records, locate(0), POSITION]
+        admission = [TEST_READY, MODE_DEVICE, VCR, VCR, *VCI]
+        prepare = [POSITION, SYNC, POSITION, *dp, locate(1, 2), report.LABEL_READ,
+                   locate(0, 2), report.LABEL_READ, *ip]
+        commit = [locate(0, 4), MODE_DEVICE, POSITION, LEADING_MARK, bytes.fromhex("0a0000004000"),
+                  TRAILING_MARK, POSITION, SYNC, POSITION, *ip, VCR]
+        pair = [VCI[0], WRITE_VCI[0], VCI[0], VCI[1], WRITE_VCI[1], VCI[1]]
+        finish = [*ip, *dp, VCR, FULL_STATUS, POSITION, VCR]
+
+        def measure(raw):
+            rows = [cmd(i/32, c, "ip", ms="20") for i, c in enumerate(raw)]
+            for row in rows:
+                if row["cdb_hex"] == INDEX_READ.hex():
+                    row["status"] = CHECK
+            return report.measure("A2", events(), rows + tail())["forced"]
+
+        for first in (dp, [POSITION, *dp], dp[1:]):
+            raw = admission + first + prepare + commit + pair + finish
+            self.assertEqual(measure(raw)["index_writes"], 1)
+        prefix = admission + dp + prepare
+        for bad in (commit[1:], commit[:3] + commit[4:], commit[:7] + commit[8:],
+                    commit[:9] + commit[-1:]):
+            with self.assertRaises(ValueError):
+                measure(prefix + bad + pair + finish)
+        for bad in (pair[1:], pair[:3] + pair[4:], pair + finish[:-1]):
+            with self.assertRaises(ValueError):
+                measure(prefix + commit + bad + finish)
+
+    def test_periodic_end_measures_both_dp_flushes_with_direct_vcr_on_either_side(self):
+        def flush(phase, start, end):
+            raw = [LEADING_MARK, bytes.fromhex("0a0000004000"), TRAILING_MARK,
+                   POSITION, SYNC, VCR, *WRITE_VCI, POSITION, *VCI, *end, FULL_STATUS]
+            return [cmd(start+i, c, phase, ms="120" if c == locate(1) else "500")
+                    for i, c in enumerate(raw)]
+
+        first = flush("firstdp", -40, [VCR, locate(1), POSITION])
+        second = flush("dp", -20, [locate(1), POSITION, VCR])
+        dp, ip = full_pair()
+        data = report.measure("A1", events(), first + second + dp + ip + tail())
+        for name, late in (("first_periodic", False), ("periodic", True)):
+            self.assertEqual(data[name]["dp_end"], dict(vcr_after_position=late,
+                             locate_s=0.12, from_vci_readback_s=4.0))
+        for broken in (second[:-1], second[:-2] + second[-1:], second[:11] + second[12:],
+                       second[1:], second[:2] + second[4:]):
+            self.assertIsNone(report.measure("A1", events(), broken + dp + ip + tail())
+                              ["periodic"]["dp_end"])
+
+        keys = cmd(-6, bytes.fromhex("5e000000000000040000"), "dp")
+        holder = cmd(-5, bytes.fromhex("5e010000000000040000"), "dp")
+        for guard in ([keys], [holder], [dict(holder, offset_s="-6"), dict(keys, offset_s="-5")],
+                      [keys, holder, dict(keys, offset_s="-4")]):
+            sample = second[:-1] + guard + dp + ip + tail()
+            self.assertIsNone(report.measure("A1", events(), sample)["periodic"]["dp_end"])
+        paired = second[:-1] + [keys, holder, cmd(-4, FULL_STATUS, "dp")] + dp + ip + tail()
+        self.assertTrue(report.measure("A1", events(), paired)["periodic"]["dp_end"]["vcr_after_position"])
+        for guard in ([keys], [holder], [dict(holder, offset_s="-6"), dict(keys, offset_s="-5")]):
+            sample = first[:-1] + [dict(row, phase="firstdp") for row in guard] + dp + ip + tail()
+            self.assertIsNone(report.measure("A1", events(), sample)["first_periodic"]["dp_end"])
+        sample = first[:-1] + [dict(row, phase="firstdp") for row in (keys, holder)] + dp + ip + tail()
+        self.assertFalse(report.measure("A1", events(), sample)["first_periodic"]["dp_end"]["vcr_after_position"])
+
+    def test_periodic_commands_cannot_run_into_client_return_window(self):
+        for phase in ("firstdp", "dp"):
+            capture = dict(clock=[1, 2, 3], stages={"all": {"total": 3, "s": 10.25},
+                           phase: {"total": 1}, "unload": {"total": 2, "s": 4.25}},
+                           **{"return": 10.25})
+            with self.assertRaises(ValueError):
+                report.measure("B-write", events(), [cmd(-.2, FULL_STATUS, phase)] + tail(), capture)
+
+    def test_reject_wrong_task_order_or_missing_receipt(self):
+        bad = events()
+        bad[-2]['response']['operation'] = 'wrong'
+        for trace, issued in [(bad,tail()),(events()[:-1],tail()),(events(),tail()[:1]),
+                              (events(),[cmd(8, UNLOAD),tail()[1]])]:
+            with self.assertRaises((KeyError,ValueError)):
+                report.measure('B-read',trace,issued)
+
+    def test_move_must_finish_by_first_success_and_success_cannot_regress(self):
+        stages = dict(all=dict(total=2, s=10.25), unload=dict(total=2, s=4.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        trace = events()
+        trace[-3]["response"] = trace[-2]["response"]
+        with self.assertRaises(ValueError):
+            report.measure("B-read", trace, tail(), capture)
+        trace[-4]["start_ns"] = 5500000000
+        trace[-3]["start_ns"] = 8250000000  # 首次成功响应恰在 MOVE 完成时返回。
+        self.assertEqual(report.measure("B-read", trace, tail(), capture)["move_s"], .5)
+        for status in ("queued", "running"):
+            retry = dict(trace[2], start_ns=8600000000, response=dict(trace[2]["response"], status=status))
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                report.measure("B-read", trace[:-2] + [retry] + trace[-2:], tail(), capture)
+        late = [tail()[0], dict(tail()[1], offset_s="9")]
+        with self.assertRaises(ValueError):
+            report.measure("B-read", events(), late, capture)
+
+    def test_reject_truncated_and_unaligned_multi_host_capture(self):
+        issued = tail()
+        issued[1]["node"] = "other"
+        with self.assertRaises(ValueError):
+            report.measure("B-read", events(), issued)
+        capture = dict(clock=[1, 2, 3], stages={"all":{"total":2,"s":10.25},"unload":{"total":2,"s":4.25}}, **{"return":10.25})
+        self.assertEqual(report.measure("B-read", events(), issued, capture)["move_s"], 0.5)
+        capture["stages"]["all"]["total"] = 3
+        with self.assertRaises(ValueError):
+            report.measure("B-read", events(), issued, capture)
+
+    def test_reject_bad_device_or_client_evidence(self):
+        failed = dict(cmd(2, locate(0, 2)), status="SAM_STAT_CHECK_CONDITION")
+        for row in (failed, cmd(1,b'\x92'),dict(cmd(2,SYNC),source='bg'),dict(cmd(3,SYNC),source='other')):
+            with self.assertRaises(ValueError):
+                report.measure("B-read", events(), [row]+tail())
+        bad = events()
+        bad[1]["elapsed_s"] = 100
+        with self.assertRaises(ValueError):
+            report.measure("B-write",bad,tail())
+
+    def test_joint_home_separates_dp_and_ip_commit_from_later_barriers(self):
+        dp, ip = full_pair()
+        for role in ("A1", "A3"):
+            result = report.measure(role, events(), dp + ip + tail())
+            self.assertIsNone(result["periodic"])
+            joint = result["forced"]["joint"]
+            self.assertEqual(joint["dp_write_to_barrier_s"], 1)
+            self.assertEqual(joint["between_s"], 1)
+            self.assertEqual(joint["ip_write_to_barrier_s"], 1)
+            self.assertEqual(joint["after_vci"]["barrier_partitions"], [])
+            self.assertEqual(joint["after_vci"]["path"], [0])
+            checks = [cmd(t, raw, "ip", ms="50") for t, raw in (
+                (5.5, locate(1)), (5.55, SYNC), (5.6, locate(0)), (5.65, SYNC),
+                (5.7, locate(0, 4)), (5.75, locate(1, 67)), (5.8, VCR))]
+            checks.insert(4, cmd(5.7, bytes.fromhex("1101ffffff00"), "ip", ms="0"))
+            repeated = report.measure(role, events(), dp + ip + checks + tail())
+            joint = repeated["forced"]["joint"]
+            self.assertEqual(joint["ip_write_to_barrier_s"], 1)
+            self.assertEqual(joint["after_vci"], {
+                "path": [0, 1, 0, 1], "barrier_partitions": [1, 0],
+                "until_unload_s": 1, "crossing_s": .15, "same_partition_s": .05, "eod_space_s": 0,
+            })
+
+    def test_joint_compares_the_same_verified_index_window_with_and_without_label(self):
+        dp, ip = full_pair()
+        records = [POSITION] + [INDEX_READ, POSITION] * 3
+        prefix = [locate(0, 4), *records, locate(0), POSITION]
+        suffix = [locate(1, 42), *records, locate(1), POSITION, VCR]
+
+        def readback(route, missing_mark=None):
+            steps = []
+            for i, raw in enumerate(route):
+                row = cmd(5.5 + .01 * i, raw, "ip", ms="10")
+                if raw in (INDEX_READ, report.LABEL_READ) and i != missing_mark:
+                    row["status"] = CHECK
+                steps.append(row)
+            result = report.measure("A3", events(), dp + ip + steps + tail())
+            return result["forced"]["joint"]["dp_readback"]
+
+        direct = readback(prefix + suffix)
+        self.assertFalse(direct["via_label"])
+        self.assertEqual(direct["to_position_s"], .1)
+        labeled = readback(prefix + [locate(1, 2), report.LABEL_READ, FULL_STATUS] + suffix)
+        self.assertTrue(labeled["via_label"])
+        self.assertEqual(labeled["to_position_s"], .13)
+        self.assertEqual(labeled["locate_s"], .03)
+        self.assertEqual(labeled["opening_block"], 42)
+        for part in (0, len(prefix)):
+            for mark in (2, 6):
+                self.assertIsNone(readback(prefix + suffix, missing_mark=part + mark))
+        self.assertIsNone(readback(prefix + suffix[:-2]))
+        self.assertIsNone(readback(prefix + [locate(1, 2)] + suffix))
+        self.assertIsNone(readback(prefix + suffix + prefix + suffix))
+
+    def test_joint_compares_exit_from_last_dp_position_through_unload_completion(self):
+        dp, ip = full_pair()
+
+        def exit_leg(route, mark=CHECK):
+            steps = [cmd(5.5 + i * .03125, raw, "ip", ms="31.25")
+                     for i, raw in enumerate(route)]
+            if route[-1] == INDEX_READ:
+                steps[-1]["status"] = mark
+            result = report.measure("A3", events(), dp + ip + steps + tail())
+            return result["forced"]["joint"]["dp_exit"]
+
+        anchor = [locate(1), POSITION]
+        from_dp = exit_leg(anchor + [VCR, FULL_STATUS, POSITION, VCR])
+        self.assertEqual(from_dp, {"unload_partition": 1, "until_unloaded_s": .9375})
+        via_ip = [locate(0), POSITION, report.BACK_ONE_FILEMARK, POSITION,
+                  report.BACK_ONE_FILEMARK, POSITION, locate(0, 5), INDEX_READ, INDEX_READ]
+        from_ip = exit_leg(anchor + via_ip)
+        self.assertEqual(from_ip, {"unload_partition": 0, "until_unloaded_s": .9375})
+        self.assertIsNone(exit_leg(anchor + via_ip, mark=GOOD))
+        self.assertIsNone(exit_leg(via_ip))
+        self.assertIsNone(exit_leg(anchor + via_ip[:-1]))
+        self.assertIsNone(exit_leg(anchor + [VCR, POSITION, SYNC, VCR]))
+
+    def test_writer_rechecks_listed_vcr_only_after_direct_samples_on_two_crossings(self):
+        listed = bytes.fromhex("8c000000000000000007000002000000")
+        dp, ip = full_pair()
+        ip = ip[:-4] + [cmd(3.5+i/4, c, "ip", ms="100")
+                        for i, c in enumerate([*WRITE_VCI, POSITION, *VCI])]
+        records = [INDEX_READ, POSITION] * 3
+        old = [POSITION, VCR, locate(1, 2), report.LABEL_READ, locate(0, 2),
+               report.LABEL_READ, locate(0, 4), POSITION, *records, locate(0), POSITION, listed]
+        end = [locate(1), POSITION, listed, report.SPACE_EOD, POSITION]
+        post = [VCR, locate(0, 4), POSITION, *records, locate(0), POSITION,
+                locate(1, 41), POSITION, *records, *end]
+        dp[-1]["duration_ms"] = "10"
+
+        def batch(at, raw, phase):
+            rows = [cmd(at + i/64, c, phase, ms="10") for i,c in enumerate(raw)]
+            for r in rows:
+                if r["cdb_hex"] == INDEX_READ.hex():
+                    r["status"] = CHECK
+            return rows
+
+        def run(before, after=post, *, early=False, period=(), extra=()):
+            rows = batch(-2, period, "dp") + list(extra) + batch(-1, before, "forced_dp") + dp + batch(.52, old, "forced_dp")
+            rows.sort(key=lambda row: float(row["offset_s"]))
+            if early:
+                wrong = [dict(row) for row in ip]
+                wrong[-1]["cdb_hex"] = VCR.hex()
+                after = [VCI[1], *after[1:]]
+                return report.measure("A1", events(), rows + wrong + batch(5.5, after, "ip") + tail())
+            return report.measure("A1", events(), rows + ip + batch(5.5, after, "ip") + tail())["forced"]
+
+        before = [VCR, *end]
+        result = run(before)
+        self.assertEqual(result["listed_vcr_reads"], 3)
+        with self.assertRaises(ValueError):
+            run(before, early=True)
+        with self.assertRaises(ValueError):
+            run(before, after=[VCR, locate(0, 4), *end])
+        self.assertEqual(result["joint"]["writer_crossings"], 2)
+        self.assertEqual(result["joint"]["vcr_recheck_s"],
+                         {"before_seal": .01, "before_ip": .01, "after_pair": .01})
+        self.assertIsNotNone(result["joint"]["dp_readback"])
+        self.assertIsNotNone(result["joint"]["dp_exit"])
+        period = [LEADING_MARK, bytes.fromhex("0a0000004000"), TRAILING_MARK, POSITION,
+                  SYNC, VCR, *WRITE_VCI, POSITION, *VCI, VCR, locate(1), POSITION, FULL_STATUS]
+        original = [locate(1, 21), POSITION, *records]
+        initial = [*original, locate(1), POSITION]
+        admission = [TEST_READY, listed, *VCI, *initial, *original, *end]
+        fresh = run(admission, period=period)
+        self.assertEqual(fresh["listed_vcr_reads"], 4)
+        self.assertEqual(fresh["joint"]["writer_crossings"], 2)
+        self.assertEqual(fresh["joint"]["vcr_recheck_s"]["admission"], .01)
+        for incomplete in ([], period[:-1], period[:-4] + period[-3:],
+                           period[:-4] + [locate(1), POSITION, VCR, FULL_STATUS]):
+            with self.assertRaises(ValueError):
+                run(admission, period=incomplete)
+        for injected in (locate(1), bytes.fromhex("0a0000004000")):
+            for at in (-1.5, -1.790):
+                with self.assertRaises(ValueError):
+                    run(admission, period=period, extra=[cmd(at, injected, 'hot', ms="1")])
+        for invalid in ([listed, *end], [listed, *reversed(VCI), *initial, *original, *end],
+                        [locate(1), listed, *VCI, *initial, *original, *end],
+                        [listed, *VCI, *original, *end],
+                        [listed, *VCI, *initial, locate(1, 15), *original[1:], *end],
+                        [TEST_READY, listed, *VCI, *end],
+                        [TEST_READY, listed, *VCI, *initial, *original[:-2], *end],
+                        [TEST_READY, listed, *VCI, *initial, *original, locate(1, 2), *end]):
+            with self.assertRaises(ValueError):
+                run(invalid, period=period)
+        for bad in ([listed, *end], [VCR, locate(0), *end], [VCR, *end[:2], VCR, *end[3:]]):
+            with self.assertRaises(ValueError):
+                run(bad)
+        with self.assertRaises(ValueError):
+            run(before, [*post[:1], locate(1), *post[1:]])
+
+    def test_writer_checks_old_ip_between_barrier_and_overwrite(self):
+        dp, ip = full_pair()
+        ip.append(cmd(5.5, locate(1, 41), "ip", ms="10"))
+        # End the original DP phase at the second IP opening-mark seek.
+        lane = [POSITION, VCR, locate(1, 2), report.LABEL_READ, locate(0, 2),
+                report.LABEL_READ, locate(0, 4), POSITION] + [INDEX_READ, POSITION] * 3
+        lane += [locate(0), POSITION, VCR]
+        dp[-1]["duration_ms"] = "10"
+
+        def measured(extra, role="A1"):
+            pre = [cmd(.52 + .02 * i, c, "forced_dp", ms="10")
+                   for i, c in enumerate(extra)]
+            for row in pre:
+                if bytes.fromhex(row["cdb_hex"]) == INDEX_READ:
+                    row["status"] = CHECK
+            return report.measure(role, events(), dp + pre + ip + tail())["forced"]["joint"]
+
+        joint = measured(lane)
+        self.assertEqual(joint["dp_write_to_barrier_s"], .51)
+        self.assertEqual(joint["to_ip_label"]["elapsed_s"], .07)
+        self.assertAlmostEqual(joint["old_ip_check_s"], .21)
+        for i in (0, 2, 4, 6, 8, 14, 15, 16):
+            with self.assertRaises(ValueError):
+                measured(lane[:i] + lane[i+1:])
+        with self.assertRaises(ValueError):
+            measured(lane, "A3")
+
+    def test_a1_times_both_label_locates_through_the_ip_label_read(self):
+        dp, ip = full_pair()
+        via = [locate(1, 2), report.LABEL_READ]
+        to_ip = [locate(0, 2), FULL_STATUS, report.LABEL_READ, locate(0, 4)]
+        anchor = [locate(1, 32), INDEX_READ, INDEX_READ]
+
+        def window(path):
+            steps = [cmd(-1.5 + i * .0625, raw, "forced_dp", ms="31.25")
+                     for i, raw in enumerate(path)]
+            if len(path) >= 3 and path[:3] == anchor:
+                steps[2]["status"] = CHECK
+            return report.measure("A1", events(), steps + dp + ip + tail())["forced"]["joint"]["to_ip_label"]
+
+        self.assertEqual(window(anchor + via + to_ip), {
+            "via_dp_label": True, "elapsed_s": .28125,
+            "dp_locate_s": .03125, "ip_locate_s": .03125,
+        })
+        self.assertEqual(window(anchor + to_ip), {
+            "via_dp_label": False, "elapsed_s": .15625,
+            "dp_locate_s": None, "ip_locate_s": .03125,
+        })
+        for wrong in (to_ip, anchor + via[:1] + to_ip, anchor + via + to_ip[:-1],
+                      anchor + via + to_ip[1:], anchor + via + to_ip + anchor + to_ip,
+                      [locate(0, 32), INDEX_READ, INDEX_READ] + to_ip):
+            self.assertIsNone(window(wrong))
+
+    def test_a1_rechecks_current_dp_eod_only_at_verified_boundaries(self):
+        local = bytes.fromhex("110300000000")
+        prefix = [locate(1), POSITION, VCR, local, POSITION]
+        suffix = [locate(1), POSITION, VCR, local, POSITION]
+
+        def run(before=prefix, after=suffix, scenario="A1"):
+            dp, ip = full_pair()
+            lead = [cmd(-1+i*.03125, raw, "forced_dp", ms="31.25") for i, raw in enumerate(before)]
+            finish = [cmd(5.5+i*.03125, raw, "ip", ms="31.25") for i, raw in enumerate(after)]
+            return report.measure(scenario, events(), lead + dp + ip + finish + tail())["forced"]
+
+        result = run()
+        self.assertEqual(result["eod_spaces"], 2)
+        self.assertEqual(result["eod_space_s"], .0625)
+        self.assertEqual(result["locates"], 4)
+        self.assertEqual(result["positioning_s"], result["locate_s"] + .0625)
+        self.assertEqual(result["joint"]["after_vci"]["eod_space_s"], .03125)
+        self.assertEqual(result["joint"]["dp_exit"], {"unload_partition": 1, "until_unloaded_s": .84375})
+        for wrong in (prefix[:-1], [locate(0), *prefix[1:]], prefix + [local, POSITION],
+                      prefix[:3] + [bytes.fromhex("110300000100"), POSITION],
+                      [locate(1), POSITION, local, POSITION]):
+            with self.assertRaises(ValueError):
+                run(before=wrong)
+            with self.assertRaises(ValueError):
+                run(after=wrong)
+        with self.assertRaises(ValueError):
+            run(scenario="A3")
+
+    def test_joint_home_rejects_incomplete_or_reordered_marks_and_false_phases(self):
+        dp, ip = full_pair()
+        for part in (dp, ip):
+            for mark in (1, 3):
+                with self.subTest(phase=part[0]["phase"], mark=mark), self.assertRaises(ValueError):
+                    report.measure("A3", events(), [c for c in dp + ip if c is not part[mark]] + tail())
+        for op in (locate(1, 4), bytes.fromhex("010000000000"), bytes.fromhex("0a0000004000"),
+                   bytes.fromhex("100000000200")):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                report.measure("A3", events(), dp + [ip[0], cmd(1.5, op, "ip", ms="0")] + ip[1:] + tail())
+        wrong = [dict(c) for c in ip]
+        wrong[3]["cdb_hex"], wrong[4]["cdb_hex"] = wrong[4]["cdb_hex"], wrong[3]["cdb_hex"]
+        for broken in (wrong, [dict(c, phase="unload") for c in ip],
+                       ip + [cmd(5.5, locate(1), "coldhead", ms="250"), cmd(5.75, SYNC, "ip", ms="250")],
+                       [cmd(1, locate(1, 4), "ip")] + ip[1:]):
+            with self.assertRaises(ValueError):
+                report.measure("A3", events(), dp + broken + tail())
+        with self.assertRaises(ValueError):
+            report.measure("A3", events(), [dict(dp[0], cdb_hex=locate(0).hex())] + dp[1:] + ip + tail())
+
+    def test_joint_home_accepts_split_pr_and_rejects_unknown_movements_after_vci(self):
+        dp, ip = full_pair()
+        pr = [cmd(5.5, bytes.fromhex("5e000000000000040000"), "ip", ms="250"),
+              cmd(5.75, bytes.fromhex("5e010000000000040000"), "ip", ms="250")]
+        result = report.measure("A3", events(), dp + ip + pr + tail())
+        self.assertFalse(result["authorization"])
+        for raw in (locate(2), bytes.fromhex("110100000100"), bytes.fromhex("010000000000"), bytes.fromhex("0a0000004000"),
+                    bytes.fromhex("100000000100")):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                report.measure("A3", events(), dp + ip + [cmd(5.5, raw, "ip")] + tail())
+
+    def test_joint_dp_read_only_preparation_is_included_but_not_in_commit_time(self):
+        dp, ip = full_pair()
+        for role, setup in (
+            ("A1", [locate(1, 23), report.INDEX_READ, locate(1),
+                    locate(0, 4), report.INDEX_READ, locate(0), locate(1)]),
+            ("A3", [locate(1)]),
+        ):
+            prep = [cmd(-1.5 + i * .125, raw, "forced_dp", ms="125") for i, raw in enumerate(setup)]
+            result = report.measure(role, events(), prep + dp + ip + tail())
+            self.assertEqual(result["before_unload_s"], 7.5)
+            self.assertEqual(result["forced"]["joint"]["dp_write_to_barrier_s"], 1)
+        for raw in (SYNC, LEADING_MARK, locate(2), bytes.fromhex("010000000000"), WRITE_VCI[0]):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                report.measure("A1", events(), [cmd(-1, raw, "forced_dp")] + dp + ip + tail())
+
+    def test_joint_dp_recognizes_only_a_complete_initial_status_poll(self):
+        dp, ip = full_pair()
+        def prep(queries):
+            return [cmd(-1.5 + i * .03125, raw, "forced_dp", ms="31.25")
+                    for i, raw in enumerate(queries)]
+
+        poll = [TEST_READY, *POLL_QUERIES]
+        guarded = [op for raw in poll for op in (FULL_STATUS, raw, FULL_STATUS)]
+        result = report.measure("A3", events(), prep(guarded) + dp + ip + tail())
+        self.assertEqual(result["before_unload_s"], 7.5)
+        self.assertEqual(result["forced"]["joint"]["dp_write_to_barrier_s"], 1)
+        for bad in (poll[1:], poll[:-1], poll + poll, [locate(1)] + poll,
+                    poll[:3] + [SYNC] + poll[3:], poll[:2] + poll[:1:-1]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                report.measure("A3", events(), prep(bad) + dp + ip + tail())
+        with self.assertRaises(ValueError):
+            report.measure("A3", events(), dp + ip + [
+                cmd(5.5, raw, "ip", ms="0") for raw in poll] + tail())
+
+    def test_nonjoint_home_rejects_earlier_phases_in_the_return_window(self):
+        for role in ("A2", "B-read", "B-write"):
+            ip = full_pair()[1] if role == "A2" else [cmd(1, TEST_READY, "ip")]
+            stages = dict(all=dict(total=len(ip)+3, s=10.25), coldhead=dict(total=1),
+                          ip=dict(total=len(ip), s=6), unload=dict(total=2, s=4.25))
+            capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+            write = bytes.fromhex("0a0000004000")
+            rows = [cmd(-1, write, "coldhead")] + ip + tail()
+            self.assertEqual(report.measure(role, events(), rows, capture)["move_s"], .5)
+            for at, raw in ((-.1, write), (.5, write), (5.5, UNLOAD), (7, WRITE_VCI[0])):
+                hidden = cmd(at, raw, "coldhead")
+                broken = sorted([hidden] + rows[1:], key=lambda r: float(r["offset_s"]))
+                with self.subTest(role=role, at=at), self.assertRaises(ValueError):
+                    report.measure(role, events(), broken, capture)
+            with self.assertRaises(ValueError):
+                report.measure(role, events(), [dict(rows[0], offset_s="-.1", source="bg")] + rows[1:], capture)
+            probe = dict(rows[0], offset_s="-.1", source="bg", cdb_hex=report.DRIVE_INQUIRIES[0].hex())
+            self.assertEqual(report.measure(role, events(), [probe] + rows[1:], capture)["move_s"], .5)
+            with self.assertRaises(ValueError):
+                report.measure(role, events(), ip + [cmd(5.5, write, "get")] + tail())
+            with self.assertRaises(ValueError):
+                report.measure(role, events(), [cmd(.5, write, "get")] + ip + tail())
+
+    def test_nonjoint_phase_boundaries_match_unload_and_probe_status(self):
+        for role in ("A2", "B-read", "B-write"):
+            ip = full_pair()[1] if role == "A2" else [cmd(1, TEST_READY, "ip")]
+            for bad in (ip + [dict(row, phase="ip") for row in tail()],
+                        [dict(ip[0], phase="forced_dp")] + ip[1:] + tail(),
+                        ip + [dict(cmd(5.5, report.DRIVE_INQUIRIES[0], "ip"),
+                                   source="bg", status=CHECK)] + tail()):
+                with self.subTest(role=role), self.assertRaises(ValueError):
+                    report.measure(role, events(), bad)
+
+    def test_clean_home_only_accepts_known_read_only_preparation(self):
+        for role in ("B-read", "B-write"):
+            prep = [cmd(1, TEST_READY, "ip"), cmd(2, locate(0, 2), "ip"),
+                    dict(cmd(3, report.LABEL_READ, "ip"), status=CHECK)]
+            self.assertEqual(report.measure(role, events(), prep + tail())["forced"]["locates"], 1)
+            for raw in (bytes.fromhex("1b0000000100"), bytes.fromhex("80000000000000000000000000000000"),
+                        SYNC, LEADING_MARK, WRITE_VCI[1], locate(2)):
+                with self.subTest(role=role, raw=raw), self.assertRaises(ValueError):
+                    report.measure(role, events(), prep + [cmd(4, raw, "ip")] + tail())
+
+    def test_joint_refuses_hidden_motion_or_inconsistent_phase_order(self):
+        dp, ip = full_pair()
+        rows = dp + ip + tail()
+        hidden = cmd(5.5, locate(1), "coldhead")
+        for bad in ([hidden] + rows, dp + ip + [dict(hidden, source="bg")] + tail(),
+                    rows[:-1] + [dict(rows[-1], phase="ip")],
+                    dp + ip + [dict(hidden, source="bg", phase="ip",
+                                    cdb_hex="120000006000", status=report.CHECK)] + tail()):
+            with self.subTest(count=len(bad)), self.assertRaises(ValueError):
+                report.measure("A3", events(), bad)
+
+    def test_joint_stage_boundaries_match_client_and_device_even_at_equal_counts(self):
+        dp, ip = full_pair()
+        # Total capture 10.75 s, client 10.25 s. Home starts at 0.5 s.
+        rows = [dict(cmd(.49, bytes.fromhex("120000006000"), "dp", ms="5"), source="bg")]
+        rows += [dict(c, offset_s=str(float(c["offset_s"]) + 1)) for c in dp + ip + tail()]
+        stages = dict(all=dict(total=len(rows), s=10.75), dp=dict(total=1, s=.5),
+                      forced_dp=dict(total=len(dp), s=1.5), ip=dict(total=len(ip), s=5),
+                      unload=dict(total=2, s=3.75))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        self.assertIsNone(report.measure("A3", events(), rows, capture)["periodic"])
+        for broken in ([dict(rows[0], phase="forced_dp"), dict(rows[1], phase="dp")] + rows[2:],
+                       [dict(rows[0], offset_s=".501")] + rows[1:],
+                       [dict(rows[0], offset_s="NaN")] + rows[1:]):
+            with self.assertRaises(ValueError):
+                report.measure("A3", events(), broken, capture)
+        stages["forced_dp"]["s"] += .25
+        stages["ip"]["s"] -= .25
+        with self.assertRaises(ValueError):
+            report.measure("A3", events(), rows, capture)
