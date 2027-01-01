@@ -265,7 +265,7 @@ pub(super) async fn idle_dp_full(
     drop(tr);
 
     if let Some(scenario) = multi_record {
-        super::multi_record::catch_up(&fixture, device, full, scenario).await;
+        super::multi_record::catch_up(&fixture, device, full, &history, scenario).await;
         return;
     }
 
@@ -311,14 +311,29 @@ pub(super) async fn idle_dp_full(
         library.cartridge(barcode).unwrap().partitions[1].objects,
         after.partitions[1].objects
     );
-    let tr = c.db.create_trx().unwrap();
+    assert_idle_full_settled(&fixture, full, &history).await;
+}
+
+pub(super) async fn assert_idle_full_settled(
+    fixture: &Fixture<'_>,
+    full: crate::managed_catalog::ActiveIndexIdentity,
+    history: &[u8],
+) {
+    let volume = full.volume_uuid;
+    let tr = fixture.catalog.db.create_trx().unwrap();
+    assert!(
+        tr.get(&active_volume::deferred_maintenance_key(volume), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         active_volume::deferred_ip_debt_at(&tr, volume)
             .await
             .unwrap()
             .is_none()
     );
-    volume_write_binding::require_settled_eviction(&tr, serial, volume, full)
+    volume_write_binding::require_settled_eviction(&tr, fixture.serial, volume, full)
         .await
         .unwrap();
     let source = tr
@@ -329,14 +344,14 @@ pub(super) async fn idle_dp_full(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&*source, &*history);
+    assert_eq!(&*source, history);
     let copy = tr
         .get(&active_volume::deferred_ip_catchup_history_key(full), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!((copy.len(), copy[32]), (323, 7));
-    assert_eq!(&copy[259..291], &Sha256::digest(&*source)[..]);
+    assert_eq!(&copy[259..291], &Sha256::digest(history)[..]);
 }
 
 pub(super) async fn check_preflight(fixture: Fixture<'_>, device: &SimTransport, idle: bool) {

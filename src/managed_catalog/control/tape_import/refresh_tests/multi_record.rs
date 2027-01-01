@@ -120,6 +120,7 @@ pub(super) async fn catch_up(
     fixture: &incremental_home::Fixture<'_>,
     device: &SimTransport,
     full: ActiveIndexIdentity,
+    history: &[u8],
     scenario: Case,
 ) {
     let c = fixture.catalog;
@@ -225,6 +226,20 @@ pub(super) async fn catch_up(
             .await
             .is_err()
     );
+
+    // The original m proves only DP Full. Hide mi in this transaction alone.
+    let volume = full.volume_uuid;
+    let tr = c.db.create_trx().unwrap();
+    tr.clear(&active_volume::deferred_ip_catchup_history_key(full));
+    let debt = active_volume::deferred_ip_debt_at(&tr, volume).await;
+    let eviction = volume_write_binding::require_settled_eviction(&tr, serial, volume, full).await;
+    assert!(matches!(debt, Err(CatalogError::Corrupt(_))), "{debt:?}");
+    assert!(
+        matches!(eviction, Err(CatalogError::Corrupt(_))),
+        "{eviction:?}"
+    );
+    drop(tr);
+    incremental_home::assert_idle_full_settled(fixture, full, history).await;
 }
 
 async fn unknown_second_write(
