@@ -2,8 +2,19 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum TapeError {
+    /// Only the controller that rejected this exact UNLOAD under its
+    /// dispatch lock may certify non-execution. Never infer from sense.
+    #[error("原带位证明已失效，控制器确认未执行 UNLOAD")]
+    UnloadNotDispatched,
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[cfg(feature = "fdb")]
+    /// Issued by the local guard only, before submitting the named CDB.
+    /// Device status or a failed transport never establishes non-dispatch.
+    #[error("SG 路径重新核验使原通道失效，未发出命令 0x{opcode:02x}")]
+    SgPathRecheckedBeforeDispatch { opcode: u8 },
 
     #[error(
         "SCSI command failed: status={status:#04x}, sense_key={sense_key:#04x}, asc={asc:#04x}, ascq={ascq:#04x}, sense={sense:?}"

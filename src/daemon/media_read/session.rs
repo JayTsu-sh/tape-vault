@@ -141,6 +141,8 @@ pub(crate) struct ReadSession {
     guard: (u64, usize),
     epoch: u64,
     medium_change: Option<[u8; 32]>,
+    #[cfg(feature = "fdb")]
+    read_handle: Option<Uuid>,
     last_range: Option<RangeRequest>,
     whole_list_anchor: bool,
     variable_readback: Option<VariableBlockReadback>,
@@ -151,6 +153,45 @@ pub(crate) struct ReadSession {
 }
 
 impl ReadSession {
+    /// The catalog separately proves that this exact index is settled.
+    /// A successful read can spare a new label LOCATE only on a controller
+    /// that binds the loaded medium and retained record across all handles.
+    #[cfg(feature = "fdb")]
+    pub(in crate::daemon) fn reader_unload_proof(
+        &self,
+        device: &dyn ScsiTransport,
+        route: ActiveLibraryRoute,
+        key: ReservationKey,
+        index: crate::managed_catalog::ActiveIndexIdentity,
+    ) -> Result<Option<crate::ltfs::volume::UnloadDispatchProof>> {
+        let (Some(handle), Some(medium)) = (self.read_handle, self.medium_change) else {
+            return Ok(None);
+        };
+        if self.key != key
+            || self.route != route
+            || self.head.index != index
+            || self.head.volume_id != index.volume_uuid
+            || self.device != device.identity()
+            || self.label.volume_uuid != index.volume_uuid
+            || !vcr_is_valid(&self.vcr)
+        {
+            return Ok(None);
+        }
+        if device.guarded_handle_id() != Some(handle)
+            || device.session_epoch() != Some(self.epoch)
+            || device.execution_guard() != Some(self.guard)
+            || device.medium_change_token() != Some(medium)
+        {
+            return Err(TapeError::ReadIntegrity("原读取装载证明已改变"));
+        }
+        crate::ltfs::volume::UnloadDispatchProof::from_retained_label(
+            device,
+            key,
+            &self.label,
+            medium,
+        )
+    }
+
     pub(in crate::daemon) fn clear_checkpoint_read_proof(&mut self) {
         self.checkpoint_read_start = None;
     }
@@ -622,6 +663,8 @@ impl ActiveMediaReader<'_> {
         }
         let epoch = self.device.session_epoch();
         let medium_change = self.device.medium_change_token();
+        #[cfg(feature = "fdb")]
+        let read_handle = self.device.guarded_handle_id();
         let guard = self
             .device
             .execution_guard()
@@ -755,6 +798,8 @@ impl ActiveMediaReader<'_> {
                     guard,
                     epoch: 0,
                     medium_change,
+                    #[cfg(feature = "fdb")]
+                    read_handle,
                     last_range: None,
                     whole_list_anchor: false,
                     variable_readback: None,
@@ -1413,6 +1458,10 @@ impl ActiveMediaReader<'_> {
         // advance the epoch; only this successfully checked read renews it.
         session.epoch =
             finished_epoch.ok_or_else(|| TapeError::NotReady("顺序读设备代次不可确认".into()))?;
+        #[cfg(feature = "fdb")]
+        if session.read_handle != read_handle || read_handle != self.device.guarded_handle_id() {
+            session.read_handle = None;
+        }
         session.medium_change = medium_change.filter(|_| same_session_medium && same_medium);
         session.last_range =
             if whole_digest.is_none() && (session.medium_change.is_some() || list_vcr) {
@@ -1641,6 +1690,12 @@ mod vcr_tests {
                 .insert((0, 0x0007), (0, 1u32.to_be_bytes().to_vec()));
         }));
         let original = LtfsVolume::mount(&device).unwrap();
+        #[cfg(feature = "fdb")]
+        {
+            // A normal GET observes only the IP label on a new load.
+            assert!(lib.with_cartridge_mut("APPENDL8", |_| {}));
+            crate::ltfs::volume::read_label_only(&device).unwrap();
+        }
         let index = original.committed_index_construct().into();
         let head = ActiveLoadedVolumeHead {
             volume_id: original.label().volume_uuid,
@@ -1668,6 +1723,8 @@ mod vcr_tests {
             guard: device.execution_guard().unwrap(),
             epoch: device.session_epoch().unwrap(),
             medium_change: device.medium_change_token(),
+            #[cfg(feature = "fdb")]
+            read_handle: device.guarded_handle_id(),
             last_range: None,
             whole_list_anchor: false,
             variable_readback: None,
@@ -1676,6 +1733,27 @@ mod vcr_tests {
             head,
             checkpoint_read_start: None,
         };
+        #[cfg(feature = "fdb")]
+        {
+            let before = device.command_log().len();
+            let proof = session
+                .reader_unload_proof(&device, route, key, index)
+                .unwrap()
+                .unwrap();
+            drop(proof.check_dispatch(&device, key).unwrap());
+            let other = ReservationKey::new(2, 4);
+            assert!(proof.check_dispatch(&device, other).is_err());
+            assert!(
+                session
+                    .reader_unload_proof(&device, route, other, index)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(device.command_log().len(), before);
+            device.fixture_set_execution_guard(Some((5, 3)));
+            assert!(proof.check_dispatch(&device, key).is_err());
+            device.fixture_set_execution_guard(Some((4, 3)));
+        }
         assert!(
             session
                 .label_for_append(&device, route, key, head)
@@ -1684,6 +1762,12 @@ mod vcr_tests {
         );
         assert!(lib.with_cartridge_mut("APPENDL8", |tape| tape.vcr += 1));
         assert!(!session.append_medium_matches(&device).unwrap());
+        #[cfg(feature = "fdb")]
+        assert!(
+            session
+                .reader_unload_proof(&device, route, key, index)
+                .is_err()
+        );
 
         // A subsequent verified read can establish a new witness.
         session.vcr = Mam::with_partition(&device, 0)

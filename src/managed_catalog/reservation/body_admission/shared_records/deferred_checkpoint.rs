@@ -1074,17 +1074,27 @@ impl ManagedCatalog {
             active_volume::require_checkpoint_target_unoccupied_at(&tr, original.plan().index())
                 .await
                 .map_err(tape)?;
-            if !admit() {
+            if !self
+                .checkpoint_turn_at(
+                    &tr,
+                    &first.library_serial,
+                    route,
+                    first.volume_id,
+                    epoch,
+                    !force_ip,
+                )
+                .await
+                .map_err(tape)?
+                || !admit()
+            {
                 return Ok(None);
             }
             guard.check()?;
             tr.set(&original.phase_key(b"checkpoint/"), &raw);
             tr.set(&original.phase_key(b"checkpoint-issued/"), &issue);
-            tr.commit()
-                .await
-                .map_err(foundationdb::FdbError::from)
-                .map_err(CatalogError::from)
-                .map_err(tape)?;
+            if !Self::commit_checkpoint_seal(tr).await.map_err(tape)? {
+                return Ok(None);
+            }
             after_issue();
             guard.check()?;
             transport.permit_mutations()?;

@@ -12,6 +12,15 @@ impl ScsiTransport for Responses {
     fn identity(&self) -> &str {
         "fixed-response"
     }
+    fn pr_initiator_port(&self) -> Option<u64> {
+        Some(10)
+    }
+    fn pr_target_port(&self) -> Option<crate::scsi::transport::FcTargetPort> {
+        Some(crate::scsi::transport::FcTargetPort {
+            wwpn: 20,
+            relative_id: Some(3),
+        })
+    }
     fn execute_read(&self, cdb: &[u8], buf: &mut [u8], _: u32) -> Result<ScsiResult> {
         let (expected, reply) = self.0.borrow_mut().next().expect("unexpected CDB");
         assert_eq!(cdb, expected);
@@ -141,4 +150,55 @@ fn legacy_read_holder_check_does_not_consume_unit_attention() {
         Some((6, 0x29, 0))
     );
     assert_eq!(drive.0.borrow().len(), 0);
+}
+
+#[test]
+fn home_uses_one_existing_fc_snapshot_per_check_and_forgets_it_on_retry() {
+    let key = ReservationKey::new(1, 7);
+    let replies = [0u32, 0, 2, 2].map(|generation| {
+        let mut raw = vec![0; 56];
+        raw[..4].copy_from_slice(&generation.to_be_bytes());
+        raw[4..8].copy_from_slice(&48u32.to_be_bytes());
+        raw[8..16].copy_from_slice(&key.0.to_be_bytes());
+        raw[20] = 1;
+        raw[21] = reservation::PR_TYPE_EXCLUSIVE_ACCESS;
+        raw[26..28].copy_from_slice(&3u16.to_be_bytes());
+        raw[28..32].copy_from_slice(&24u32.to_be_bytes());
+        raw[40..48].copy_from_slice(&10u64.to_be_bytes());
+        (
+            cdb::persistent_reserve_in(reservation::SA_IN_READ_FULL_STATUS, 1024).to_vec(),
+            Ok(raw),
+        )
+    });
+    let permission = Arc::new(Permission::default());
+    assert!(permission.renew(7, Phase::Serving, Instant::now() + Duration::from_secs(5)));
+    let raw = Responses(RefCell::new(Vec::from(replies).into_iter()));
+    let mut drive = GuardedTransport::new(Box::new(raw), permission, 7);
+    drive.fence_nexus = Some(reservation::FcPrNexus {
+        initiator: 10,
+        target: 20,
+        relative_target: 3,
+    });
+    let lane = drive.qualify_guarded_lane().unwrap().unwrap();
+    let home = drive.begin_sg_home(lane).unwrap();
+    reservation::verify_holder_without_ua_retry(&drive, key).unwrap();
+    reservation::verify_holder_without_ua_retry(&drive, key).unwrap();
+    assert!(matches!(
+        reservation::verify_holder_without_ua_retry(&drive, key),
+        Err(TapeError::ReadIntegrity(_))
+    ));
+    assert!(home.registration_changed());
+    // Even if an optional monitor swallowed the error, neither another
+    // snapshot nor a motion command may reach the wire in this attempt.
+    assert!(matches!(
+        reservation::verify_holder_without_ua_retry(&drive, key),
+        Err(TapeError::ReadIntegrity(_))
+    ));
+    assert!(matches!(
+        drive.execute_no_data(&cdb::load_unload(false), 1000),
+        Err(TapeError::ReadIntegrity(_))
+    ));
+    drop(home);
+    let _retry = drive.begin_sg_home(lane).unwrap();
+    reservation::verify_holder_without_ua_retry(&drive, key).unwrap();
 }

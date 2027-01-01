@@ -446,6 +446,24 @@ impl ManagedCatalog {
             .await?
     }
 
+    #[cfg(test)]
+    pub(crate) async fn fixture_forget_checkpoint_monitor(
+        &self,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        barcode: &str,
+        volume: Uuid,
+    ) {
+        let tr = self.db.create_trx().unwrap();
+        let ns = routing::require_expected_active_namespace(&tr, serial, Some(route))
+            .await
+            .unwrap();
+        let prior = read_at(&tr, ns, serial, barcode).await.unwrap().unwrap();
+        assert_eq!(prior.volume, volume);
+        tr.clear(&record_key(ns, serial, barcode));
+        tr.commit().await.unwrap();
+    }
+
     pub async fn active_tape_monitor(
         &self,
         serial: &str,

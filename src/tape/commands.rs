@@ -186,17 +186,33 @@ impl<'a> TapeDrive<'a> {
         strict_deferred_transfer(self.device.execute_no_data(&command, 600_000)?, 0)
     }
 
+    /// Recheck actual EOD in the current partition without requesting a
+    /// partition change. SPACE does not name a partition, so require both
+    /// the data partition and the exact original block after it completes.
+    #[cfg(feature = "fdb")]
+    pub(crate) fn recheck_data_eod(&self, block: u64) -> Result<()> {
+        strict_deferred_transfer(self.device.execute_no_data(&cdb::space(3, 0), 600_000)?, 0)?;
+        self.deferred_position(1, block)
+    }
+
     pub(crate) fn deferred_position(&self, partition: u8, block: u64) -> Result<()> {
+        if !self.deferred_position_matches(partition, block)? {
+            return Err(TapeError::ReadIntegrity("延迟正文恢复实际带位不同"));
+        }
+        Ok(())
+    }
+
+    /// No UA retry. Only a complete, known location can be a normal miss.
+    pub(crate) fn deferred_position_matches(&self, partition: u8, block: u64) -> Result<bool> {
         let mut buf = [0u8; 20];
         strict_deferred_transfer(
             self.device
                 .execute_read(&cdb::read_position(), &mut buf, 10_000)?,
             buf.len(),
         )?;
-        if !short_position_matches(&buf, partition, block) {
-            return Err(TapeError::ReadIntegrity("延迟正文恢复实际带位不同"));
-        }
-        Ok(())
+        let current =
+            short_position(&buf).ok_or(TapeError::ReadIntegrity("驱动器未报告已知的磁带块位置"))?;
+        Ok(current == (partition, block))
     }
 
     pub(crate) fn deferred_read_record(&self, buf: &mut [u8]) -> Result<()> {
@@ -1233,11 +1249,16 @@ pub(crate) fn require_strict_deferred_response(
     Ok(())
 }
 
+fn short_position(buf: &[u8; 20]) -> Option<(u8, u64)> {
+    if buf[0] & 0x06 != 0 {
+        return None;
+    }
+    let block = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    Some((buf[1], u64::from(block)))
+}
+
 fn short_position_matches(buf: &[u8; 20], partition: u8, block: u64) -> bool {
-    buf[0] & 0x06 == 0
-        && buf[1] == partition
-        && block <= u64::from(u32::MAX)
-        && u64::from(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]])) == block
+    short_position(buf) == Some((partition, block))
 }
 
 #[cfg(test)]
@@ -1349,8 +1370,11 @@ mod monitor_response_tests {
     }
 
     #[test]
-    fn strict_position_rejects_normalized_negative_sg_residual() {
-        struct Position;
+    fn strict_position_rejects_unknown_location_and_invalid_sg_transfer() {
+        struct Position {
+            flags: u8,
+            residual: i32,
+        }
         impl ScsiTransport for Position {
             fn execute_no_data(&self, _: &[u8], _: u32) -> Result<ScsiResult> {
                 panic!("position verification is read-only")
@@ -1360,11 +1384,11 @@ mod monitor_response_tests {
             }
             fn execute_read(&self, cdb: &[u8], out: &mut [u8], _: u32) -> Result<ScsiResult> {
                 assert_eq!(cdb, crate::scsi::cdb::read_position());
-                // An apparently valid position, but the SG byte count is invalid.
+                out[0] = self.flags;
                 out[1] = 1;
                 let hdr = crate::scsi::sg_io::SgIoHdr {
                     dxfer_len: out.len() as u32,
-                    resid: -1,
+                    resid: self.residual,
                     ..Default::default()
                 };
                 crate::scsi::device::decode_completion(cdb, &hdr, &[], "test:position")
@@ -1373,7 +1397,20 @@ mod monitor_response_tests {
                 "test:position"
             }
         }
-        assert!(TapeDrive::new(&Position).deferred_position(1, 0).is_err());
+        for (flags, residual) in [(0, -1), (0, 1), (0x02, 0), (0x04, 0)] {
+            let device = Position { flags, residual };
+            let drive = TapeDrive::new(&device);
+            assert!(drive.deferred_position_matches(1, 0).is_err());
+            assert!(drive.deferred_position(1, 0).is_err());
+        }
+        let device = Position {
+            flags: 0,
+            residual: 0,
+        };
+        let drive = TapeDrive::new(&device);
+        assert!(drive.deferred_position_matches(1, 0).unwrap());
+        assert!(!drive.deferred_position_matches(0, 0).unwrap());
+        assert!(!drive.deferred_position_matches(1, 1).unwrap());
     }
 
     #[test]

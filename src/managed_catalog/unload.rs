@@ -2,6 +2,17 @@
 //! authoritative for command replay. This receipt never authorizes a MOVE.
 use super::*;
 
+/// A decision for this read version only. It never authorizes a CDB.
+#[cfg(feature = "fdb")]
+pub(crate) enum WriterReturnPlan {
+    Body(Box<PendingWriterBody>),
+    FinishIncremental,
+    IpOnly,
+    ResumeMaintenance,
+    Settled,
+    VerifyMedia,
+}
+
 fn key_for(volume: Uuid) -> Vec<u8> {
     [PREFIX, b"confirmed-unload/1/", volume.as_bytes()].concat()
 }
@@ -128,6 +139,31 @@ pub(super) async fn prepare_at(
     )
 }
 
+/// The same writer and the same mount are going back to preflight.
+/// A normal transition into Reading clears all unload history. Preserve
+/// only this still-pending receipt, never any previous confirmed receipt.
+#[cfg(feature = "fdb")]
+pub(super) async fn preserve_pending_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+    operation: Uuid,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let key = key_for(volume);
+    let raw = tr.get(&key, false).await?.ok_or(CatalogError::Incomplete)?;
+    let pending: Receipt = serde_json::from_slice(&raw).map_err(|_| CatalogError::Incomplete)?;
+    if pending.operation != operation
+        || pending.confirmed
+        || pending.binding != current(tr, serial, volume).await?.0
+    {
+        return Err(CatalogError::Incomplete);
+    }
+    restore()?;
+    tr.set(&key, &raw);
+    Ok(())
+}
+
 fn save(tr: &Transaction, receipt: Receipt) -> Result<()> {
     let raw =
         serde_json::to_vec(&receipt).map_err(|_| CatalogError::Corrupt("卸载回执无法编码"))?;
@@ -169,16 +205,32 @@ pub(super) async fn confirm_at(
     Ok(())
 }
 
+pub(super) async fn verified_boundary_at(
+    tr: &Transaction,
+    serial: &str,
+    volume: Uuid,
+) -> Result<(ActiveIndexIdentity, bool)> {
+    let (binding, index, verified) = current(tr, serial, volume).await?;
+    volume_write_binding::require_deferred_release_at(tr, binding.namespace, volume).await?;
+    Ok((index, verified))
+}
+
 impl ManagedCatalog {
+    #[cfg(test)]
+    pub(crate) async fn fixture_require_no_unload_evidence(&self, volume: Uuid) {
+        let tr = self.db.create_trx().unwrap();
+        for key in [key_for(volume), scope_key(volume)] {
+            assert!(tr.get(&key, false).await.unwrap().is_none());
+        }
+    }
+
     pub(crate) async fn reader_unload_boundary(
         &self,
         serial: &str,
         volume: Uuid,
     ) -> Result<(ActiveIndexIdentity, bool)> {
         let tr = self.db.create_trx()?;
-        let (binding, index, verified) = current(&tr, serial, volume).await?;
-        volume_write_binding::require_deferred_release_at(&tr, binding.namespace, volume).await?;
-        Ok((index, verified))
+        verified_boundary_at(&tr, serial, volume).await
     }
 }
 

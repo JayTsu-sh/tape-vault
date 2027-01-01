@@ -239,6 +239,58 @@ fn fixture_worker(
 }
 
 #[cfg(all(test, feature = "fdb"))]
+pub(crate) struct FixtureHomeWait {
+    worker: Worker,
+    active: Active,
+    permit: Arc<Permission>,
+    trace: Arc<Mutex<Vec<u8>>>,
+}
+
+#[cfg(all(test, feature = "fdb"))]
+impl FixtureHomeWait {
+    pub(crate) async fn begin(
+        control: DeviceCatalog,
+        drive: String,
+        claim: DeviceClaim,
+        raw: crate::scsi::onboarding_test_fixture::SimTransport,
+    ) -> Result<Self> {
+        let trace = raw.fixture_command_log_handle();
+        let (worker, mut active, permit) = fixture_worker(control, drive, claim, raw);
+        assert!(worker.poll_move(&mut active, &permit).await?);
+        trace.lock().unwrap().clear();
+        Ok(Self {
+            worker,
+            active,
+            permit,
+            trace,
+        })
+    }
+    pub(crate) async fn confirm_arrival(mut self) -> Result<Vec<u8>> {
+        self.active.moves.verify_watch_before_deadline();
+        // The MOVE, inventory observation and FDB completion are separate ticks.
+        for _ in 0..3 {
+            assert!(
+                self.worker
+                    .poll_move(&mut self.active, &self.permit)
+                    .await?
+            );
+            self.active.moves.advance_fixture_tick();
+        }
+        Ok(self.trace.lock().unwrap().clone())
+    }
+
+    pub(crate) async fn resume(mut self) -> Result<Vec<u8>> {
+        self.active.moves.verify_watch_before_deadline();
+        assert!(
+            self.worker
+                .poll_move(&mut self.active, &self.permit)
+                .await?
+        );
+        Ok(self.trace.lock().unwrap().clone())
+    }
+}
+
+#[cfg(all(test, feature = "fdb"))]
 pub(crate) async fn fixture_home_poll(
     control: DeviceCatalog,
     drive: String,
@@ -249,6 +301,100 @@ pub(crate) async fn fixture_home_poll(
     let (worker, mut active, permit) = fixture_worker(control, drive, claim, raw);
     assert!(worker.poll_move(&mut active, &permit).await?);
     Ok(log.lock().unwrap().clone())
+}
+
+/// The original read worker still owns the loaded volume. Run a regular
+/// management task through preparation, drive UNLOAD, MOVE and FDB completion.
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) async fn fixture_reader_home(
+    control: DeviceCatalog,
+    owner: crate::managed_catalog::DriveReadOwner,
+    claim: DeviceClaim,
+    pool: uuid::Uuid,
+    library: &crate::scsi::onboarding_test_fixture::SimLibrary,
+) {
+    use crate::managed_catalog::ManagementRequest;
+    use crate::scsi::cdb::opcode;
+    let serial = &control.serial;
+    let route = control.route;
+    let catalog = &control.catalog;
+    let barcode = library.loaded_barcode(0).unwrap();
+    let assignment = catalog
+        .tape_assignment(serial, &barcode)
+        .await
+        .unwrap()
+        .unwrap();
+    let operation = uuid::Uuid::new_v4();
+    let request = ManagementRequest::parse(serde_json::json!({
+        "version":1, "library": serial, "namespace":route.route.namespace,"epoch":1,
+        "operation":operation, "change":{"kind":"media-move","pool":pool,
+        "volume":owner.volume,"revision":assignment.revision,"barcode":barcode,"destination":"homeslot"}
+    })).unwrap();
+    let raw = library.changer();
+    let log = raw.fixture_command_log_handle();
+    let moves = library.move_commands();
+    let (worker, mut active, permit) =
+        fixture_worker(control.clone(), owner.drive.clone(), claim, raw);
+    assert!(
+        catalog
+            .fixture_confirmed_unload(owner.volume)
+            .await
+            .is_none()
+    );
+    assert!(
+        catalog
+            .reader_unload_boundary(serial, owner.volume)
+            .await
+            .unwrap()
+            .1
+    );
+    catalog
+        .admit_changer_move(serial, route, &request)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while catalog
+        .next_changer_move(serial, route, claim)
+        .await
+        .unwrap()
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "reader return did not finish");
+        worker.poll_move(&mut active, &permit).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        catalog.fixture_confirmed_unload(owner.volume).await,
+        Some(operation)
+    );
+    assert!(
+        catalog
+            .active_drive_read_owner(serial, route, &owner.drive)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(library.move_commands(), moves + 1);
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|&&op| op == opcode::MOVE_MEDIUM)
+            .count(),
+        1
+    );
+    let raw = library.changer();
+    let mut changer = crate::changer::commands::MediumChanger::new(&raw);
+    let map = changer.load_address_map().unwrap().clone();
+    let elements = changer.read_all_status().unwrap();
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.address == map.dt_start && !e.full)
+    );
+    assert!(elements.iter().any(|e| e.address == map.storage_start
+        && e.full
+        && e.volume_tag.as_deref() == Some(barcode.as_str())));
 }
 
 /// Run the actual changer state machine for a pending simulated cold read.
@@ -1629,7 +1775,11 @@ impl Worker {
                 .as_ref()
                 .and_then(|a| onboard_check_wait(a, Instant::now()))
                 .unwrap_or(Duration::from_millis(250));
-            match inbox.recv_timeout(wait) {
+            let message = match active.as_mut() {
+                Some(active) => active.moves.receive(&inbox, wait),
+                None => inbox.recv_timeout(wait),
+            };
+            match message {
                 Ok(ExecRequest::AttachPermission { permission: permit })
                     if permission.is_none() =>
                 {

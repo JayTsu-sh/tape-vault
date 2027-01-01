@@ -158,6 +158,29 @@ impl Worker {
         })
     }
 
+    // Both checkpoint callers have just closed their guarded commands with
+    // verify_proof(). During SG home the original lane remains held. Only
+    // record that completed observation, with no new device admission or PR
+    // retry that could consume a notice or hide loss of the reservation.
+    #[cfg(feature = "fdb")]
+    pub(super) async fn note_checked_checkpoint(
+        &self,
+        owner: &DriveReadOwner,
+        permit: &Permission,
+        device: &GuardedTransport,
+        tracked: &Tracked<'_>,
+        index: ActiveIndexIdentity,
+    ) {
+        if device.checking_sg_home() {
+            if permit.allows(owner.claim.round, Phase::Serving) && device.commands_confirmed() {
+                self.persist_tape_io(owner, None, Some(index)).await;
+            }
+            return;
+        }
+        self.note_tape_io(owner, permit, device, tracked, Some(index))
+            .await;
+    }
+
     pub(super) async fn note_tape_io(
         &self,
         owner: &DriveReadOwner,
@@ -188,6 +211,16 @@ impl Worker {
         if result.is_err() {
             return;
         }
+        self.persist_tape_io(owner, error.as_ref(), index).await;
+    }
+
+    async fn persist_tape_io(
+        &self,
+        owner: &DriveReadOwner,
+        error: Option<&crate::managed_catalog::TapeMonitorError>,
+        index: Option<ActiveIndexIdentity>,
+    ) {
+        let control = &self.control;
         let outcome = async {
             let barcode = self.monitored_barcode(owner).await?;
             control
@@ -198,7 +231,7 @@ impl Worker {
                     owner,
                     &barcode,
                     None,
-                    error.as_ref(),
+                    error,
                     index,
                 )
                 .await

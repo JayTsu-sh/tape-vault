@@ -83,6 +83,7 @@ impl Takeover {
             &RecoveryBudget::default(),
             false,
             false,
+            |_, _| Ok(()),
         )?;
         if !records.matches(&volume.mount_chain)
             || !volume.recovery.chain_ok

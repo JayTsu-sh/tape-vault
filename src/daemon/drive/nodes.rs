@@ -14,6 +14,18 @@ fn lost(error: impl std::fmt::Display) -> ReadError {
     ReadError::Lost(format!("节点任务待恢复核验：{error}"))
 }
 
+// Failure to seal a maintenance plan grants no mutation. Keep the
+// serving permit for the original node or rename task.
+pub(super) fn retryable_node_io(error: &TapeError) -> bool {
+    matches!(
+        error,
+        TapeError::PoolBusy { .. }
+            | TapeError::MaintenanceBusy { .. }
+            | TapeError::MediaUnavailable { .. }
+            | TapeError::NotReady(_)
+    )
+}
+
 pub(super) fn waiting(error: CatalogError) -> ReadError {
     match error.domain() {
         CatalogError::Incomplete
@@ -216,11 +228,7 @@ impl Worker {
                 match outcome {
                     Ok(true) => return Ok(()),
                     Ok(false) => {}
-                    Err(
-                        TapeError::PoolBusy { .. }
-                        | TapeError::MediaUnavailable { .. }
-                        | TapeError::NotReady(_),
-                    ) => return Ok(()),
+                    Err(error) if retryable_node_io(&error) => return Ok(()),
                     Err(TapeError::Refused { reason }) => {
                         let current = control
                             .catalog

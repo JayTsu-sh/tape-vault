@@ -139,6 +139,12 @@ fn pr_out(dev: &dyn ScsiTransport, sa: u8, pr_type: u8, key: u64, sa_key: u64) -
     Ok(())
 }
 
+#[cfg(all(test, feature = "fdb"))]
+pub(crate) fn fixture_cycle_registration(dev: &dyn ScsiTransport) {
+    pr_out(dev, SA_OUT_REGISTER, 0, 0, 991).unwrap();
+    pr_out(dev, SA_OUT_REGISTER, 0, 991, 0).unwrap();
+}
+
 /// 读注册表与预留持有者。只读，任何发起方都可以执行。
 pub fn read_status(dev: &dyn ScsiTransport) -> Result<PrStatus> {
     read_status_with(|action| pr_in(dev, action))
@@ -206,8 +212,17 @@ fn parse_keys(raw: &[u8]) -> Result<PrStatus> {
 }
 
 fn parse_reservation(status: &PrStatus, raw: &[u8]) -> Result<Option<(u64, u8)>> {
+    parse_reservation_with(status, raw, |_| Ok(()))
+}
+
+fn parse_reservation_with(
+    status: &PrStatus,
+    raw: &[u8],
+    on_change: impl FnOnce(u32) -> Result<()>,
+) -> Result<Option<(u64, u8)>> {
     let (observed, reservation) = pr_payload(raw)?;
     if observed != status.generation {
+        on_change(observed)?;
         return Err(TapeError::NotReady("PR 注册表在读取期间变化".into()));
     }
     let keys = &status.keys;
@@ -572,9 +587,20 @@ fn read_owned_status(
             detail: "本轮 PR 注册已消失".into(),
         });
     }
-    let holder = parse_reservation(&keys, &read(SA_IN_READ_RESERVATION)?)?;
+    // A split snapshot can itself witness a change. Report that conflict
+    // before the normal inconsistent-snapshot rejection, never accept it.
+    let holder = parse_reservation_with(&keys, &read(SA_IN_READ_RESERVATION)?, |_observed| {
+        #[cfg(feature = "fdb")]
+        {
+            dev.check_pr_generation(keys.generation)?;
+            dev.check_pr_generation(_observed)?;
+        }
+        Ok(())
+    })?;
     let status = PrStatus { holder, ..keys };
     verify_reported_holder(dev, key, &status)?;
+    #[cfg(feature = "fdb")]
+    dev.check_pr_generation(status.generation)?;
     Ok(status)
 }
 
@@ -1202,7 +1228,7 @@ fn verify_fc_holder(
             detail: "独占预留与原 FC 发令路径不符".into(),
         });
     }
-    Ok(())
+    dev.check_pr_generation(status.generation)
 }
 fn verify_reported_holder(
     dev: &dyn ScsiTransport,

@@ -10,6 +10,8 @@ use std::sync::{
 pub(super) enum IpFault {
     Overwrite,
     RecoveryOverwrite,
+    DataMutation,
+    MoveBeforeSettlement,
     MissingBaseline,
     BaselineHostError,
     MissingFinal,
@@ -21,6 +23,7 @@ pub(super) enum IpOutcome {
     WithHints,
     WithoutHints,
     RejectVcr,
+    RejectMutation,
     RejectHost,
     RejectAttention,
 }
@@ -34,6 +37,18 @@ impl IpOutcome {
         use crate::error::TapeError;
         match self {
             Self::WithHints | Self::WithoutHints => return false,
+            Self::RejectMutation => {
+                assert!(
+                    matches!(error, Some(TapeError::ReadIntegrity(_))),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    trace.iter().filter(|c| c.cdb[0] == opcode::WRITE_6).count(),
+                    1
+                );
+                assert!(!trace.iter().any(|c| c.cdb[0] == opcode::LOAD_UNLOAD));
+                return true;
+            }
             Self::RejectVcr => assert!(
                 matches!(error, Some(TapeError::ReadIntegrity(msg)) if msg.contains("VCR")),
                 "expected VCR error, got {error:?}"
@@ -64,6 +79,7 @@ impl IpFault {
     // Force an already sealed plan for all remount cases.
     pub(super) fn scenario(self) -> (bool, IpOutcome) {
         match self {
+            Self::DataMutation | Self::MoveBeforeSettlement => (false, IpOutcome::RejectMutation),
             Self::Overwrite => (false, IpOutcome::RejectVcr),
             Self::RecoveryOverwrite | Self::MissingFinal => (true, IpOutcome::RejectVcr),
             Self::FinalAttention => (true, IpOutcome::RejectAttention),
@@ -73,6 +89,20 @@ impl IpFault {
     }
 
     fn due(self, cdb: &[u8], trace: &[SimCommandTiming]) -> bool {
+        if self == Self::MoveBeforeSettlement {
+            return cdb[0] == opcode::PERSISTENT_RESERVE_IN
+                && trace.last().is_some_and(|cmd| vcr_read(&cmd.cdb))
+                && trace
+                    .iter()
+                    .any(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE);
+        }
+        if self == Self::DataMutation {
+            return cdb[0] == opcode::LOCATE_16
+                && cdb[3] == 0
+                && trace
+                    .iter()
+                    .any(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE);
+        }
         if matches!(self, Self::MissingBaseline | Self::BaselineHostError) {
             // Remount flushes both partitions after the IP WRITE.
             return vcr_read(cdb)
@@ -115,6 +145,18 @@ impl IpFault {
                 return;
             }
             match self {
+                Self::MoveBeforeSettlement => {
+                    crate::tape::commands::TapeDrive::new(&other)
+                        .deferred_locate(1, None)
+                        .unwrap();
+                }
+                Self::DataMutation => {
+                    // A zero-count WFM at EOD can leave even VCR and all bytes
+                    // unchanged. It is still an unauthorized intervening CDB.
+                    let tape = crate::tape::commands::TapeDrive::new(&other);
+                    tape.deferred_locate(1, None).unwrap();
+                    tape.deferred_body_barrier().unwrap();
+                }
                 Self::Overwrite | Self::RecoveryOverwrite => {
                     let tape = crate::tape::commands::TapeDrive::new(&other);
                     tape.deferred_locate(0, Some(crate::ltfs::volume::P0_INDEX_BLOCK))
@@ -155,7 +197,7 @@ pub(super) fn assert_final_full_readback(
     trace: &[SimCommandTiming],
     dp_start: u64,
     missing_baseline: bool,
-) {
+) -> [Vec<usize>; 2] {
     let barrier = trace
         .iter()
         .rposition(|cmd| cmd.cdb == cdb::write_filemarks(0) && cmd.status == Some(0))
@@ -179,24 +221,30 @@ pub(super) fn assert_final_full_readback(
     let dp = cdb::locate_16(1, dp_start - 1, true, false);
     let ip_end = cdb::locate_eod_16(0);
     let dp_end = cdb::locate_eod_16(1);
-    for (start, end) in [
+    let readbacks = [
         (ip.as_slice(), ip_end.as_slice()),
         (dp.as_slice(), dp_end.as_slice()),
-    ] {
+    ]
+    .map(|(start, end)| {
         let begin = tail.iter().position(|r| r.cdb == start).unwrap();
         let eod = tail.iter().position(|r| r.cdb == end).unwrap();
         let reads = &tail[begin + 1..eod];
-        let records = reads.iter().filter(|r| r.cdb[0] == opcode::READ_6).count();
-        assert!(records >= 3, "opening mark, XML and closing mark");
+        let records: Vec<_> = reads
+            .iter()
+            .filter(|r| r.cdb[0] == opcode::READ_6)
+            .map(|r| r.transferred_bytes.unwrap())
+            .collect();
+        assert!(records.len() >= 3, "opening mark, XML and closing mark");
         assert_eq!(
             reads
                 .iter()
                 .filter(|r| r.cdb[0] == opcode::READ_POSITION)
                 .count(),
-            records + 1
+            records.len() + 1
         );
         assert_eq!(tail[eod + 1].cdb[0], opcode::READ_POSITION);
-    }
+        records
+    });
     if missing_baseline {
         assert!(
             !trace[barrier + 1..]
@@ -204,7 +252,7 @@ pub(super) fn assert_final_full_readback(
                 .any(|cmd| cmd.cdb[0] == opcode::WRITE_ATTRIBUTE)
         );
         assert_eq!(locates, [dp, dp_end, ip, ip_end, dp_end]);
-        return;
+        return readbacks;
     }
     assert_eq!(locates, [ip, ip_end, dp, dp_end]);
     let end = tail
@@ -213,4 +261,5 @@ pub(super) fn assert_final_full_readback(
         .unwrap();
     let last_vcr = tail.iter().rposition(|cmd| vcr_read(&cmd.cdb)).unwrap();
     assert!(last_vcr > end, "final VCR must also cover the return to DP");
+    readbacks
 }

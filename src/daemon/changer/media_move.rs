@@ -8,12 +8,85 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct MoveProgress {
     due: Option<Instant>,
+    home_change: Option<futures_util::future::BoxFuture<'static, bool>>,
     // Matches the intent of this process. Clear before entering the device call.
     // A successor can confirm placement but cannot inherit permission to send.
     command: Option<(Uuid, Uuid)>,
     refused: Option<(Uuid, Uuid, &'static str)>,
     denied_unload: Option<(Uuid, Uuid)>,
     completion: Option<MoveCompletion>,
+}
+
+impl MoveProgress {
+    fn take_change(&mut self) -> bool {
+        use futures_util::FutureExt;
+        let Some(changed) = self
+            .home_change
+            .as_mut()
+            .and_then(|wake| wake.as_mut().now_or_never())
+        else {
+            return false;
+        };
+        self.home_change = None;
+        changed
+    }
+
+    /// Only sample the local notification while waiting on the synchronous
+    /// command inbox. No actor tick, FDB or device polling on the short slices.
+    /// Commands retain priority and the original tick deadline never slides.
+    pub(super) fn receive(
+        &mut self,
+        inbox: &mpsc::Receiver<ExecRequest>,
+        wait: Duration,
+    ) -> std::result::Result<ExecRequest, mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + wait;
+        while self.home_change.is_some() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match inbox.recv_timeout(remaining.min(Duration::from_millis(20))) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.take_change() {
+                        self.due = None;
+                        return Err(mpsc::RecvTimeoutError::Timeout);
+                    }
+                }
+                result => return result,
+            }
+        }
+        inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn ready(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| now < due) && !self.take_change() {
+            return false;
+        }
+        self.home_change = None;
+        self.due = Some(now + Duration::from_secs(1));
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_fixture_tick(&mut self) {
+        self.due = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_watch_before_deadline(&mut self) {
+        assert!(self.home_change.is_some());
+        // Exclude the fallback even if the simulated unload took seconds.
+        self.due = Some(Instant::now() + Duration::from_secs(4));
+        let (_tx, rx) = mpsc::channel();
+        assert!(matches!(
+            self.receive(&rx, Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(
+            self.due.is_none(),
+            "actor failed to consume the original home event"
+        );
+    }
 }
 
 struct MoveCompletion {
@@ -73,6 +146,22 @@ fn drive_readiness(
 }
 
 impl Worker {
+    async fn watch_drive_return(&self, active: &mut Active, request: &ManagementRequest) {
+        if request.value()["change"]["destination"] != "homeslot" {
+            return;
+        }
+        let control = &self.control;
+        match control
+            .catalog
+            .subscribe_home_return(&control.serial, control.route, active.claim, request)
+            .await
+        {
+            Ok(Some(wake)) => active.moves.home_change = Some(Box::pin(wake)),
+            Ok(None) => active.moves.due = None, // changed before enrollment
+            Err(error) => log::debug!("归槽任务监听失败，保留原轮询间隔 {error}"),
+        }
+    }
+
     pub(super) async fn poll_move(&self, active: &mut Active, permit: &Permission) -> Result<bool> {
         let control = &self.control;
         let serial = &control.serial;
@@ -123,10 +212,9 @@ impl Worker {
             active.inventory_due = Instant::now() + INVENTORY_INTERVAL;
             return Ok(true);
         }
-        if active.moves.due.is_some_and(|due| Instant::now() < due) {
+        if !active.moves.ready(Instant::now()) {
             return Ok(false);
         }
-        active.moves.due = Some(Instant::now() + Duration::from_secs(1));
         let Some(job) = catalog
             .next_changer_move(serial, route, claim)
             .await
@@ -186,6 +274,13 @@ impl Worker {
                 .prepare_changer_move(serial, route, claim, request, plan)
                 .await
                 .map_err(super::catalog)?;
+            if current["status"] == "running"
+                && current["execution"]["phase"] == "unloading"
+                && preflight.nominated.is_none()
+            {
+                self.watch_drive_return(active, request).await;
+                return Ok(true);
+            }
             if current["status"] != "running"
                 || current["execution"]["phase"] != "prepared"
                 || catalog
@@ -199,6 +294,7 @@ impl Worker {
             // UNLOAD finishes during this poll, the next poll must read
             // the settled identity before sampling either endpoint.
             let Some(command) = preflight.nominated else {
+                self.watch_drive_return(active, request).await;
                 return Ok(true);
             };
             let sample = catalog
@@ -504,6 +600,9 @@ impl Worker {
                 .as_ref()
                 .is_none_or(|execution| !execution.unload_settled())
         {
+            if job.drive_return.is_none() && job.execution.is_none() {
+                self.watch_drive_return(active, request).await;
+            }
             return Ok(true);
         }
         match snapshot.reconcile(&plan) {
@@ -965,5 +1064,28 @@ impl Worker {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    #[test]
+    fn original_home_notification_is_one_shot_with_deadline_fallback() {
+        let mut moves = MoveProgress::default();
+        let now = Instant::now();
+        assert!(moves.ready(now));
+        let tick = now + Duration::from_millis(100);
+        moves.home_change = Some(Box::pin(std::future::ready(true)));
+        assert!(moves.ready(tick));
+        assert!(!moves.ready(tick));
+        moves.home_change = Some(Box::pin(std::future::ready(false)));
+        assert!(!moves.ready(tick));
+        assert!(!moves.ready(tick));
+        moves.home_change = Some(Box::pin(std::future::pending()));
+        assert!(!moves.ready(tick));
+        assert!(moves.ready(tick + Duration::from_secs(1)));
+        assert!(moves.home_change.is_none());
     }
 }

@@ -74,6 +74,13 @@ class UnloadTests(unittest.TestCase):
                                vcr, "1b0000000000"])
         return timeline(commands)
 
+    def test_compact_single_record_dp_must_agree_across_the_barrier(self):
+        commands = self.sample()
+        _, second = self.dp_seeks(commands)
+        commands[second+2] = replace(commands[second+2], status=audit.CHECK)
+        with self.assertRaises(ValueError):
+            audit.layout(commands, 23)
+
     def test_repeated_or_interrupted_home_cannot_reset_timer(self):
         codes = [c.raw.hex() for c in self.sample()]
         for prefix in (codes[3:8], codes[3:9] + ["010000000000"], codes[3:7] + ["010000000000"]):
@@ -122,7 +129,11 @@ class UnloadTests(unittest.TestCase):
         tail = sample[sample.index(audit.SYNC):]
         raw = ([audit.LOAD, audit.locate(1), audit.POSITION, audit.POSITION] + finish + verify
                + full + poll_and_check + self.guard + full + [audit.locate(1), audit.POSITION] + tail)
-        return timeline([x.hex() for x in raw])
+        commands = timeline([x.hex() for x in raw])
+        # 屏障后的紧凑序列仍实读同一条 DP 短记录。
+        data = len(raw) - len(tail) + 3
+        commands[data] = replace(commands[data], status=audit.CHECK)
+        return commands
 
     @staticmethod
     def dp_seeks(cmds):
@@ -139,6 +150,46 @@ class UnloadTests(unittest.TestCase):
         self.assertEqual(facts["start_ns"], precheck.start)
         self.assertEqual(facts["first_dp_ms"], (cmds[eod+1].end - precheck.start)/1e6)
         self.assertEqual(facts["periodic_readback_ms"], (cmds[poll-1].end - cmds[first].start)/1e6)
+
+    def test_two_record_periodic_readback_does_not_move_the_home_boundary(self):
+        load = [c.raw for c in self.no_get()]
+        home = self.dp_seeks(self.no_get())[1]
+        full_write = bytes.fromhex("0a0008000000")
+        partial_write = bytes.fromhex("0a0000012000")
+        load.insert(load.index(partial_write), full_write)
+        dp = [audit.locate(1, 23), audit.POSITION, *([audit.INDEX_READ, audit.POSITION]*4)]
+        ip = [audit.locate(0, 4), audit.POSITION, *([audit.INDEX_READ, audit.POSITION]*3),
+              audit.locate(0), audit.POSITION]
+        old = load.index(audit.locate(1, 23))
+        opening = load[:old] + dp + load[old+8:home+1]
+        vci = [audit.VCI[0], audit.WRITE_VCI[0], audit.VCI[0], audit.VCI[1], audit.WRITE_VCI[1], audit.VCI[1]]
+        raw = [*opening, *dp, audit.locate(1), audit.POSITION, audit.POSITION, audit.SYNC, audit.POSITION,
+               *dp, audit.locate(1), audit.POSITION, audit.locate(0, 2), bytes.fromhex("080001000000"),
+               *ip, audit.locate(0, 4), audit.MODE_DEVICE, audit.POSITION, audit.LEADING_MARK,
+               partial_write, audit.TRAILING_MARK, audit.POSITION, audit.SYNC, audit.POSITION,
+               *ip, audit.VCR, *vci, *ip, *dp, audit.locate(1), audit.POSITION, audit.VCR,
+               audit.FULL_STATUS, audit.POSITION, audit.VCR, audit.UNLOAD]
+        cmds = timeline([c.hex() for c in raw])
+        for i, c in enumerate(raw):
+            if c == audit.locate(1, 23):
+                cmds[i+4] = replace(cmds[i+4], status=audit.GOOD)
+        facts = audit.layout(cmds, 23)
+        self.assertEqual(facts["start_ns"], cmds[len(opening)-2].start)
+        self.assertEqual(facts["periodic_readback_ms"], .00099)
+        for i in (raw.index(full_write), old+4, old+5, len(opening)+5):
+            with self.subTest(missing=i), self.assertRaises(ValueError):
+                audit.layout(cmds[:i] + cmds[i+1:], 23)
+
+        # 同一 DP 的 SG 路线也可能在首次定位前读卷标，且归槽前没有周期提交。
+        prefix = [audit.LOAD, audit.TEST_READY, audit.MODE_DEVICE, audit.VCR, audit.VCR,
+                  *audit.VCI, audit.locate(1, 2), bytes.fromhex("080001000000")]
+        lane = timeline([c.hex() for c in prefix]) + cmds[len(opening):-2]
+        lane += timeline([audit.SPACE_EOD.hex(), audit.POSITION.hex(), audit.VCR.hex(),
+                          audit.UNLOAD.hex()], origin=cmds[-2].start)
+        label_first = audit.layout(lane, 23)
+        self.assertEqual(label_first["prior_label_locates"]["dp"], 1)
+        self.assertIsNone(label_first["periodic_readback_ms"])
+        self.assertTrue(label_first["final_dp_eod_recheck"])
 
     def test_no_get_when_no_idle_poll_is_due(self):
         cmds = self.no_get()
@@ -272,6 +323,30 @@ class UnloadTests(unittest.TestCase):
         self.assertEqual(metrics["home_partitions"], [1, 0])
         self.assertFalse(metrics["dp_label_located"])
         self.assertFalse(metrics["returned_to_dp"])
+
+    def test_final_dp_eod_recheck_keeps_reservation_and_both_positions(self):
+        codes = [c.raw for c in self.sample()]
+        dp = codes[3:8] + [audit.POSITION]
+        pr, pos, vcr = audit.FULL_STATUS, audit.POSITION, audit.VCR
+        space = bytes.fromhex("110300000000")
+
+        def run(checks, readback=dp):
+            raw = codes[:-5] + readback + [vcr] + checks + [pr, audit.UNLOAD]
+            return audit.layout(timeline([c.hex() for c in raw]), 23)
+
+        legacy = [pr, pos, pr, vcr]
+        current = [pr, pos, pr, space, pr, pos, pr, vcr]
+        self.assertTrue(run(current)["final_dp_eod_recheck"])
+        self.assertFalse(run(legacy)["final_dp_eod_recheck"])
+        with self.assertRaises(ValueError):
+            run(current, readback=[])
+        with self.assertRaises(ValueError):
+            run(current, readback=dp[:-1])
+        for wrong in ([pos, space, pos, vcr], [pr, space, pos, vcr], [pr, pos, space, vcr],
+                      [pr, pos, pos, vcr], [pr, pos, vcr, space, pos], [pr, pos, space, space, pos, vcr],
+                      legacy + [pos], [pr, pos, audit.TEST_READY, space, pos, vcr]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                run(wrong)
 
     def test_two_physical_paths_must_not_share_one_trace(self):
         with self.assertRaises(ValueError):

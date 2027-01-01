@@ -20,12 +20,26 @@ fn work_error(error: CatalogError) -> ReadError {
 }
 
 fn io_error(error: TapeError) -> ReadError {
-    match error {
-        TapeError::PoolBusy { .. }
-        | TapeError::MediaUnavailable { .. }
-        | TapeError::NotReady(_) => ReadError::Busy(error.to_string()),
-        _ => ReadError::Lost(error.to_string()),
+    if super::nodes::retryable_node_io(&error) {
+        ReadError::Busy(error.to_string())
+    } else {
+        ReadError::Lost(error.to_string())
     }
+}
+
+#[test]
+fn checkpoint_contention_keeps_node_and_rename_permits() {
+    let busy = TapeError::MaintenanceBusy {
+        library: "test".into(),
+    };
+    assert!(super::nodes::retryable_node_io(&busy));
+    assert!(matches!(io_error(busy), ReadError::Busy(_)));
+    let lost = TapeError::OwnershipLost {
+        device: "test".into(),
+        detail: "fenced".into(),
+    };
+    assert!(!super::nodes::retryable_node_io(&lost));
+    assert!(matches!(io_error(lost), ReadError::Lost(_)));
 }
 
 struct RenameWork<'a> {

@@ -733,8 +733,19 @@ impl ManagedCatalog {
             reservation,
         )
         .await?;
+        Self::pending_writer_body_at(&tr, serial, route, writer_epoch, volume, namespace).await
+    }
+
+    async fn pending_writer_body_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        writer_epoch: u64,
+        volume: Uuid,
+        namespace: Uuid,
+    ) -> Result<PendingWriterBody> {
         let prefix = volume_prefix_for(namespace, volume);
-        let rows = read_page(&tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
+        let rows = read_page(tr, &prefix, None, MAX_PAGED_GROUP_FILES, false).await?;
         if let Some((key, raw)) = rows
             .items
             .iter()
@@ -746,7 +757,7 @@ impl ManagedCatalog {
                 read_u64(&key[prefix.len()..]),
                 uuid_from(&key[prefix.len() + 8..])?,
             )?;
-            return Box::pin(paged_frontier::pending_first_at(&tr, &admission.original))
+            return Box::pin(paged_frontier::pending_first_at(tr, &admission.original))
                 .await
                 .map(PendingWriterBody::Deferred);
         }
@@ -756,9 +767,9 @@ impl ManagedCatalog {
             .find(|(key, raw)| key.len() == prefix.len() + 16 && raw.starts_with(b"SRD1"))
         {
             let pending = shared_records::DeferredSharedReservation::decode(raw)?;
-            if paged_frontier::require_shared_membership_at(&tr, &pending, true).await? {
+            if paged_frontier::require_shared_membership_at(tr, &pending, true).await? {
                 return Box::pin(paged_frontier::pending_first_at(
-                    &tr,
+                    tr,
                     pending.plan().members()[0].intent(),
                 ))
                 .await
@@ -769,7 +780,7 @@ impl ManagedCatalog {
             return Err(CatalogError::Corrupt("原延迟正文组超过范围预算"));
         }
         if rows.items.is_empty() {
-            require_no_live_frontier_at(&tr, namespace, volume).await?;
+            require_no_live_frontier_at(tr, namespace, volume).await?;
             return Ok(PendingWriterBody::Ordinary);
         }
         if rows
@@ -778,7 +789,7 @@ impl ManagedCatalog {
             .any(|(key, raw)| key.len() == prefix.len() + 16 && raw.starts_with(b"SRD1"))
         {
             return shared_records::classify_pending_at(
-                &tr,
+                tr,
                 serial,
                 route,
                 namespace,
@@ -813,10 +824,10 @@ impl ManagedCatalog {
         validate_volume_groups(&group)?;
         for member in &group {
             let intent = &member.original;
-            let (saved, _) = matching_at(&tr, &receipt_stub(intent))
+            let (saved, _) = matching_at(tr, &receipt_stub(intent))
                 .await?
                 .ok_or(CatalogError::Incomplete)?;
-            if saved != *intent || !claims_match(&tr, intent).await? {
+            if saved != *intent || !claims_match(tr, intent).await? {
                 return Err(CatalogError::Corrupt("原延迟正文准入缺少原预约"));
             }
         }

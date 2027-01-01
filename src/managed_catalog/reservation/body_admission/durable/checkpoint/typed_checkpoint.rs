@@ -22,15 +22,26 @@ const COMMON_SETTLEMENT_SUBTYPE: u8 = 29;
 // need a durable retirement cursor rather than a larger FDB transaction.
 const MAX_ATOMIC_TYPED_MIGRATION_BYTES: usize = 4 * 1024 * 1024;
 
+fn can_reuse_checkpoint_lane(
+    device: &dyn ScsiTransport,
+    unsealed: bool,
+    dp_only: bool,
+    retained: bool,
+) -> bool {
+    unsealed
+        && (dp_only || retained)
+        && crate::scsi::transport::shared_medium_evidence(device).is_ok()
+}
+
 fn take_retained_paged_session(
     retained: &mut Option<Box<DeferredVolumeSession>>,
-    fresh_dp: bool,
+    eligible: bool,
     prefix: &PagedPrefixProof,
     device: &dyn ScsiTransport,
     reservation: ReservationKey,
 ) -> Option<Box<DeferredVolumeSession>> {
     retained.take().filter(|session| {
-        fresh_dp
+        eligible
             && session
                 .paged_route_witness(device, reservation)
                 .is_some_and(|witness| {
@@ -696,6 +707,22 @@ fn verify_body_after_checkpoint(
 }
 
 impl ManagedCatalog {
+    // Only called after winning the new seal. A retained session passed
+    // the complete paged prefix comparison under SharedCheckpointTransport.
+    fn fresh_sg_home_pair(
+        &self,
+        device: &dyn ScsiTransport,
+        prefix: &PagedPrefixProof,
+        hot: bool,
+        dp_only: bool,
+    ) -> bool {
+        hot && !dp_only
+            && self.home_checkpoint.is_some()
+            && !prefix.has_shared
+            && device.has_sg_session_epoch()
+            && device.medium_change_token().is_none()
+    }
+
     #[cfg(test)]
     pub(crate) async fn fixture_checkpoint_common_typed_dp(
         &self,
@@ -1183,10 +1210,9 @@ impl ManagedCatalog {
         if plan.is_none() && !admit() {
             return Ok(None);
         }
-        let fresh_dp = plan.is_none()
-            && dp_only
-            && crate::scsi::transport::shared_medium_evidence(device).is_ok();
-        let strict_lane = fresh_dp;
+        let strict_lane =
+            can_reuse_checkpoint_lane(device, plan.is_none(), dp_only, retained.pending.is_some());
+        let fresh_dp = strict_lane && dp_only;
         #[cfg(test)]
         let strict_lane = strict_lane || strict;
         let strict_transport = strict_lane
@@ -1198,7 +1224,7 @@ impl ManagedCatalog {
         let (_, _lane) = crate::scsi::transport::pin_recovery_lane(device)?;
         let session = take_retained_paged_session(
             &mut retained.pending,
-            fresh_dp,
+            strict_lane,
             &prefix,
             device,
             reservation,
@@ -1417,19 +1443,31 @@ impl ManagedCatalog {
             // Foreground requests may arrive while preparation or the FDB
             // checks wait. Do not seal fresh background work after admission
             // has closed; the original successful body barrier stays valid.
-            if !admit() {
+            let admitted = self
+                .checkpoint_turn_at(
+                    &tr,
+                    &leader.library_serial,
+                    route,
+                    leader.volume_id,
+                    epoch,
+                    dp_only,
+                )
+                .await
+                .map_err(catalog)?
+                && admit();
+            let sealed = if admitted {
+                tr.set(&key_for(leader), &raw);
+                tr.set(&issue_key(leader), &issue);
+                Self::commit_checkpoint_seal(tr).await.map_err(catalog)?
+            } else {
+                false
+            };
+            if !sealed {
                 if hot {
                     retained.pending = save_retained_paged_session(volume, usage);
                 }
                 return Ok(None);
             }
-            tr.set(&key_for(leader), &raw);
-            tr.set(&issue_key(leader), &issue);
-            tr.commit()
-                .await
-                .map_err(foundationdb::FdbError::from)
-                .map_err(CatalogError::from)
-                .map_err(catalog)?;
             // Recheck the committed plan and current FDB authority just
             // before the first index mutation. Never use a cached writer.
             {
@@ -1483,6 +1521,10 @@ impl ManagedCatalog {
                 volume.commit_fresh_dp_checkpoint(&sealed, &mut retained.read_label, || {
                     transport.check()
                 })?
+            } else if retained.original_home_writer
+                && self.fresh_sg_home_pair(device, &prefix, hot, dp_only)
+            {
+                volume.commit_paged_home_pair(&sealed, retained)?
             } else {
                 volume.commit_sealed_deferred_checkpoint(&sealed)?
             }

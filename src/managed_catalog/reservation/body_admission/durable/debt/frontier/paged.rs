@@ -376,6 +376,13 @@ async fn require_membership_at(
     Ok(())
 }
 
+pub(in crate::managed_catalog::reservation::body_admission) async fn has_head_at(
+    tr: &Transaction,
+    original: &ActiveFileIntent,
+) -> Result<bool> {
+    Ok(load_head(tr, original).await?.is_some())
+}
+
 async fn load_head(tr: &Transaction, original: &ActiveFileIntent) -> Result<Option<Head>> {
     let key = head_key(original);
     let head = tr

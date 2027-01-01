@@ -287,6 +287,42 @@ enum StoredAppendTail {
     Older,
 }
 
+// Validate the saved identity even when a caller has no measured end yet.
+// A stale writer can force a remount. It cannot excuse a same-generation
+// contradiction. Only the matching writer may use an end as a read hint.
+pub(super) fn current_append_eod(
+    raw: &[u8],
+    epoch: u64,
+    head: ActiveIndexIdentity,
+) -> Result<Option<u64>> {
+    let (prior_epoch, prior, eod) = checked_append_tail(raw, epoch, head)?;
+    Ok((prior_epoch == epoch && prior == head).then_some(eod))
+}
+
+fn checked_append_tail(
+    raw: &[u8],
+    epoch: u64,
+    head: ActiveIndexIdentity,
+) -> Result<(u64, ActiveIndexIdentity, u64)> {
+    if raw.len() < 16 {
+        return Err(CatalogError::Corrupt("追加卷尾记录长度错误"));
+    }
+    let prior_epoch = read_u64(raw);
+    let end = raw.len() - 8;
+    let prior = active_volume::decode_index(head.volume_uuid, &raw[8..end])?;
+    let prior_eod = read_u64(&raw[end..]);
+    if prior_epoch <= DRIVE_EPOCH
+        || prior_epoch > epoch
+        || prior_eod <= prior.location.start_block
+        || prior_eod > u64::from(u32::MAX)
+        || prior.generation > head.generation
+        || (prior.generation == head.generation && prior != head)
+    {
+        return Err(CatalogError::Corrupt("已确认的 FDB 卷尾与恢复证据冲突"));
+    }
+    Ok((prior_epoch, prior, prior_eod))
+}
+
 // A new owner may renew the proof only after independently checking the
 // physical boundary. Never erase a contradictory same-generation observation.
 async fn check_mounted_tail(
@@ -308,17 +344,8 @@ async fn check_mounted_tail(
         if raw.len() != expected.len() {
             return Err(CatalogError::Corrupt("追加卷尾记录长度错误"));
         }
-        let prior_epoch = read_u64(&raw);
-        let end = raw.len() - 8;
-        let prior = active_volume::decode_index(volume, &raw[8..end])?;
-        let prior_eod = read_u64(&raw[end..]);
-        if prior_epoch <= DRIVE_EPOCH
-            || prior_epoch > epoch
-            || prior_eod <= prior.location.start_block
-            || prior_eod > u64::from(u32::MAX)
-            || prior.generation > head.generation
-            || (prior.generation == head.generation && (prior != head || prior_eod != eod))
-        {
+        let (_, prior, prior_eod) = checked_append_tail(&raw, epoch, head)?;
+        if prior.generation == head.generation && prior_eod != eod {
             return Err(CatalogError::Corrupt("已确认的 FDB 卷尾与恢复证据冲突"));
         }
     }

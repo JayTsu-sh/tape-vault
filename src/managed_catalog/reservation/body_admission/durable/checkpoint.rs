@@ -557,7 +557,7 @@ async fn verify_large_checkpoint_pages(
 
 impl ManagedCatalog {
     #[cfg(test)]
-    async fn seal_deferred_full_checkpoint(
+    pub(in crate::managed_catalog) async fn seal_deferred_full_checkpoint(
         &self,
         intent: &ActiveFileIntent,
         route: ActiveLibraryRoute,
@@ -573,6 +573,35 @@ impl ManagedCatalog {
         )
         .await?
         .ok_or(CatalogError::Incomplete)
+    }
+
+    /// A definite conflict grants no command. Restore any retained body
+    /// session before the caller decides whether it can defer its turn.
+    /// Unknown commits must keep the original recovery path.
+    pub(in crate::managed_catalog) async fn commit_checkpoint_seal(
+        tr: Transaction,
+    ) -> Result<bool> {
+        const NOT_COMMITTED: i32 = 1020;
+        match tr.commit().await {
+            Ok(_) => Ok(true),
+            Err(error) if error.code() == NOT_COMMITTED => Ok(false),
+            Err(error) => Err(foundationdb::FdbError::from(error).into()),
+        }
+    }
+
+    pub(in crate::managed_catalog) async fn commit_maintenance_seal(
+        tr: Transaction,
+        serial: &str,
+        force: bool,
+    ) -> crate::error::Result<bool> {
+        use crate::error::TapeError;
+        match Self::commit_checkpoint_seal(tr).await {
+            Ok(false) if force => Err(TapeError::MaintenanceBusy {
+                library: serial.into(),
+            }),
+            Ok(sealed) => Ok(sealed),
+            Err(error) => Err(TapeError::Catalog(error.to_string())),
+        }
     }
 
     async fn seal_deferred_full_checkpoint_with_admission(
@@ -609,15 +638,125 @@ impl ManagedCatalog {
         } else {
             // Re-arbitrate after reconstruction, immutable page verification,
             // and original authority checks, immediately before a new seal.
-            if !admit() {
+            if !self
+                .checkpoint_turn_at(
+                    &tr,
+                    &intent.library_serial,
+                    route,
+                    intent.volume_id,
+                    writer_epoch,
+                    !prepared.description().updates_ip(),
+                )
+                .await?
+                || !admit()
+            {
                 return Ok(None);
             }
             tr.set(&key, &raw);
         }
-        tr.commit().await.map_err(foundationdb::FdbError::from)?;
+        if !Self::commit_checkpoint_seal(tr).await? {
+            return Ok(None);
+        }
         Ok(Some(SealedDeferredCheckpoint {
             prepared: prepared.clone(),
         }))
+    }
+
+    /// Published members can own reservations until checkpoint retirement.
+    /// Only the original writer may prepare their return. This transaction
+    /// does not authorize a device command or relax settled eviction.
+    pub(in crate::managed_catalog) async fn require_published_home_at(
+        tr: &Transaction,
+        serial: &str,
+        route: ActiveLibraryRoute,
+        epoch: u64,
+        reservation: ReservationKey,
+        index: ActiveIndexIdentity,
+    ) -> Result<()> {
+        use super::debt::frontier::paged;
+        use crate::managed_catalog::PendingWriterBody;
+        use crate::managed_catalog::shared_records::SharedBodyPhase;
+        let volume = index.volume_uuid;
+        let ns = volume_write_binding::require_deferred_checkpoint_writer_at(
+            tr,
+            serial,
+            route,
+            epoch,
+            volume,
+            reservation,
+        )
+        .await?;
+        if active_volume::recovery_active(tr, volume).await?
+            || !crate::managed_catalog::reservation::volume_reservations_empty(
+                tr,
+                volume,
+                index.generation,
+            )
+            .await?
+        {
+            return Err(CatalogError::PoolBusy);
+        }
+        control::node_attempts::require_no_node_pending_at(tr, volume).await?;
+        for generation in [
+            index.generation,
+            index
+                .generation
+                .checked_add(1)
+                .ok_or(CatalogError::Incomplete)?,
+        ] {
+            if tr
+                .get(&active_batch::batch_key(volume, generation), false)
+                .await?
+                .is_some()
+                || tr
+                    .get(&active_batch::prepared_batch_key(volume, generation), false)
+                    .await?
+                    .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+        }
+        let leader =
+            match Self::pending_writer_body_at(tr, serial, route, epoch, volume, ns).await? {
+                PendingWriterBody::Deferred(leader) => leader,
+                PendingWriterBody::DeferredShared(pending)
+                    if pending.phase == SharedBodyPhase::Published =>
+                {
+                    return Ok(());
+                }
+                _ => return Err(CatalogError::PoolBusy),
+            };
+        if leader.volume_id != volume || leader.library_serial != serial || leader.namespace != ns {
+            return Err(CatalogError::PoolBusy);
+        }
+        if paged::has_head_at(tr, &leader).await? {
+            // Read the bounded head. The checkpoint executor authenticates
+            // the individual groups in their own bounded transactions.
+            let prefix = paged::checkpoint_head_at(tr, &leader).await?;
+            if prefix.base != index {
+                return Err(CatalogError::PoolBusy);
+            }
+            typed_checkpoint::scalable::active_at(tr, &prefix, route, epoch, reservation).await?;
+        } else {
+            let (members, _) = checkpoint_common::load_at(tr, &leader)
+                .await?
+                .ok_or(CatalogError::PoolBusy)?;
+            if members.first().is_none_or(|(proof, _)| {
+                proof.admission.paged_registration || proof.admission.index != index
+            }) || interrupted::load_following_at(tr, &members, route, epoch, reservation)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::PoolBusy);
+            }
+            for group in checkpoint_common::groups(&members) {
+                if !group_published_at(tr, group).await? {
+                    return Err(CatalogError::PoolBusy);
+                }
+            }
+            require_at(tr, &members, route, epoch, reservation).await?;
+        }
+        Ok(())
     }
 
     async fn load_deferred_full_checkpoint(
@@ -976,7 +1115,7 @@ impl ManagedCatalog {
             writer_epoch,
             reservation,
             volume,
-            dp_only,
+            crate::managed_catalog::DeferredCheckpointGoal::Periodic { dp_only },
             || true,
         )
         .await?
@@ -992,7 +1131,7 @@ impl ManagedCatalog {
         writer_epoch: u64,
         reservation: ReservationKey,
         volume: &mut LtfsVolume<'_>,
-        dp_only: bool,
+        goal: crate::managed_catalog::DeferredCheckpointGoal,
         mut admit: impl FnMut() -> bool,
     ) -> crate::error::Result<
         Option<(
@@ -1018,10 +1157,14 @@ impl ManagedCatalog {
             let updates_ip = plan.updates_ip();
             volume.prepare_deferred_checkpoint(plan.update_time, plan.dp.incremental, updates_ip)?
         } else {
-            volume.prepare_periodic_deferred_checkpoint(
-                crate::ltfs::label::ltfs_time_now(),
-                dp_only,
-            )?
+            use crate::managed_catalog::DeferredCheckpointGoal;
+            let time = crate::ltfs::label::ltfs_time_now();
+            match goal {
+                DeferredCheckpointGoal::Periodic { dp_only } => {
+                    volume.prepare_periodic_deferred_checkpoint(time, dp_only)?
+                }
+                DeferredCheckpointGoal::Unload => volume.prepare_deferred_full_checkpoint(time)?,
+            }
         };
         let Some(sealed) = self
             .seal_deferred_full_checkpoint_with_admission(
@@ -1036,7 +1179,8 @@ impl ManagedCatalog {
         else {
             return Ok(None);
         };
-        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed, false)?;
+        let verify_pair = matches!(goal, crate::managed_catalog::DeferredCheckpointGoal::Unload);
+        let receipt = volume.commit_continuous_deferred_checkpoint(&sealed, verify_pair)?;
         let settled = self
             .settle_deferred_checkpoint(intent, route, writer_epoch, &receipt)
             .await
@@ -1107,6 +1251,7 @@ impl ManagedCatalog {
         retained: &mut crate::ltfs::volume::PagedCheckpointSession,
         mut admit: impl FnMut() -> bool,
     ) -> crate::error::Result<Option<ActiveIndexIdentity>> {
+        retained.unload_end = None;
         #[cfg(not(test))]
         if device.execution_guard().is_none() {
             return Err(crate::error::TapeError::Refused {
@@ -1289,6 +1434,11 @@ impl ManagedCatalog {
                         .await
                         .map_err(catalog)?
                 {
+                    if retained.unload_end.is_some() {
+                        return Err(crate::error::TapeError::ReadIntegrity(
+                            "联合归槽后仍有 IP 欠账",
+                        ));
+                    }
                     let caught_up = Box::pin(self.checkpoint_deferred_ip_maintenance(
                         &intent.library_serial,
                         route,
