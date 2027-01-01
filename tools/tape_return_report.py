@@ -1,0 +1,810 @@
+"""按原归槽任务复核归槽阶段耗时。输入为脱离设备的命令和客户端记录。"""
+import csv
+import json
+from dataclasses import dataclass
+from decimal import Decimal
+from collections import Counter
+from pathlib import Path
+from typing import Optional
+
+from tape_audit_cli import AuditError, AuditParser, diagnostic, json_lines, local_file
+from tape_unload_audit import (
+    GOOD, UNLOAD, SYNC, VCI, VCR, CHECK, CDB_LENGTHS, WRITE_VCI, QUERIES, INDEX_READ,
+    LEADING_MARK, TRAILING_MARK, DRIVE_INQUIRIES, locate, index_record,
+    FULL_STATUS, TEST_READY, POLL_QUERIES, POSITION, MODE_DEVICE, filemark_status_matches,
+    checked_dp_window, fixed_home_moves,
+)
+
+
+def require(ok, message):
+    if not ok:
+        raise AuditError(message)
+
+
+@dataclass(frozen=True)
+class ClientWindow:
+    total: Decimal
+    submitted: Decimal
+    succeeded: Decimal
+    result: dict
+    operation: str
+    unload_role: Optional[str]
+    first_settled: Optional[Decimal]
+    last_unsettled_request: Optional[Decimal]
+
+
+def unload_evidence(tasks, scenario, volume, result):
+    """终态通常已删除 unload。只使用能绑定原卷和原命令的轮询证据。"""
+    binding = {"volume": volume}
+    for field, key in (("move_command", "move"), ("unload_command", "command")):
+        if field in result:
+            require(isinstance(result[field], str) and result[field], "回执中的命令身份无效")
+            binding[key] = result[field]
+    role = settled = last_unsettled = None
+    for task, requested, responded in tasks:
+        step = task.get("execution")
+        if step is None:
+            continue
+        require(isinstance(step, dict), "归槽执行记录无效")
+        if "command" in step:
+            move = step["command"]
+            require(isinstance(move, str) and move and binding.setdefault("move", move) == move,
+                    "原搬带命令不一致")
+        unload = step.get("unload")
+        if unload is None:
+            continue
+        require(isinstance(unload, dict), "退带记录无效")
+        if "command" in unload:
+            require(isinstance(unload["command"], str) and unload["command"], "退带命令无效")
+        for key in ("volume", "command", "writer_epoch"):
+            if key in unload:
+                require(binding.setdefault(key, unload[key]) == unload[key], "原卷、退带命令或写入代次不一致")
+        bound = "command" in unload and "volume" in unload
+        if "writer_epoch" in unload:
+            epoch = unload["writer_epoch"]
+            require(epoch is None or type(epoch) is int and 2**63 <= epoch < 2**64,
+                    "驱动器写入代次无效")
+            require((scenario == "B-read") == (epoch is None), "原退带角色与场景不符")
+            if bound:
+                role = "reader" if epoch is None else "writer"
+        if "settled" in unload:
+            state = unload["settled"]
+            require(type(state) is bool and (state or settled is None and step.get("phase") != "moving"),
+                    "原退带结清状态回退或搬带早于结清")
+            if bound and state and settled is None:
+                settled = responded
+            if not state:
+                last_unsettled = requested
+    return role, settled, last_unsettled
+
+
+def same_address(first, *others):
+    return type(first) is int and 0 <= first < 65536 and all(type(v) is int and v == first for v in others)
+
+
+def check_plan(plan, change, result):
+    source, destination = plan.get("source"), plan.get("destination")
+    require(plan.get("barcode") == change["barcode"]
+            and plan.get("volume", change["volume"]) == change["volume"]
+            and same_address(plan.get("home_address"), result["home_address"])
+            and isinstance(source, dict) and source.get("kind") == "drive"
+            and same_address(source.get("address"), result["from"])
+            and isinstance(destination, dict) and destination.get("kind") == "storage"
+            and same_address(destination.get("address"), result["to"])
+            and destination.get("drive_serial") is None,
+            "搬带计划与原卷、驱动器或归位槽不符")
+    if "drive_serial" in source:
+        require(isinstance(source["drive_serial"], str) and source["drive_serial"].strip(),
+                "原计划的驱动器身份无效")
+    if "map" in plan:
+        elements = plan["map"]
+        require(isinstance(elements, dict), "原计划的元素地址表无效")
+        for kind, address in (("dt", result["from"]), ("storage", result["to"])):
+            base, count = elements.get(kind + "_start"), elements.get(kind + "_count")
+            require(type(base) is int and type(count) is int
+                    and 0 <= base <= address < base + count <= 65536, "搬带地址超出原计划的元素范围")
+        # 库存槽号从 1 起算，不能直接拿它和 MOVE 元素地址比较。
+        return result["to"] - elements["storage_start"] + 1
+
+
+def check_location(tape, kind, slot=None):
+    require(tape.get("location_kind", kind) == kind, "库存位置类型与归槽方向不符")
+    if "location" not in tape:
+        return
+    location = tape["location"]
+    drive = kind == "drive"
+    require(isinstance(location, dict) and location.get("barcode") == tape["barcode"]
+            and same_address(location.get("address"), tape["address"])
+            and location.get("element_type") == (4 if drive else 2), "库存位置与原卷或元素地址不符")
+    home = location.get("home_slot")
+    if drive:
+        require(home is None, "归槽前原卷不在驱动器")
+    else:
+        require(type(home) is int and home > 0 and (slot is None or slot == home), "实际槽号与归位槽不符")
+
+
+def check_present(record, expected, message):
+    """兼容未记录可选字段的旧样本，已有字段必须与原任务一致。"""
+    require(isinstance(record, dict) and all(record.get(k, v) == v for k, v in expected.items()), message)
+
+
+def client(events, scenario):
+    first, *tasks, last = events
+    start = first["response"]["tape"]
+    finish = last["response"]["tape"]
+    request, = [e["response"]["request"] for e in tasks if e["method"] == "POST"]
+    change = request["change"]
+    require(change["kind"] == "media-move" and change["destination"] == "homeslot"
+            and request["operation"] and change["volume"] and change["barcode"], "缺少原归槽请求")
+    scope = {"library": first["response"]["library_serial"], "namespace": first["response"]["namespace"]}
+    check_present(request, scope, "原归槽请求与响应的带库或命名空间不符")
+    for tape in (start, finish):
+        check_present(tape, dict(scope, library_serial=scope["library"], tapeid=change["barcode"]),
+                      "库存的带库、命名空间或条码不符")
+        if "assignment" in tape:
+            check_present(tape["assignment"], dict(scope, volume=change["volume"], barcode=change["barcode"]),
+                          "库存归属与原带库、命名空间、卷或条码不符")
+    previous = 0
+    end = 0
+    for event in events:
+        response = event["response"]
+        require(event["method"] in ("GET", "POST") and
+                event["status"] == (202 if event["method"] == "POST" else 200), "请求未成功")
+        require(all(response[k] == first["response"][k] for k in ("namespace", "library_serial")),
+                "归槽范围不一致")
+        elapsed = Decimal(str(event["elapsed_s"]))
+        require(elapsed.is_finite() and elapsed >= 0 and event["start_ns"] >= end, "客户端时序错误")
+        previous = event["start_ns"]
+        end = previous + elapsed * 10**9
+    require(first["method"] == last["method"] == "GET", "缺少首尾库存")
+    submitted = None
+    succeeded = None
+    result = None
+    observations = []
+    plan = None
+    for event in tasks:
+        at = Decimal(event["start_ns"] - first["start_ns"]) / 10**9
+        if event["method"] == "POST":
+            submitted = at
+        elif submitted is not None:
+            suffix = f'/tasks/{request["epoch"]}/{request["operation"]}'
+            require(event["url"].endswith(suffix), "轮询任务不一致")
+        if submitted is not None:
+            task = event["response"]
+            require(task["operation"] == request["operation"] and task["request"] == request
+                    and task.get("epoch", request["epoch"]) == request["epoch"],
+                    "归槽身份不一致")
+            require(task["status"] in ("queued", "running", "succeeded"), "归槽未完成")
+            step = task.get("execution")
+            if isinstance(step, dict) and "plan" in step:
+                require(isinstance(step["plan"], dict) and (plan is None or plan == step["plan"]),
+                        "原搬带计划无效或已改变")
+                plan = step["plan"]
+            responded = at + Decimal(str(event["elapsed_s"]))
+            observations.append((task, at, responded))
+            if succeeded is not None:
+                require(task["status"] == "succeeded" and task["result"] == result,
+                        "原任务成功后状态或回执变化")
+            elif task["status"] == "succeeded":
+                succeeded = responded
+                result = task["result"]
+    require(succeeded is not None, "原任务未完成")
+    require(start["barcode"] == finish["barcode"] == change["barcode"] == result["barcode"]
+            and start["volume_uuid"] == finish["volume_uuid"] == change["volume"]
+            and result.get("volume", change["volume"]) == change["volume"]
+            and same_address(start["address"], result["from"]) and result["from"] != result["to"]
+            and same_address(finish["address"], result["to"], result["home_address"]), "归位槽或磁带不符")
+    slot = check_plan(plan, change, result) if plan is not None else None
+    check_location(start, "drive")
+    check_location(finish, "homeslot", slot)
+    total = Decimal(previous - first["start_ns"]) / 10**9 + elapsed
+    role, settled, pending = unload_evidence(observations, scenario, change["volume"], result)
+    return ClientWindow(total, submitted, succeeded, result, request["operation"], role, settled, pending)
+
+
+class Command:
+    def __init__(self, row):
+        self.node = row["node"]
+        self.raw = bytes.fromhex(row["cdb_hex"])
+        self.start = Decimal(row["offset_s"])
+        self.duration = Decimal(row["duration_ms"]) / 1000
+        self.end = self.start + self.duration
+        self.status = row["status"]
+        require(self.raw and len(self.raw) == CDB_LENGTHS.get(self.raw[0] >> 5),
+                "CDB 长度无效")
+        require(self.status == GOOD or (self.raw[0] == 8 and self.status == CHECK),
+                "前台命令未确认，需要单独核验")
+        if self.raw[0] == 0xa:
+            require(self.raw[1] == 0 and int.from_bytes(self.raw[2:5], "big") > 0,
+                    "索引写入长度或模式不符")
+        require(self.start.is_finite() and self.duration.is_finite()
+                and self.duration >= 0, "命令或时间无效")
+
+
+def maintenance(commands):
+    if not commands:
+        return None
+    attrs = [c for c in commands if c.raw[0] == 0x8d]
+    indexes = [c for c in commands if c.raw[0] == 0x0a]
+    reads = [c for c in commands if c.raw == VCR]
+    listed = [c for c in commands if c.raw == LIST_VCR]
+    require(all(c.status == GOOD for c in indexes + attrs + reads), "索引或属性未确认")
+    baseline = None
+    if indexes:
+        barriers = [c for c in commands if c.raw == SYNC and c.status == GOOD
+                    and indexes[-1].end <= c.start]
+        require(barriers and reads and attrs and
+                any(barriers[0].end <= c.start and c.end <= attrs[0].start for c in reads),
+                "缺少屏障后 VCR 或属性更新")
+        baseline, = [c for c in reads if barriers[0].end <= c.start and c.end <= attrs[0].start]
+        require(len(attrs) == 2 and [w.raw[7] for w in attrs] == [0, 1],
+                "只支持完整双分区属性更新样本")
+    for w in attrs:
+        require(len(w.raw) == 16 and w.raw[7] in (0, 1)
+                and any(c.raw == VCI[w.raw[7]] and c.status == GOOD and c.start >= w.end
+                        for c in commands), "缺少匹配的 VCI 回读")
+    locates = [c for c in commands if c.raw[0] == 0x92]
+    spaces = [c for c in commands if c.raw == SPACE_EOD]
+    return dict(eod_spaces=len(spaces), eod_space_s=float(sum(c.duration for c in spaces)),
+                positioning_s=float(sum(c.duration for c in locates + spaces)),
+                observed_span_s=float(commands[-1].end - commands[0].start),
+                post_barrier_vcr_s=float(baseline.duration) if baseline else None,
+                attribute_writes=len(attrs), index_writes=len(indexes),
+                vci_window_s=float(attrs[-1].end - attrs[0].start) if attrs else None,
+                write_attribute_s=float(sum(c.duration for c in attrs)),
+                vcr_s=float(sum(c.duration for c in reads + listed)) if reads or listed else None,
+                listed_vcr_reads=len(listed),
+                locates=len(locates), locate_s=float(sum(c.duration for c in locates)))
+
+
+# 已采集的 FC FULL STATUS 和分两次查询的 PR IN。仅排除无走带的查询。
+PR_KEYS = bytes.fromhex("5e000000000000040000")
+PR_RESERVATION = bytes.fromhex("5e010000000000040000")
+JOINT_PR = {FULL_STATUS, PR_KEYS, PR_RESERVATION}
+LIST_VCR = bytes.fromhex("8c000000000000000007000002000000")
+JOINT_QUERIES = QUERIES | JOINT_PR | {LIST_VCR}
+
+
+def complete_final_pr(commands):
+    """倒序匹配末尾全部连续快照，不能把半份查询当成预留检查。"""
+    end = len(commands)
+    while end and commands[end-1].raw in JOINT_PR:
+        if commands[end-1].raw == FULL_STATUS:
+            end -= 1
+        elif end >= 2 and [c.raw for c in commands[end-2:end]] == [PR_KEYS, PR_RESERVATION]:
+            end -= 2
+        else:
+            return False
+    return end < len(commands)
+
+
+def check_periodic_commit(raw):
+    """不依赖收尾计时，独立核对单记录 DP 提交和两区属性写回。"""
+    actions = [c for c in raw if c != POSITION]
+    writes = [c for c in actions if c[0] in (0x0a, 0x10, 0x8d)]
+    require(len(writes) == 6 and writes[0] == LEADING_MARK, "周期 DP 提交不完整或有多余写入")
+    start = actions.index(LEADING_MARK)
+    commit = [LEADING_MARK, index_record(writes[1]), TRAILING_MARK, SYNC, VCR, *WRITE_VCI, *VCI]
+    require(actions[start:start+len(commit)] == commit, "周期 DP 标记、索引、屏障或双分区属性核验顺序不符")
+
+
+def periodic_timing(commands):
+    """分别计量双次下刷，只有完整的连续 DP 收尾可用于比较 VCR 顺序。"""
+    summary = maintenance(commands)
+    if not summary:
+        return None
+    summary["dp_end"] = None
+    lane = [c for c in commands if c.raw not in JOINT_PR]
+    raw = [c.raw for c in lane]
+    check_periodic_commit(raw)
+    if not complete_final_pr(commands) or raw.count(VCR) != 2:
+        return summary
+    start = raw.index(SYNC)
+    if (start < 4 or raw[start-4] != LEADING_MARK or raw[start-3][0] != 0x0a
+            or raw[start-2:start+7] != [TRAILING_MARK, POSITION, SYNC, VCR, *WRITE_VCI, POSITION, *VCI]):
+        return summary
+    end = raw[start+7:]
+    late = end == [locate(1), POSITION, VCR]
+    if late or end == [VCR, locate(1), POSITION]:
+        seek = lane[start+7 if late else start+8]
+        summary["dp_end"] = dict(vcr_after_position=late, locate_s=float(seek.duration),
+                                 from_vci_readback_s=float(commands[-1].end - lane[start+6].end))
+    return summary
+
+
+def writer_route(dp, ip):
+    """完整原写驱轨迹从 DP 开始，写前留在 DP，覆盖前到 IP，回读后留在 DP。"""
+    path = [1]
+    for c in dp + ip:
+        if c.raw[0] == 0x92:
+            part = locate_partition(c.raw)
+            if part != path[-1]:
+                path.append(part)
+    require(path == [1, 0, 1], "原写驱归槽跨区顺序或次数不符")
+    return len(path) - 1
+
+
+def normalize_vcr_for_window(c):
+    # 仅用于核验窗口形状。基准、分组和总数按原始 CDB 分开核对。
+    return VCR if c.raw == LIST_VCR else c.raw
+
+
+# 原归槽复核在 IP 卷尾反向跨过文件标记，不改变分区。
+BACK_ONE_FILEMARK = bytes.fromhex("1101ffffff00")
+SPACE_EOD = bytes.fromhex("110300000000")
+DATA_RECHECK = [locate(1), POSITION, VCR, SPACE_EOD, POSITION]
+LABEL_READ = bytes.fromhex("080001000000")
+
+
+def locate_partition(raw):
+    part = raw[3]
+    block = int.from_bytes(raw[4:12], "big")
+    require(part in (0, 1) and raw in (locate(part), locate(part, block)),
+            "归槽定位目标不明")
+    return part
+
+
+def after_joint_vci(commands):
+    """从最后一次属性写完成开始，按 LOCATE 的目标分区统计走带。"""
+    path, barriers = [0], []
+    crossing = same_partition = space = Decimal(0)
+    for c in commands[1:-1]:
+        if c.raw == SYNC:
+            barriers.append(path[-1])
+        elif c.raw == SPACE_EOD:
+            require(path[-1] == 1, "同区卷尾复核必须在 DP")
+            space += c.duration
+        elif c.raw[0] == 0x92:
+            part = locate_partition(c.raw)
+            if path[-1] != part:
+                crossing += c.duration
+                path.append(part)
+            else:
+                same_partition += c.duration
+        else:
+            require(c.raw in JOINT_QUERIES or c.raw in (INDEX_READ, LABEL_READ)
+                    or (path[-1] == 0 and c.raw == BACK_ONE_FILEMARK),
+                    "属性更新后有未识别的驱动器动作")
+    return dict(path=path, barrier_partitions=barriers, crossing_s=float(crossing),
+                same_partition_s=float(same_partition), eod_space_s=float(space),
+                until_unload_s=float(commands[-1].start - commands[0].end))
+
+
+def to_ip_label(commands):
+    """单记录 DP 基线实读后，到读完 IP 卷标。仅凭跟踪不能证明卷标可复用。"""
+    lane = [c for c in commands if c.raw not in JOINT_PR]
+    raw = [c.raw for c in lane]
+    dp_label = [locate(1, 2), LABEL_READ]
+    ip_label = [locate(0, 2), LABEL_READ, locate(0, 4)]
+    if raw.count(ip_label[0]) != 1:
+        return None
+    ip = raw.index(ip_label[0])
+    if raw[ip:ip+3] != ip_label:
+        return None
+    via_dp = ip >= 2 and raw[ip-2:ip] == dp_label
+    start = ip-2 if via_dp else ip
+    if start < 3 or raw[start-2:start] != [INDEX_READ, INDEX_READ]:
+        return None
+    seek = raw[start-3]
+    block = int.from_bytes(seek[4:12], "big")
+    if block < 5 or seek != locate(1, block) or lane[start-1].status != CHECK:
+        return None
+    return dict(via_dp_label=via_dp, elapsed_s=float(lane[ip+1].end - lane[start].start),
+                dp_locate_s=float(lane[start].duration) if via_dp else None,
+                ip_locate_s=float(lane[ip].duration))
+
+
+def dp_readback(lane):
+    """对齐两条路线，从首次前往 DP 到实读索引后 DP EOD 的位置查询结束。"""
+    raw = [normalize_vcr_for_window(c) for c in lane]
+    records = [POSITION] + [INDEX_READ, POSITION] * 3
+    ip = [locate(0, 4), *records, locate(0), POSITION]
+    label = [locate(1, 2), LABEL_READ]
+    dp = [*records, locate(1), POSITION, VCR]
+    windows = []
+
+    def mark_status_matches(segment):
+        leading, _, trailing = (c for c in segment if c.raw == INDEX_READ)
+        return filemark_status_matches(leading, trailing)
+
+    for start in range(len(ip), len(raw)):
+        if raw[start-len(ip):start] != ip:
+            continue
+        via_label = raw[start:start+len(label)] == label
+        index = start + (len(label) if via_label else 0)
+        end = index + len(dp)
+        if raw[index+1:end+1] != dp:
+            continue
+        block = int.from_bytes(raw[index][4:12], "big")
+        if block < 4 or raw[index] != locate(1, block):
+            continue
+        # 首尾分别是起止文件标记，CHECK 本身不能证明标记或正文内容。
+        pair = (lane[start-len(ip):start], lane[index:end])
+        if any(not mark_status_matches(part) for part in pair):
+            continue
+        window = lane[start:end]
+        windows.append(dict(via_label=via_label, opening_block=block,
+                            to_position_s=float(window[-1].end - window[0].start),
+                            locate_s=float(sum(c.duration for c in window if c.raw[0] == 0x92))))
+    return windows[0] if len(windows) == 1 else None
+
+
+def dp_exit(lane):
+    """从最后一次 DP EOD 定位后的查位结束，计到 UNLOAD 返回，含途中转去 IP 的成本。"""
+    raw = [normalize_vcr_for_window(c) for c in lane]
+    anchor = [locate(1), POSITION]
+    from_ip = [locate(0), POSITION, BACK_ONE_FILEMARK, POSITION,
+               BACK_ONE_FILEMARK, POSITION, locate(0, 5), INDEX_READ, INDEX_READ]
+    for part, checks in ((1, [VCR, POSITION, VCR]), (1, DATA_RECHECK[2:]), (0, from_ip)):
+        suffix = anchor + checks + [UNLOAD]
+        if raw[-len(suffix):] != suffix:
+            continue
+        if part == 0 and lane[-2].status != CHECK:
+            return None
+        # SPACE to EOD is a second positioning command, unlike a VCR read.
+        position = lane[-2] if SPACE_EOD in checks else lane[1-len(suffix)]
+        return dict(unload_partition=part, until_unloaded_s=float(lane[-1].end - position.end))
+    return None
+
+
+def check_eod_spaces(scenario, dp, ip):
+    # 逐一保留查位和 VCR，只有 PR 查询不改变连续的查验次序。
+    for commands, target in ((dp, locate(1)), (ip, UNLOAD)):
+        raw = [normalize_vcr_for_window(c) for c in commands if c.raw not in JOINT_PR]
+        if SPACE_EOD not in raw:
+            continue
+        require(scenario == "A1" and raw.count(SPACE_EOD) == 1, "同区卷尾复核场景或次数不符")
+        start = raw.index(SPACE_EOD) - DATA_RECHECK.index(SPACE_EOD)
+        last = start + len(DATA_RECHECK)
+        require(start >= 0 and raw[start:last] == DATA_RECHECK and raw[last:last+1] == [target],
+                "同区卷尾复核缺少 DP 实际末端、VCR、带位或后续定位与退带")
+        if target != UNLOAD:
+            require(not any(c[0] in (0x92, 0x11) for c in raw[last+1:]), "封存后重复定位")
+
+
+def writer_ip_check(scenario, dp):
+    """识别原写驱完成 DP 屏障后才实读原 IP 的完整命令序列。"""
+    sync = next((i for i, c in enumerate(dp) if c.raw == SYNC), None)
+    if sync is None:
+        return dp, None, None
+    lane = [c for c in dp[sync+1:] if c.raw not in JOINT_PR]
+    if not any(c.raw[0] == 0x92 for c in lane):
+        return dp, None, None
+    raw = [normalize_vcr_for_window(c) for c in lane]
+    prefix = [POSITION, VCR, locate(1, 2), LABEL_READ, locate(0, 2), LABEL_READ,
+              locate(0, 4), POSITION]
+    require(scenario == "A1" and raw[:8] == prefix
+            and raw[-3:] == [locate(0), POSITION, VCR], "归槽覆盖前卷标或旧 IP 卷尾核验不完整")
+    records = lane[8:-3]
+    require(len(records) >= 6 and len(records) % 2 == 0
+            and raw[8:-3] == [INDEX_READ, POSITION] * (len(records) // 2)
+            and filemark_status_matches(records[0], records[-2]),
+            "归槽覆盖前旧 IP 读取或查位缺失")
+    window = dict(via_dp_label=True, elapsed_s=float(lane[5].end - lane[2].start),
+                  dp_locate_s=float(lane[2].duration), ip_locate_s=float(lane[4].duration))
+    return dp[:sync+1], window, float(lane[-1].end - lane[6].start)
+
+
+def check_writer_admission(commands, periodic):
+    """仅核对可见的命令。属性值、原会话资格和 FDB 发布由服务端核验。"""
+    end = periodic and periodic["dp_end"]
+    require(end and not end["vcr_after_position"], "缺少原周期直接 VCR 基准")
+    lane = [c for c in commands if c.raw not in JOINT_PR]
+    raw = [c.raw for c in lane]
+    poll = [TEST_READY, *POLL_QUERIES]
+    start = len(poll) if raw[:len(poll)] == poll else 0
+    if raw[start:start+1] == [TEST_READY]:
+        start += 1
+    require(raw[start:start+3] == [LIST_VCR, *VCI], "缺少原写驱准入 VCI 复核")
+    # 原增量在准入后及封存前分别核对，中途可实读 DP 的历史构造。
+    first = start + 3
+    require(SPACE_EOD in raw and first < len(raw), "缺少封存前 DP 核验")
+    block = int.from_bytes(raw[first][4:12], "big")
+    require(block >= 4 and raw[first] == locate(1, block), "原增量起始位置不明")
+    index = [raw[first], POSITION, *([INDEX_READ, POSITION] * 3), locate(1), POSITION]
+    last = raw.index(SPACE_EOD) - 1 - len(index)
+    require(last >= first + len(index), "缺少原增量实读")
+    for pos in (first, last):
+        require(raw[pos:pos+len(index)] == index
+                and filemark_status_matches(lane[pos+2], lane[pos+6]),
+                "原增量实读、文件标记或末端查位不完整")
+
+
+def check_ip_only(commands):
+    """A2 的单记录 IP 覆盖不得夹带 DP 重写或多余的文件标记。"""
+    lane = [c for c in commands if c.raw not in JOINT_PR]
+    raw = [c.raw for c in lane]
+    write, = [index_record(c) for c in raw if c[0] == 0x0a]
+    commit = [locate(0, 4), LEADING_MARK, write, TRAILING_MARK, SYNC, VCR]
+    pair = [WRITE_VCI[0], VCI[0], WRITE_VCI[1], VCI[1]]
+    if raw == commit + pair + [UNLOAD]:
+        return
+    # 历史固定分页归槽在 IP 覆盖前另有一次 DP 屏障、旧 IP 实读及同址定位。
+    admission = [TEST_READY, MODE_DEVICE, VCR, VCR, *VCI]
+    start = len(admission)
+    require(raw[:start] == admission, "A2 的 IP 覆盖或归槽准入核验不完整")
+    opening = next((c for c in lane[start:] if c.raw != POSITION), None)
+    require(opening is not None, "A2 缺少首次 DP 核验")
+    first, _ = checked_dp_window(lane, opening)
+    seek = next((c for c in raw[start:] if c[:4] == locate(1, 4)[:4]), None)
+    require(seek is not None, "A2 缺少本代 DP Full 定位")
+    block = int.from_bytes(seek[4:12], "big")
+    require(4 <= block <= 2**32-4, "A2 的 DP Full 起点不合法")
+    phase = commands[commands.index(first):]
+    fixed_home_moves(phase, block, opening.raw == INDEX_READ)
+
+
+def joint_timing(scenario, dp, ip, periodic):
+    """只计单记录 Full 各自从 WRITE 开始到零计数屏障返回的区间。"""
+    def commit(commands, target):
+        if target == locate(1):
+            # 原归槽请求可与空闲轮询相邻。只识别完整前缀，保留端到端耗时。
+            poll = (TEST_READY, *POLL_QUERIES)
+            commands = [c for c in commands if c.raw != FULL_STATUS]
+            if tuple(c.raw for c in commands[:len(poll)]) == poll:
+                commands = commands[len(poll):]
+        actions = [c for c in commands if c.raw not in JOINT_QUERIES]
+        if target == locate(1):
+            # A1 先核对原 DP/IP，非分页计划封存前后也可分别定位 DP 卷尾。
+            for c in actions[:-5]:
+                if c.raw[0] == 0x92:
+                    locate_partition(c.raw)
+                else:
+                    require(c.raw in (LABEL_READ, INDEX_READ, SPACE_EOD), "联合提交准备期间有非预期动作")
+            actions = actions[-5:]
+        require(len(actions) == 5, "联合提交的定位、标记、索引写入或屏障数量不符")
+        seek, leading, write, trailing, barrier = actions
+        require((seek.raw, leading.raw, trailing.raw, barrier.raw)
+                == (target, LEADING_MARK, TRAILING_MARK, SYNC), "联合提交的索引动作顺序异常")
+        index_record(write.raw)
+        return write, barrier
+
+    # 通用恢复核验可能在写完属性后补发屏障，不计入首次提交。
+    require(ip[0].raw == locate(0, 4), "IP 阶段没有从定位 IP 起始标记开始")
+    attrs = [i for i, c in enumerate(ip) if c.raw[0] == 0x8d]
+    require(tuple(ip[i].raw for i in attrs) == WRITE_VCI, "联合提交的属性命令不匹配")
+    first, last = attrs
+    require(all(c.raw in JOINT_QUERIES for c in ip[first+1:last]), "两次属性写之间存在额外动作")
+    original = dp
+    dp, labels, old_ip_check = writer_ip_check(scenario, dp)
+    crossings = writer_route(original, ip) if labels else None
+    lane = [c for c in ip[last+1:] if c.raw not in JOINT_PR]
+    readback = dp_readback(lane)
+    rechecks = None
+    samples = [c for c in original + ip if c.raw in (VCR, LIST_VCR)]
+    listed = any(c.raw == LIST_VCR for c in samples)
+    if labels or listed:
+        recheck = LIST_VCR if listed else VCR
+        sequence = [c.raw for c in original + ip if c.raw in (VCR, LIST_VCR, SYNC, SPACE_EOD)]
+        after = [c.raw for c in ip[first:] if c.raw not in JOINT_PR]
+        initial = samples[0].raw if samples else VCR
+        if initial == LIST_VCR:
+            require(scenario == "A1", "列表准入仅适用 A1 原写驱")
+            check_writer_admission(original, periodic)
+        complete = (labels and readback and
+                    sequence == [initial, recheck, SPACE_EOD, SYNC, VCR, recheck,
+                                 SYNC, VCR, VCR, recheck, SPACE_EOD] and
+                    after[:7] == [*WRITE_VCI, POSITION, *VCI, VCR, locate(0, 4)])
+        if listed:
+            require(complete, "原写驱缺少 VCR 基准、VCI 双份回读、列表复核或新双区实读")
+        if complete:
+            rechecks = dict(before_seal=float(samples[1].duration), before_ip=float(samples[3].duration),
+                            after_pair=float(samples[6].duration))
+            if initial == LIST_VCR:
+                rechecks["admission"] = float(samples[0].duration)
+    check_eod_spaces(scenario, dp, ip)
+    dp_write, dp_barrier = commit(dp, locate(1))
+    ip_write, ip_barrier = commit(ip[:first], locate(0, 4))
+    return dict(writer_crossings=crossings, vcr_recheck_s=rechecks,
+                dp_write_to_barrier_s=float(dp_barrier.end - dp_write.start),
+                between_s=float(ip_write.start - dp_barrier.end),
+                ip_write_to_barrier_s=float(ip_barrier.end - ip_write.start),
+                to_ip_label=labels or (to_ip_label(dp) if scenario == "A1" else None),
+                old_ip_check_s=old_ip_check,
+                dp_readback=readback,
+                dp_exit=dp_exit(lane),
+                after_vci=after_joint_vci(ip[last:]))
+
+
+TOLERANCE = Decimal(".00001")
+
+
+def is_drive_probe(row):
+    return (row["source"] == "bg" and row["status"] == GOOD
+            and bytes.fromhex(row["cdb_hex"]) in DRIVE_INQUIRIES)
+
+
+def return_rows(rows, start, capture, joint):
+    """在过滤探测和早期阶段之前检查原始顺序及归槽边界。"""
+    previous = None
+    phase = None
+    first = "forced_dp" if joint else "ip"
+    transitions = {None: first, "forced_dp": "ip", "ip": "unload"}
+    if capture is not None:
+        stages = capture["stages"]
+        ip = start + Decimal(str(stages["forced_dp"]["s"])) if joint else start
+        unload = ip + Decimal(str(stages["ip"]["s"])) if "ip" in stages else ip
+        if not joint and "ip" not in stages:
+            unload = Decimal(str(stages["all"]["s"])) - Decimal(str(stages["unload"]["s"]))
+        boundaries = {"ip": ip, "unload": unload}
+        require(start.is_finite() and ip.is_finite() and unload.is_finite()
+                and 0 <= start <= ip <= unload and (not joint or start < ip < unload),
+                "归槽阶段时间无效")
+    for row in rows:
+        at = Decimal(row["offset_s"])
+        require(at.is_finite() and (previous is None or at >= previous), "归槽命令时间倒退或无效")
+        previous = at
+        stage = row["phase"]
+        if phase is None and stage not in ("forced_dp", "ip", "unload"):
+            if start is None:
+                require(stage in ("firstdp", "dp"), "缺少区分前台请求与归槽的时间轴")
+            else:
+                require(at < start + TOLERANCE, "归槽期间混入先前阶段")
+            if start is not None and row["device"] == "TD8":
+                duration = Decimal(row["duration_ms"]) / 1000
+                require(duration.is_finite() and duration >= 0
+                        and (at + duration <= start + TOLERANCE or is_drive_probe(row)),
+                        "前一阶段驱动器命令跨入归槽")
+            yield row
+            continue
+        if stage != phase:
+            require(stage == transitions.get(phase)
+                    or (not joint and phase is None and stage == "unload"), "归槽阶段顺序不符")
+            phase = stage
+            if phase == first:
+                require(start is None or at >= start - TOLERANCE, "归槽命令早于客户端请求")
+            else:
+                expected = locate(0, 4) if phase == "ip" else UNLOAD
+                require(row["device"] == "TD8" and row["source"] == "fg"
+                        and bytes.fromhex(row["cdb_hex"]) == expected, "归槽阶段首命令不符")
+                require(capture is None or abs(at - boundaries[phase]) <= TOLERANCE,
+                        "强制 DP 或 IP 阶段与设备动作时间不符")
+        if row["source"] == "bg" and row["device"] == "TD8":
+            require(is_drive_probe(row), "归槽期间驱动器探测异常")
+        yield row
+
+
+def measure(scenario, events, rows, capture=None):
+    window = client(events, scenario)
+    total, result = window.total, window.result
+    drive, moves, first_periodic, periodic, forced_dp = [], [], [], [], []
+    counts = Counter()
+    contiguous_dp = True
+    start = None
+    if capture is not None:
+        start = Decimal(str(capture["stages"]["all"]["s"])) - total
+        for event in events[2:-1]:
+            require(event["start_ns"] >= 0, "时间戳无效")
+        for a, b in zip(events, events[1:]):
+            require((b["start_ns"] - a["start_ns"]) / 1e9 - a["elapsed_s"] < 3,
+                    "历史采集客户端间隔异常或丢失轮询")
+    for row in return_rows(rows, start, capture, scenario in ("A1", "A3")):
+        counts[row["phase"]] += 1
+        require(row["source"] in ("fg", "bg"), "命令来源未知")
+        if periodic and not drive and row["device"] == "TD8" and row["phase"] not in ("dp", "forced_dp"):
+            # 即使另标阶段，也不能让走带或写入隐藏在周期基准和归槽之间。
+            if not is_drive_probe(row):
+                contiguous_dp = False
+        if row["phase"] not in ("firstdp", "dp", "forced_dp", "ip", "unload"):
+            continue
+        if row["source"] == "bg":
+            probe = bytes.fromhex(row["cdb_hex"])
+            require(len(probe) == 6 and probe[0] == 0x12, "后台有非探测命令")
+            continue
+        command = Command(row)
+        if command.raw == LIST_VCR:
+            require(scenario == "A1" and row["device"] == "TD8" and row["phase"] in ("forced_dp", "ip"),
+                    "VCR 列表复核阶段不符")
+        if command.raw == SPACE_EOD:
+            require(scenario == "A1" and row["device"] == "TD8"
+                    and row["phase"] in ("forced_dp", "ip"), "同区卷尾复核阶段不符")
+        if row["device"] == "robot":
+            if command.raw[0] == 0xa5:
+                moves.append(command)
+        elif row["device"] != "TD8":
+            raise AuditError("存在未归属的前台设备命令")
+        elif row["phase"] == "firstdp":
+            first_periodic.append(command)
+        elif row["phase"] == "dp":
+            periodic.append(command)
+        else:
+            if row["phase"] == "forced_dp":
+                forced_dp.append(command)
+            else:
+                require(row["phase"] == ("unload" if command.raw == UNLOAD else "ip"),
+                        "IP 与退带阶段不符")
+            drive.append(command)
+    move, = moves
+    unload, = [c for c in drive if c.raw == UNLOAD]
+    client_to_drive = move_to_client = None
+    require(unload.status == move.status == GOOD and len(move.raw) == 12
+            and int.from_bytes(move.raw[4:6], "big") == result["from"]
+            and int.from_bytes(move.raw[6:8], "big") == result["to"], "搬带命令不匹配")
+    if capture is not None:
+        stamps = capture["clock"]
+        require(len(stamps) == 3 and all(abs(us) < 1000 for us in stamps)
+                and abs(Decimal(str(capture["return"])) - total) < Decimal(".00001"),
+                "时钟漂移或客户端时间不匹配")
+        stages = capture["stages"]
+        require(set(counts).issubset(set(stages) - {"all"}), "采集阶段缺失")
+        require(sum(counts.values()) == stages["all"]["total"] and all(
+            counts[k] == v["total"] for k, v in stages.items() if k != "all"),
+            "跟踪截断或阶段记录不一致")
+        submitted = start + window.submitted
+        require(all(c.start >= submitted - TOLERANCE for c in drive if c.raw[0] in (0x0a, 0x10, 0x8d)),
+                "强制索引写入、文件标记或属性写入早于原归槽请求")
+        require(submitted - TOLERANCE <= unload.start
+                and move.end <= start + window.succeeded + TOLERANCE
+                and drive[0].start >= start - TOLERANCE, "退带或搬带超出原请求至首次成功响应窗口")
+        require(window.first_settled is None or unload.end <= start + window.first_settled + TOLERANCE,
+                "原退带结清响应早于设备完成")
+        # 轮询可能跨越 MOVE，只能用请求起点排除搬带后仍未结清的记录。
+        require(window.last_unsettled_request is None
+                or start + window.last_unsettled_request <= move.start + TOLERANCE,
+                "搬带开始后的查询仍显示原退带未结清")
+        require(abs(Decimal(str(stages["unload"]["s"])) - (start + total - unload.start))
+                <= TOLERANCE, "退带样本窗口错误")
+        client_to_drive = float(max(0, drive[0].start - start))
+        move_to_client = float(max(0, start + total - move.end))
+    require((move.node == unload.node or capture is not None)
+            and all(c.node == unload.node for c in drive) and drive[-1] is unload
+            and all(a.end <= b.start for a, b in zip(drive, drive[1:]))
+            and unload.end <= move.start and move.end - drive[0].start <= total
+            and move.end - unload.start <= window.succeeded - window.submitted + TOLERANCE,
+            "设备时序或时钟域不匹配")
+    prior = first_periodic + periodic
+    require(not prior or (prior[-1].end <= drive[0].start and
+            (start is None or prior[-1].end <= start + TOLERANCE) and
+            all(a.end <= b.start for a, b in zip(prior, prior[1:])) and
+            all(c.node == unload.node for c in prior)), "周期维护与归槽重叠或跨时钟域")
+    periodic_report = periodic_timing(periodic)
+    forced = maintenance(drive)
+    if scenario in ("B-read", "B-write"):
+        for c in drive[:-1]:
+            if c.raw[0] == 0x92:
+                locate_partition(c.raw)
+            else:
+                require(c.raw in JOINT_QUERIES or c.raw in (LABEL_READ, INDEX_READ, BACK_ONE_FILEMARK),
+                        "无欠账场景包含写入或未识别的驱动器动作")
+    else:
+        require(scenario in ("A1", "A2", "A3") and forced["index_writes"]
+                and bool(forced_dp) == (scenario != "A2"), "场景与强制维护不一致")
+        if forced_dp:
+            require(drive[:len(forced_dp)] == forced_dp, "联合提交的 DP 命令不连续")
+            ip = drive[len(forced_dp):]
+            forced["joint"] = joint_timing(scenario, forced_dp, ip, periodic_report if contiguous_dp else None)
+        else:
+            check_ip_only(drive)
+    return dict(scenario=scenario, operation=window.operation, scenario_source="operator",
+                unload_role=window.unload_role, unload_settled=True if window.first_settled is not None else None,
+                capture=capture.get("arm") if capture else None, client_s=float(total), unload_s=float(unload.duration),
+                wait_move_s=float(move.start - unload.end), move_s=float(move.duration),
+                before_unload_s=float(unload.start - drive[0].start),
+                client_to_drive_s=client_to_drive, move_to_client_s=move_to_client,
+                client_edges_s=float(total - (move.end - drive[0].start)),
+                authorization=False, first_periodic=periodic_timing(first_periodic),
+                periodic=periodic_report, forced=forced)
+
+
+def main():
+    parser = AuditParser(description=__doc__)
+    parser.add_argument("scenario", choices=["A1", "A2", "A3", "B-read", "B-write"], help="原归槽任务场景")
+    parser.add_argument("events", type=Path, metavar="批次.move.events", help="客户端首尾库存、请求和轮询记录")
+    parser.add_argument("commands", type=Path, metavar="批次.csv", help="设备命令表，同目录还需同批次 JSON")
+    args = parser.parse_args()
+    try:
+        events = json_lines(args.events, 16 << 20)
+        stem = args.commands.stem
+        require(args.events.name == stem + ".move.events", "任务文件名称不匹配")
+        with local_file(args.commands.with_suffix(".json"), 16 << 20).open() as stream:
+            capture = json.load(stream)
+        require(capture["arm"] == stem, "命令与样本不对应")
+        with local_file(args.commands, 64 << 20).open() as stream:
+            output = measure(args.scenario, events, csv.DictReader(stream), capture)
+        print(json.dumps(output, ensure_ascii=False, allow_nan=False))
+    except (ArithmeticError, OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, csv.Error) as error:
+        parser.exit(2, f"归槽样本无效，{diagnostic(error)}\n")
+
+
+if __name__ == "__main__":
+    main()
