@@ -61,6 +61,8 @@ CSV 使用 offset_s、duration_ms、node、device（TD8 或 robot）、source（
 
 先按所有命令的发起时间和客户端归槽起点核对阶段，再过滤探测和归槽前的工作。所有场景的归槽窗口都不允许混入早期阶段的命令。前一阶段跨入归槽的 TD8 命令只允许成功的已知后台 INQUIRY。归槽准备标为 `ip`，A1、A3 在此前还有 `forced_dp`。退带阶段须从原 UNLOAD 开始。原任务的首次成功响应必须覆盖 MOVE 完成时刻，之后的轮询须保持成功且回执一致。机械手的 MOVE 地址还须匹配该回执及首尾库存。
 
+原请求的 `library`、`namespace` 须与各次响应的 `library_serial`、`namespace` 一致。首尾库存中的 `tape.assignment` 如有带库、命名空间、卷或条码，须与原任务一致。
+
 原任务记录带有 `execution.plan` 时，原驱动器、目标存储槽、归位地址和条码须与回执一致，计划不能改变。按原地址表将目标元素换算成从 1 起算的槽号，与末次库存的 `location.home_slot` 核对。首尾库存带有位置明细时，分别核对驱动器和归位槽的元素类型、地址和条码。回执保留的 `move_command` 和 `unload_command` 须与轮询中观察到的命令一致。
 
 `scenario_source` 恒为 `operator`。逐次检查原任务中的 `execution.unload`，卷、命令与写入代次不能变化。能绑定原卷和退带命令时，`writer_epoch` 显式为空对应 `unload_role=reader`，有效驱动器写入代次对应 `writer`。读者仅能报告 B-read。角色与所选场景冲突、已确认结清后回退或仍未结清即开始搬带的样本会被拒绝。`unload_settled=true` 表示曾观察到原退带结清，首次结清响应不能早于 UNLOAD 完成。缺少对应证据的字段为 `null`，不得按已核实的角色或结清证明统计。终态可能不再携带退带明细，须保留轮询历史。

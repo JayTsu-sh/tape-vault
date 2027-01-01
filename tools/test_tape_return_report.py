@@ -127,6 +127,31 @@ class ReturnTiming(unittest.TestCase):
                 del event["response"]["execution"]["unload"][field]
             self.assertIsNone(report.measure("B-write", trace, tail())["unload_role"])
 
+    def test_consistent_request_across_polls_must_still_match_response_scope(self):
+        stages = dict(all=dict(total=2, s=10.25), unload=dict(total=2, s=4.25))
+        capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        for field in ("library", "namespace"):
+            trace = planned_return()
+            for event in trace[1:-1]:
+                event["response"]["request"][field] = "other"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report.measure("B-read", trace, tail(), capture)
+
+    def test_both_inventory_assignments_must_match_original_tape_and_scope(self):
+        trace = planned_return()
+        for index in (0, -1):
+            tape = trace[index]["response"]["tape"]
+            tape.update(library="library", library_serial="library", namespace="ns", tapeid="vol",
+                        assignment=dict(library="library", namespace="ns", volume="v", barcode="vol"))
+            self.assertTrue(report.measure("B-read", trace, tail())["unload_settled"])
+            for obj, fields in ((tape, ("library", "library_serial", "namespace", "tapeid")),
+                                (tape["assignment"], ("library", "namespace", "volume", "barcode"))):
+                for field in fields:
+                    saved, obj[field] = obj[field], "other"
+                    with self.subTest(index=index, field=field), self.assertRaises(ValueError):
+                        report.measure("B-read", trace, tail())
+                    obj[field] = saved
+
     def test_execution_plan_matches_original_drive_volume_and_home(self):
         trace = planned_return()
         plan = trace[2]["response"]["execution"]["plan"]

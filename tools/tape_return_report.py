@@ -123,6 +123,11 @@ def check_location(tape, kind, slot=None):
         require(type(home) is int and home > 0 and (slot is None or slot == home), "实际槽号与归位槽不符")
 
 
+def check_present(record, expected, message):
+    """兼容未记录可选字段的旧样本，已有字段必须与原任务一致。"""
+    require(isinstance(record, dict) and all(record.get(k, v) == v for k, v in expected.items()), message)
+
+
 def client(events, scenario):
     first, *tasks, last = events
     start = first["response"]["tape"]
@@ -131,6 +136,14 @@ def client(events, scenario):
     change = request["change"]
     require(change["kind"] == "media-move" and change["destination"] == "homeslot"
             and request["operation"] and change["volume"] and change["barcode"], "缺少原归槽请求")
+    scope = {"library": first["response"]["library_serial"], "namespace": first["response"]["namespace"]}
+    check_present(request, scope, "原归槽请求与响应的带库或命名空间不符")
+    for tape in (start, finish):
+        check_present(tape, dict(scope, library_serial=scope["library"], tapeid=change["barcode"]),
+                      "库存的带库、命名空间或条码不符")
+        if "assignment" in tape:
+            check_present(tape["assignment"], dict(scope, volume=change["volume"], barcode=change["barcode"]),
+                          "库存归属与原带库、命名空间、卷或条码不符")
     previous = 0
     end = 0
     for event in events:
