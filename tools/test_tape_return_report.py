@@ -1,5 +1,11 @@
 """按受管归槽原任务验证离线时间报告。"""
+import csv
+import json
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import tape_return_report as report
 import tape_unload_audit as audit
@@ -108,10 +114,7 @@ def a2_home(dp_records=2, ip_records=3):
 
 
 class A1WriterWindow(unittest.TestCase):
-    def measure(self, gap, *, periodic_block=21, records=2, predecessor=True, initial=VCR):
-        period = periodic_index(FULL_WRITE, TAIL_WRITE)
-        if periodic_block is not None:
-            period = period[:-3] + read_index(1, periodic_block, 2)[:-2]
+    def sample(self, period, gap, *, records=2, predecessor=True, initial=VCR):
         original = read_index(1, 21, records)
         history = [locate(1, 15), INDEX_READ, INDEX_READ, locate(1), POSITION] if predecessor else []
         end = [initial, report.SPACE_EOD, POSITION]
@@ -127,7 +130,138 @@ class A1WriterWindow(unittest.TestCase):
                       get=dict(total=len(gap), s=1), forced_dp=dict(total=len(dp), s=3),
                       ip=dict(total=len(ip), s=3), unload=dict(total=2, s=4.25))
         capture = dict(clock=[0, 0, 0], stages=stages, **{"return": 10.25})
+        return rows, capture
+
+    def measure(self, gap, *, periodic_block=21, **options):
+        period = periodic_index(FULL_WRITE, TAIL_WRITE)
+        if periodic_block is not None:
+            period = period[:-3] + read_index(1, periodic_block, 2)[:-2]
+        rows, capture = self.sample(period, gap, **options)
         return report.measure("A1", events(), rows, capture)["forced"]["joint"]
+
+    def polled_sample(self, suffix=None, gap=None):
+        period = periodic_index(FULL_WRITE, TAIL_WRITE)[:-1]
+        poll = [op for raw in (TEST_READY, *POLL_QUERIES) for op in (FULL_STATUS, raw, FULL_STATUS)]
+        if suffix is None:
+            suffix = [FULL_STATUS] * 6 + poll + [FULL_STATUS]
+        rows, capture = self.sample(period + suffix, gap or [], initial=report.LIST_VCR)
+        for row in rows:
+            if row["device"] == "TD8":
+                row.update(task="ltfsd-drive-1", tid="42")
+        return rows, capture
+
+    def test_guarded_capacity_poll_is_timed_after_the_original_periodic_pr(self):
+        rows, capture = self.polled_sample()
+        data = report.measure("A1", events(), rows, capture)
+        self.assertIn("admission", data["forced"]["joint"]["vcr_recheck_s"])
+        periodic = data["periodic"]
+        self.assertEqual(periodic["dp_end"]["from_vci_readback_s"], 0.0703125)
+        self.assertEqual(periodic["trailing_poll"], dict(commands=22, span_s=0.1690625,
+                                                          command_s=0.11, gap_s=0.0028125))
+        self.assertEqual(periodic["observed_span_s"], 0.333125)
+
+    def test_later_list_rechecks_do_not_bind_direct_admission_to_periodic_worker(self):
+        rows, capture = self.polled_sample()
+        first = next(r for r in rows if r["phase"] == "forced_dp" and r["cdb_hex"] == report.LIST_VCR.hex())
+        first["cdb_hex"] = VCR.hex()
+        rows[-2]["tid"] = "43"
+        data = report.measure("A1", events(), rows, capture)
+        self.assertNotIn("admission", data["forced"]["joint"]["vcr_recheck_s"])
+        self.assertEqual(data["periodic"]["dp_end"]["from_vci_readback_s"], 0.0703125)
+        self.assertEqual(data["periodic"]["trailing_poll"]["commands"], 22)
+
+    def test_periodic_poll_cannot_span_another_foreground_phase(self):
+        rows, capture = self.polled_sample()
+        n = capture["stages"]["dp"]["total"]
+        for phase, key in (("firstdp", "first_periodic"), ("dp", "periodic")):
+            period = [dict(r, phase=phase) for r in rows[:n]]
+            stages = dict(all=dict(total=n+3, s=12.25), hot=dict(total=1, s=1),
+                          unload=capture["stages"]["unload"])
+            stages[phase] = dict(total=n, s=1)
+            for i in (1, n-24, n-1, n):
+                with self.subTest(phase=phase, index=i):
+                    hot = dict(cmd(i/128 - 0.002, locate(1, 17), "hot", ms="1"),
+                               task="ltfsd-drive-2", tid="43")
+                    sample = period[:i] + [hot] + period[i:] + rows[-2:]
+                    data = report.measure("B-write", events(), sample, dict(capture, stages=stages))[key]
+                    if i == n:  # 巡检完成后的独立请求不影响已测得的周期收尾。
+                        self.assertEqual(data["trailing_poll"]["commands"], 22)
+                    else:
+                        self.assertIsNone(data["dp_end"])
+                        self.assertNotIn("trailing_poll", data)
+
+    def test_single_record_periodic_poll_needs_identity_only_for_end_timing(self):
+        rows, capture = self.polled_sample()
+        period = rows[:capture["stages"]["dp"]["total"]]
+        del period[1]  # 单条短记录索引，仍有完整查位和保护。
+        data = report.measure("B-write", events(), period + tail())
+        self.assertEqual(data["periodic"]["dp_end"]["from_vci_readback_s"], 0.0703125)
+        del period[-1]["tid"]
+        data = report.measure("B-write", events(), period + tail())
+        self.assertEqual(data["periodic"]["index_writes"], 1)
+        self.assertIsNone(data["periodic"]["dp_end"])
+        self.assertNotIn("trailing_poll", data["periodic"])
+
+    def test_capacity_poll_requires_the_same_drive_worker_through_listed_admission(self):
+        rows, capture = self.polled_sample()
+        n = capture["stages"]["dp"]["total"]
+        for index in (0, n-23, n-22, n-1, n, n+1, -2):
+            for field, value in (("task", "ltfsd-drive-2"), ("tid", "43"), ("node", "two")):
+                with self.subTest(index=index, field=field), self.assertRaises(ValueError):
+                    changed = rows.copy()
+                    changed[index] = dict(changed[index], **{field: value})
+                    report.measure("A1", events(), changed, capture)
+        for field, value in (("task", ""), ("task", "ltfsd-drive-pro"), ("tid", "0"),
+                             ("tid", ""), ("node", "")):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                report.measure("A1", events(), [dict(row, **{field: value}) for row in rows], capture)
+
+    def test_capacity_poll_cannot_replace_or_extend_the_periodic_pr(self):
+        rows, capture = self.polled_sample()
+        n = capture["stages"]["dp"]["total"]
+        suffix = [bytes.fromhex(r["cdb_hex"]) for r in rows[n-28:n]]
+        for i in range(len(suffix)):
+            with self.subTest(missing=i), self.assertRaises(ValueError):
+                report.measure("A1", events(), *self.polled_sample(suffix[:i] + suffix[i+1:]))
+        swapped = suffix.copy()
+        swapped[10], swapped[13] = swapped[13], swapped[10]
+        for bad in (swapped, [FULL_STATUS] + suffix, suffix + suffix[6:], suffix + [FULL_STATUS],
+                    [report.PR_KEYS, report.PR_RESERVATION] + suffix[6:],
+                    suffix[:9] + [POSITION] + suffix[9:]):
+            with self.subTest(suffix=bad), self.assertRaises(ValueError):
+                report.measure("A1", events(), *self.polled_sample(bad))
+        for change in (dict(status=CHECK), dict(offset_s="2.1"), dict(duration_ms="500")):
+            changed = rows.copy()
+            changed[n-2] = dict(changed[n-2], **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                report.measure("A1", events(), changed, capture)
+        with self.assertRaises(ValueError):
+            report.measure("A1", events(), *self.polled_sample(gap=index_rows([FULL_STATUS], "get", 1)))
+
+    def test_cli_reports_guarded_poll_and_rejects_missing_issuer(self):
+        rows, capture = self.polled_sample()
+        with TemporaryDirectory() as root:
+            base = Path(root) / "sample"
+            trace = base.with_suffix(".csv")
+            log = base.with_suffix(".move.events")
+            log.write_text("".join(json.dumps(event) + "\n" for event in events()))
+            base.with_suffix(".json").write_text(json.dumps(dict(capture, arm=base.name)))
+
+            def run():
+                with trace.open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return subprocess.run([sys.executable, "-B", report.__file__, "A1", log, trace],
+                                      capture_output=True, text=True)
+
+            good = run()
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(json.loads(good.stdout)["periodic"]["trailing_poll"]["commands"], 22)
+            del rows[capture["stages"]["dp"]["total"]-1]["tid"]
+            bad = run()
+            self.assertEqual((bad.returncode, bad.stdout), (2, ""))
+            self.assertIn("缺少原周期直接 VCR 基准", bad.stderr)
 
     def test_direct_vcr_keeps_periodic_increment_after_queries_or_get(self):
         for raw in ([FULL_STATUS], [locate(1, 17), bytes.fromhex("080100000400")], [SYNC]):
@@ -707,6 +841,7 @@ class ReturnTiming(unittest.TestCase):
         self.assertEqual(measure(prepare + commit + check)["periodic"]["index_writes"], 2)
         idle = prepare + commit + [locate(1), POSITION, TEST_READY, *POLL_QUERIES]
         self.assertEqual(measure(idle)["periodic"]["index_writes"], 2)
+        self.assertIsNone(measure(idle)["periodic"]["dp_end"])
         busy = [TEST_READY, POSITION, locate(1), POSITION, *idle]
         for prefix in ([], [TEST_READY, *POLL_QUERIES]):
             self.assertEqual(measure(prefix + busy)["periodic"]["index_writes"], 2)
