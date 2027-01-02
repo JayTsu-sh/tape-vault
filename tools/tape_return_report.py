@@ -1,6 +1,7 @@
 """按原归槽任务复核归槽阶段耗时。输入为脱离设备的命令和客户端记录。"""
 import csv
 import json
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from collections import Counter
@@ -205,8 +206,10 @@ def client(events, scenario):
 
 
 class Command:
-    def __init__(self, row):
+    def __init__(self, row, drive_seq):
+        self.drive_seq = drive_seq
         self.node = row["node"]
+        self.issuer = (self.node, row.get("task"), row.get("tid"))
         self.raw = bytes.fromhex(row["cdb_hex"])
         self.start = Decimal(row["offset_s"])
         self.duration = Decimal(row["duration_ms"]) / 1000
@@ -321,7 +324,25 @@ class PeriodicCommit:
     opening: Optional[bytes] = None
 
 
-def periodic_timing(commands):
+def trailing_capacity_poll(commands, position, admission):
+    # poll_tape 对七次查询逐条执行前后 PR，并以独立的 verify_proof 结束。
+    # 两次周期样本均在此之前另有六次 FULL STATUS，不能挪用轮询的守护。
+    poll = [op for query in (TEST_READY, *POLL_QUERIES)
+            for op in (FULL_STATUS, query, FULL_STATUS)] + [FULL_STATUS]
+    tail = commands[commands.index(position) + 1:]
+    if [c.raw for c in tail] != [FULL_STATUS] * 6 + poll:
+        return None
+    if commands[-1].drive_seq - commands[0].drive_seq + 1 != len(commands):
+        return None
+    node, task, tid = commands[0].issuer
+    if not (isinstance(node, str) and node.strip() and isinstance(task, str)
+            and re.fullmatch(r"ltfsd-drive-[0-9]+", task) and re.fullmatch(r"[1-9][0-9]*", str(tid))
+            and all(c.issuer == commands[0].issuer for c in commands + admission)):
+        return None
+    return tail[6:]
+
+
+def periodic_timing(commands, admission=None):
     """分别计量双次下刷，只有完整的连续 DP 收尾可用于比较 VCR 顺序。"""
     summary = maintenance(commands)
     if not summary:
@@ -331,7 +352,7 @@ def periodic_timing(commands):
     raw = [c.raw for c in lane]
     records, opening = check_periodic_commit(lane)
     result = PeriodicCommit(summary, records, opening)
-    if not complete_final_pr(commands) or raw.count(VCR) != 2:
+    if raw.count(VCR) != 2:
         return result
     start = raw.index(SYNC)
     leading = start - summary["index_writes"] - 3
@@ -339,6 +360,17 @@ def periodic_timing(commands):
             or raw[start-2:start+7] != [TRAILING_MARK, POSITION, SYNC, VCR, *WRITE_VCI, POSITION, *VCI]):
         return result
     end = raw[start+7:]
+    if end == [VCR, locate(1), POSITION, TEST_READY, *POLL_QUERIES]:
+        poll = trailing_capacity_poll(commands, lane[start+9], admission or [])
+        if not poll:
+            return result
+        commands = commands[:-len(poll)]
+        summary["trailing_poll"] = dict(commands=len(poll), span_s=float(poll[-1].end - poll[0].start),
+                                        command_s=float(sum(c.duration for c in poll)),
+                                        gap_s=float(poll[0].start - commands[-1].end))
+        end = end[:3]
+    if not complete_final_pr(commands):
+        return result
     late = end == [locate(1), POSITION, VCR]
     if late or end == [VCR, locate(1), POSITION]:
         seek = lane[start+7 if late else start+8]
@@ -619,7 +651,7 @@ def check_ip_only(commands, periodic):
                      dp_writes=periodic.writes if periodic else None)
 
 
-def joint_timing(scenario, dp, ip, periodic, *, uninterrupted, same_dp):
+def joint_timing(scenario, dp, ip, periodic, *, initial, uninterrupted, same_dp):
     """各分区从首次索引 WRITE 开始计到零计数屏障返回。"""
     def commit(commands, target, prepare, trailer):
         if target == locate(1):
@@ -677,7 +709,6 @@ def joint_timing(scenario, dp, ip, periodic, *, uninterrupted, same_dp):
         recheck = LIST_VCR if listed else VCR
         sequence = [c.raw for c in original + ip if c.raw in (VCR, LIST_VCR, SYNC, SPACE_EOD)]
         after = [c.raw for c in ip[first:] if c.raw not in JOINT_PR]
-        initial = samples[0].raw if samples else VCR
         if initial == LIST_VCR:
             require(scenario == "A1", "列表准入仅适用 A1 原写驱")
             require(uninterrupted, "周期 DP 后有其他前台命令，不能借用原周期直接 VCR 基准")
@@ -805,6 +836,7 @@ def measure(scenario, events, rows, capture=None):
     drive, moves, first_periodic, periodic, forced_dp = [], [], [], [], []
     counts = Counter()
     return_commands = {}
+    drive_seq = 0
     uninterrupted = same_dp = True
     start = return_only_end = None
     joint = scenario in ("A1", "A3")
@@ -818,6 +850,9 @@ def measure(scenario, events, rows, capture=None):
     for row in return_rows(rows, start, capture, joint, return_only_end):
         counts[row["phase"]] += 1
         require(row["source"] in ("fg", "bg"), "命令来源未知")
+        # 在筛选阶段前为所有 TD8 前台命令编号，以识别周期内穿插的其他请求。
+        if row["device"] == "TD8" and row["source"] == "fg":
+            drive_seq += 1
         if (scenario in ("A1", "A2") and periodic and not drive and row["device"] == "TD8"
                 and row["phase"] not in ("dp", "forced_dp" if joint else "ip") and not is_drive_probe(row)):
             # 前台命令阻止列表准入借用会话 VCR。只读 GET 即使改变带位，
@@ -833,7 +868,7 @@ def measure(scenario, events, rows, capture=None):
             probe = bytes.fromhex(row["cdb_hex"])
             require(len(probe) == 6 and probe[0] == 0x12, "后台有非探测命令")
             continue
-        command = Command(row)
+        command = Command(row, drive_seq)
         if command.raw == LIST_VCR:
             require(scenario == "A1" and row["device"] == "TD8" and row["phase"] in ("forced_dp", "ip"),
                     "VCR 列表复核阶段不符")
@@ -900,7 +935,9 @@ def measure(scenario, events, rows, capture=None):
             (start is None or prior[-1].end <= start + TOLERANCE) and
             all(a.end <= b.start for a, b in zip(prior, prior[1:])) and
             all(c.node == unload.node for c in prior)), "周期维护与归槽重叠或跨时钟域")
-    periodic_report = periodic_timing(periodic)
+    initial = next((c.raw for c in drive if c.raw in (VCR, LIST_VCR)), VCR)
+    admission = drive if initial == LIST_VCR else None
+    periodic_report = periodic_timing(periodic, admission)
     forced = maintenance(drive)
     if scenario in ("B-read", "B-write"):
         for c in drive[:-1]:
@@ -915,7 +952,7 @@ def measure(scenario, events, rows, capture=None):
         if forced_dp:
             require(drive[:len(forced_dp)] == forced_dp, "联合提交的 DP 命令不连续")
             ip = drive[len(forced_dp):]
-            forced["joint"] = joint_timing(scenario, forced_dp, ip, periodic_report,
+            forced["joint"] = joint_timing(scenario, forced_dp, ip, periodic_report, initial=initial,
                                            uninterrupted=uninterrupted, same_dp=same_dp)
         else:
             check_ip_only(drive, periodic_report if same_dp else None)
